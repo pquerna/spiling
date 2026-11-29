@@ -22,9 +22,11 @@
 
 mod conform;
 mod exact;
+mod section_page;
 mod support;
 pub use conform::Conformed;
 pub use exact::SectionCircle;
+pub use section_page::SectionPage;
 pub use support::{
     TolerantSupportPiece, TolerantSupportProjection, TolerantVoidProjection, TolerantVoidRoof,
 };

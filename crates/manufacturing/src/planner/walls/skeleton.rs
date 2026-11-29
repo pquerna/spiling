@@ -19,10 +19,10 @@ use geo::{
 use spiling_contracts::manufacturing::{ManufacturingError, ManufacturingErrorCode};
 use std::{mem::size_of, sync::atomic::AtomicBool};
 
-// A power-of-two scale makes conversion multiplication exact. Half a grid
-// diagonal is 0.67435 nanometres; the remaining allowance encloses f64 origin,
-// subtraction and reconstruction arithmetic. Large/ill-conditioned worlds refuse.
-const SCALE: f64 = 1_048_576.0;
+// Native 1 nm (10^-6 mm) scale aligned with spiling_contracts::units::Nm.
+// Half a grid diagonal is 0.7071 nm; the remaining allowance encloses f64
+// origin, subtraction and reconstruction arithmetic. Large worlds refuse.
+const SCALE: f64 = spiling_contracts::units::NM_PER_MM as f64;
 const MAX_POINT_PERTURBATION_MM: f64 = 0.000001;
 
 pub(super) struct Skeleton {

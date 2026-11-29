@@ -933,12 +933,7 @@ fn material_outside_capsules(
     work: &mut usize,
     cancel: &AtomicBool,
 ) -> Result<MultiPolygon<f64>, ManufacturingError> {
-    use i_overlay::core::fill_rule::FillRule;
-    use i_overlay::core::overlay::ShapeType;
-    use i_overlay::core::overlay_rule::OverlayRule;
-    use i_overlay::core::solver::Solver;
-    use i_overlay::float::overlay::{FloatOverlay, OverlayOptions};
-    use i_overlay::i_float::adapter::FloatPointAdapter;
+    use spiling_contracts::units::{Nm, UnitsError};
     // Open material rings, exteriors counterclockwise and holes clockwise, so
     // nonzero winding keeps each hole empty whatever the input orientation.
     let mut rings: Vec<Vec<[f64; 2]>> = Vec::new();
@@ -973,37 +968,27 @@ fn material_outside_capsules(
         .collect();
     let material_points: usize = rings.iter().map(Vec::len).sum();
     boolean::charge(work, material_points)?;
-    let serial = Solver {
-        multithreading: None,
-        ..Solver::AUTO
+    let to_nm = |p: &[f64; 2]| -> Result<IntPoint<i64>, ManufacturingError> {
+        let x = Nm::from_mm(p[0]).map_err(UnitsError::into_manufacturing_error)?;
+        let y = Nm::from_mm(p[1]).map_err(UnitsError::into_manufacturing_error)?;
+        Ok(IntPoint::new(x.raw(), y.raw()))
     };
-    let adapter =
-        FloatPointAdapter::with_iter(rings.iter().flatten().chain(beads.iter().flatten()));
-    let mut overlay = FloatOverlay::new_custom(
-        adapter.clone(),
-        OverlayOptions::default(),
-        serial,
-        material_points + beads.iter().map(Vec::len).sum::<usize>(),
-    );
-    for ring in &rings {
-        overlay = overlay.unsafe_add_contour(ring, ShapeType::Subject);
-    }
-    drop(rings);
-    let mut prior = [IntPoint::ZERO; CAPSULE_POINTS];
+    let mut pruned_beads: Vec<Vec<[f64; 2]>> = Vec::with_capacity(beads.len());
+    let mut prior = [IntPoint::<i64>::ZERO; CAPSULE_POINTS];
     let mut prior_len = 0;
     for (capsule_index, ring) in beads.iter().enumerate() {
         check_cancel(cancel)?;
-        let mut points = [IntPoint::ZERO; CAPSULE_POINTS];
+        let mut points = [IntPoint::<i64>::ZERO; CAPSULE_POINTS];
         let mut covered = [0u8; CAPSULE_POINTS];
         let mut kept = [0usize; CAPSULE_POINTS];
         for (index, point) in ring.iter().enumerate() {
-            points[index] = adapter.float_to_int(point);
+            points[index] = to_nm(point)?;
             kept[index] = index;
         }
-        let mut following = [IntPoint::ZERO; CAPSULE_POINTS];
+        let mut following = [IntPoint::<i64>::ZERO; CAPSULE_POINTS];
         let following_len = if let Some(next) = beads.get(capsule_index + 1) {
             for (index, point) in next.iter().enumerate() {
-                following[index] = adapter.float_to_int(point);
+                following[index] = to_nm(point)?;
             }
             next.len()
         } else {
@@ -1035,33 +1020,21 @@ fn material_outside_capsules(
                 position += 1;
             }
         }
-        let mut clipped = [[0.0; 2]; CAPSULE_POINTS];
+        let mut clipped = Vec::with_capacity(count);
         for (index, &vertex) in kept[..count].iter().enumerate() {
-            clipped[index] = ring[vertex];
+            clipped.push(ring[vertex]);
             prior[index] = points[vertex];
         }
         prior_len = count;
-        overlay = overlay.unsafe_add_contour(&clipped[..count], ShapeType::Clip);
+        pruned_beads.push(clipped);
     }
     check_cancel(cancel)?;
-    let shapes = overlay.overlay(OverlayRule::Difference, FillRule::NonZero);
+    let out = boolean::int_overlay::difference_with_nonzero_clips_mm(&rings, &pruned_beads)?;
     check_cancel(cancel)?;
-    Ok(MultiPolygon(
-        shapes
-            .into_iter()
-            .map(|shape| {
-                let mut rings = shape.into_iter().map(|ring| {
-                    let mut line = LineString(ring.into_iter().map(Coord::from).collect());
-                    line.close();
-                    line
-                });
-                Polygon::new(rings.next().unwrap_or(LineString::empty()), rings.collect())
-            })
-            .collect(),
-    ))
+    Ok(out)
 }
 
-fn strictly_inside_convex(point: IntPoint, polygon: &[IntPoint]) -> bool {
+fn strictly_inside_convex(point: IntPoint<i64>, polygon: &[IntPoint<i64>]) -> bool {
     polygon.len() >= 3
         && (0..polygon.len()).all(|index| {
             let first = polygon[index];

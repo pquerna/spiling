@@ -221,38 +221,15 @@ pub(super) fn proposal_geometry<'p>(
     if capsules.is_empty() {
         return Ok(MultiPolygon::new(Vec::new()));
     }
-    use i_overlay::core::overlay::ShapeType;
-    use i_overlay::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
-    use i_overlay::float::overlay::FloatOverlay;
-    use i_overlay::i_float::{adapter::FloatPointAdapter, float::rect::FloatRect};
+    use i_overlay::core::fill_rule::FillRule;
     let points: usize = capsules.iter().map(Vec::len).sum();
     (raster.admit)(live_bytes.saturating_add(points.saturating_mul(64)))?;
-    let adapter = FloatPointAdapter::<[f64; 2], i32>::new(FloatRect {
-        min_x: extent[0][0],
-        min_y: extent[0][1],
-        max_x: extent[1][0],
-        max_y: extent[1][1],
-    });
-    let shapes = FloatOverlay::with_adapter(adapter, points)
-        .unsafe_add_source(&capsules, ShapeType::Subject)
-        .overlay(OverlayRule::Subject, FillRule::NonZero);
+    let _ = extent;
+    let union =
+        crate::planner::boolean::int_overlay::overlay_rings_mm(&capsules, FillRule::NonZero)?;
     drop(capsules);
     raster.charge(points);
-    let union = shapes
-        .into_iter()
-        .map(|shape| {
-            let mut rings = shape.into_iter().map(|ring| {
-                let mut line = geo::LineString(ring.into_iter().map(geo::Coord::from).collect());
-                line.close();
-                line
-            });
-            Polygon::new(
-                rings.next().unwrap_or_else(geo::LineString::empty),
-                rings.collect(),
-            )
-        })
-        .collect();
-    Ok(MultiPolygon::new(union))
+    Ok(union)
 }
 
 fn rects_meet(a: [[f64; 2]; 2], b: [[f64; 2]; 2]) -> bool {

@@ -872,45 +872,20 @@ fn join(
     raster: &Raster<'_>,
     rings: &[Vec<[f64; 2]>],
 ) -> Result<MultiPolygon<f64>, ManufacturingError> {
-    use i_overlay::core::overlay::ShapeType;
-    use i_overlay::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
-    use i_overlay::float::overlay::FloatOverlay;
-    use i_overlay::i_float::{adapter::FloatPointAdapter, float::rect::FloatRect};
-    let rings: Vec<&Vec<[f64; 2]>> = rings.iter().filter(|ring| ring.len() >= 3).collect();
+    use i_overlay::core::fill_rule::FillRule;
+    let rings: Vec<Vec<[f64; 2]>> = rings
+        .iter()
+        .filter(|ring| ring.len() >= 3)
+        .cloned()
+        .collect();
     if rings.is_empty() {
         return Ok(MultiPolygon(Vec::new()));
     }
-    let [lo, hi] = raster.frame.bounds();
-    let adapter = FloatPointAdapter::<[f64; 2], i32>::new(FloatRect {
-        min_x: lo[0],
-        min_y: lo[1],
-        max_x: hi[0],
-        max_y: hi[1],
-    });
-    let points: usize = rings.iter().map(|ring| ring.len()).sum();
+    let points: usize = rings.iter().map(Vec::len).sum();
     (raster.admit)(points.saturating_mul(64))?;
     raster.charge(points);
-    let contours: Vec<Vec<[f64; 2]>> = rings.into_iter().cloned().collect();
-    let shapes = FloatOverlay::with_adapter(adapter, points)
-        .unsafe_add_source(&contours, ShapeType::Subject)
-        .overlay(OverlayRule::Subject, FillRule::Positive);
-    let mut joined = MultiPolygon(
-        shapes
-            .into_iter()
-            .map(|shape| {
-                let mut rings = shape.into_iter().map(|ring| {
-                    let mut line =
-                        geo::LineString(ring.into_iter().map(geo::Coord::from).collect());
-                    line.close();
-                    line
-                });
-                geo::Polygon::new(
-                    rings.next().unwrap_or_else(geo::LineString::empty),
-                    rings.collect(),
-                )
-            })
-            .collect(),
-    );
+    let mut joined =
+        crate::planner::boolean::int_overlay::overlay_rings_mm(&rings, FillRule::Positive)?;
     region::canonicalize(&mut joined);
     region::check_size(&joined)?;
     Ok(joined)

@@ -4339,7 +4339,11 @@ pub(super) fn union_accumulated(
     {
         MultiPolygon(a.0.iter().chain(&b.0).cloned().collect())
     } else {
-        a.union(b)
+        super::boolean::int_overlay::boolean_geo(
+            a,
+            b,
+            i_overlay::core::overlay_rule::OverlayRule::Union,
+        )?
     };
     region::check_size(&result)?;
     region::canonicalize(&mut result);
@@ -4380,8 +4384,6 @@ fn split(
     b: &MultiPolygon<f64>,
     cancel: &AtomicBool,
 ) -> Result<(MultiPolygon<f64>, MultiPolygon<f64>), ManufacturingError> {
-    use i_overlay::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
-    use i_overlay::float::overlay::FloatOverlay;
     check_cancel(cancel)?;
     if a.0.is_empty() || b.0.is_empty() {
         return Ok((
@@ -4390,46 +4392,7 @@ fn split(
         ));
     }
     boolean_budget(a, b, cancel)?;
-    let paths = |m: &MultiPolygon<f64>| -> Vec<Vec<[f64; 2]>> {
-        m.0.iter()
-            .flat_map(|polygon| std::iter::once(polygon.exterior()).chain(polygon.interiors()))
-            .filter(|ring| !ring.0.is_empty())
-            .map(|ring| {
-                ring.0[..ring.0.len() - 1]
-                    .iter()
-                    .map(|c| [c.x, c.y])
-                    .collect()
-            })
-            .collect()
-    };
-    let (subject, clip) = (paths(a), paths(b));
-    let mut overlay = FloatOverlay::<[f64; 2]>::with_subj_and_clip(&subject, &clip);
-    let (mut difference, mut intersection) = match overlay.build_graph_view(FillRule::EvenOdd) {
-        Some(graph) => {
-            let mut buffer = Default::default();
-            let to_geo = |shapes: Vec<Vec<Vec<[f64; 2]>>>| {
-                MultiPolygon(
-                    shapes
-                        .into_iter()
-                        .map(|shape| {
-                            let mut rings = shape.into_iter().map(|path| {
-                                let mut ring = geo::LineString::from(path);
-                                ring.close();
-                                ring
-                            });
-                            let exterior = rings.next().unwrap_or(geo::LineString::new(Vec::new()));
-                            geo::Polygon::new(exterior, rings.collect())
-                        })
-                        .collect(),
-                )
-            };
-            (
-                to_geo(graph.extract_shapes(OverlayRule::Difference, &mut buffer)),
-                to_geo(graph.extract_shapes(OverlayRule::Intersect, &mut buffer)),
-            )
-        }
-        None => (MultiPolygon(Vec::new()), MultiPolygon(Vec::new())),
-    };
+    let (mut difference, mut intersection) = super::boolean::int_overlay::split_geo(a, b)?;
     check_cancel(cancel)?;
     for result in [&mut difference, &mut intersection] {
         region::check_size(result)?;
@@ -4446,9 +4409,7 @@ fn operation(
     cancel: &AtomicBool,
 ) -> Result<MultiPolygon<f64>, ManufacturingError> {
     check_cancel(cancel)?;
-    // These operands are already admitted canonical material domains. Sending
-    // an identity through float-to-integer overlay needlessly re-quantizes
-    // independent island offsets in the aggregate bounding box, changing area.
+    // These operands are already admitted canonical material domains.
     if a.0.is_empty() || (intersect && b.0.is_empty()) {
         return Ok(MultiPolygon(Vec::new()));
     }
@@ -4462,11 +4423,12 @@ fn operation(
         Some(work) => super::boolean::budget_accumulated(a, b, work, cancel)?,
         None => boolean_budget(a, b, cancel)?,
     }
-    let mut result = if intersect {
-        a.intersection(b)
+    let rule = if intersect {
+        i_overlay::core::overlay_rule::OverlayRule::Intersect
     } else {
-        a.difference(b)
+        i_overlay::core::overlay_rule::OverlayRule::Difference
     };
+    let mut result = super::boolean::int_overlay::boolean_geo(a, b, rule)?;
     check_cancel(cancel)?;
     region::check_size(&result)?;
     region::canonicalize(&mut result);

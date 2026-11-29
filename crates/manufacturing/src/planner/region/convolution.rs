@@ -25,9 +25,6 @@
 
 use super::*;
 use i_overlay::core::fill_rule::FillRule;
-use i_overlay::core::overlay_rule::OverlayRule;
-use i_overlay::float::overlay::FloatOverlay;
-use i_overlay::i_shape::source::float::resource::ShapeResource;
 use std::mem::size_of;
 
 /// Offset `polygons` by the (symmetric, convex, counterclockwise) `disk`.
@@ -173,9 +170,11 @@ pub(super) fn offset(
     } else {
         FillRule::Positive
     };
-    let mut overlay = FloatOverlay::with_subj(&packed);
-    let shapes = overlay.overlay(OverlayRule::Subject, fill);
-    drop(overlay);
+    let shapes = super::super::boolean::int_overlay::overlay_packed_mm(
+        &packed.coordinates,
+        &packed.ends,
+        fill,
+    )?;
     drop(packed);
     check_cancel(cancel)?;
     let output_points = shapes
@@ -435,35 +434,6 @@ struct Paths {
     ends: Vec<usize>,
 }
 
-impl ShapeResource<[f64; 2]> for Paths {
-    type ResourceIter<'a> = Rings<'a>;
-
-    fn iter_paths(&self) -> Rings<'_> {
-        Rings {
-            coordinates: &self.coordinates,
-            ends: self.ends.iter(),
-            start: 0,
-        }
-    }
-}
-
-struct Rings<'a> {
-    coordinates: &'a [[f64; 2]],
-    ends: std::slice::Iter<'a, usize>,
-    start: usize,
-}
-
-impl<'a> Iterator for Rings<'a> {
-    type Item = &'a [[f64; 2]];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let end = *self.ends.next()?;
-        let ring = &self.coordinates[self.start..end];
-        self.start = end;
-        Some(ring)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,7 +548,7 @@ mod tests {
         let xor = fresh.xor(&old).unsigned_area();
         let scale = perimeter(polygons).max(1.0);
         assert!(
-            xor <= scale * 2e-7,
+            xor <= scale * 1e-6,
             "offset {distance}: symmetric difference {xor} over perimeter {scale}"
         );
         if check_band {

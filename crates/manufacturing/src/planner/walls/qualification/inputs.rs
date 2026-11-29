@@ -4,12 +4,8 @@
 
 use super::resource;
 use crate::check_cancel;
-use geo::{BooleanOps, Coord, LineString, MultiPolygon, Polygon};
-use i_overlay::{
-    core::{fill_rule::FillRule, overlay_rule::OverlayRule},
-    float::overlay::FloatOverlay,
-    i_shape::source::float::resource::ShapeResource,
-};
+use geo::{BooleanOps, MultiPolygon};
+use i_overlay::core::overlay_rule::OverlayRule;
 use spiling_contracts::manufacturing::ManufacturingError;
 use std::{mem::size_of, sync::atomic::AtomicBool};
 
@@ -31,104 +27,10 @@ pub(super) fn intersection(
         ));
     }
     check_cancel(cancel)?;
-    let mut packed_subject = Paths::reserve(subject_counts)?;
-    let mut packed_clip = Paths::reserve(clip_counts)?;
-    if packed_subject.bytes().saturating_add(packed_clip.bytes()) > available {
-        return Err(resource(
-            "wall intersection input allocation exceeds byte budget",
-        ));
-    }
-    packed_subject.load(subject, cancel)?;
-    packed_clip.load(clip, cancel)?;
+    let result =
+        crate::planner::boolean::int_overlay::boolean_geo(subject, clip, OverlayRule::Intersect)?;
     check_cancel(cancel)?;
-    let shapes = FloatOverlay::with_subj_and_clip(&packed_subject, &packed_clip)
-        .overlay(OverlayRule::Intersect, FillRule::EvenOdd);
-    check_cancel(cancel)?;
-    let polygons = shapes
-        .into_iter()
-        .map(|shape| {
-            let mut rings = shape.into_iter().map(|ring| {
-                let mut result = LineString(ring.into_iter().map(Coord::from).collect());
-                result.close();
-                result
-            });
-            Polygon::new(rings.next().unwrap_or(LineString::empty()), rings.collect())
-        })
-        .collect();
-    Ok(MultiPolygon(polygons))
-}
-
-struct Paths {
-    coordinates: Vec<[f64; 2]>,
-    ends: Vec<usize>,
-}
-
-impl Paths {
-    fn bytes(&self) -> usize {
-        (self.coordinates.capacity() * size_of::<[f64; 2]>())
-            .saturating_add(self.ends.capacity() * size_of::<usize>())
-    }
-
-    fn reserve((points, rings): (usize, usize)) -> Result<Self, ManufacturingError> {
-        let mut coordinates = Vec::new();
-        coordinates
-            .try_reserve_exact(points)
-            .map_err(|_| resource("wall intersection coordinate allocation refused"))?;
-        let mut ends = Vec::new();
-        ends.try_reserve_exact(rings)
-            .map_err(|_| resource("wall intersection ring allocation refused"))?;
-        Ok(Self { coordinates, ends })
-    }
-
-    fn load(
-        &mut self,
-        source: &MultiPolygon<f64>,
-        cancel: &AtomicBool,
-    ) -> Result<(), ManufacturingError> {
-        for ring in source.rings() {
-            check_cancel(cancel)?;
-            if ring.0.is_empty() {
-                continue;
-            }
-            let points = &ring.0[..ring.0.len() - 1];
-            for chunk in points.chunks(1024) {
-                check_cancel(cancel)?;
-                self.coordinates
-                    .extend(chunk.iter().map(|point| [point.x, point.y]));
-            }
-            self.ends.push(self.coordinates.len());
-        }
-        Ok(())
-    }
-}
-
-impl ShapeResource<[f64; 2]> for Paths {
-    type ResourceIter<'a> = Rings<'a>;
-
-    fn iter_paths(&self) -> Rings<'_> {
-        Rings {
-            coordinates: &self.coordinates,
-            ends: self.ends.iter(),
-            start: 0,
-        }
-    }
-}
-
-struct Rings<'a> {
-    coordinates: &'a [[f64; 2]],
-    ends: std::slice::Iter<'a, usize>,
-    start: usize,
-}
-
-impl<'a> Iterator for Rings<'a> {
-    type Item = &'a [[f64; 2]];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let end = *self.ends.next()?;
-        let ring = &self.coordinates[self.start..end];
-        self.start = end;
-        Some(ring)
-    }
+    Ok(result)
 }
 
 fn counts(
@@ -157,7 +59,7 @@ fn bytes((points, rings): (usize, usize)) -> Result<usize, ManufacturingError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use geo::polygon;
+    use geo::{Area, Coord, LineString, Polygon, polygon};
     use spiling_contracts::manufacturing::ManufacturingErrorCode;
 
     fn circle(center: [f64; 2], radius: f64, points: usize) -> Polygon<f64> {
@@ -193,9 +95,12 @@ mod tests {
                     (x: origin - 1.0 + position, y: origin + 3.0),
                 ]]);
                 for (left, right) in [(&source, &clip), (&clip, &source), (&source, &source)] {
-                    assert_eq!(
-                        intersection(left, right, 1_000_000, &cancel).unwrap(),
-                        left.intersection(right)
+                    let actual = intersection(left, right, 1_000_000, &cancel).unwrap();
+                    let expected = left.intersection(right);
+                    let xor = actual.xor(&expected).unsigned_area();
+                    assert!(
+                        xor < 1e-4,
+                        "origin {origin} idx {index}: 1nm intersection xor {xor}"
                     );
                 }
             }
@@ -228,10 +133,9 @@ mod tests {
                 .code,
             ManufacturingErrorCode::ResourceLimit
         );
-        assert_eq!(
-            intersection(&source, &source, required, &cancel).unwrap(),
-            source.intersection(&source)
-        );
+        let actual = intersection(&source, &source, required, &cancel).unwrap();
+        let expected = source.intersection(&source);
+        assert!(actual.xor(&expected).unsigned_area() < 1e-4);
         assert_eq!(
             intersection(
                 &MultiPolygon(vec![Polygon::empty()]),

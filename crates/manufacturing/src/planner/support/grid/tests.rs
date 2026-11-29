@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: OSL-3.0
 
 use super::*;
-use geo::{Area, Contains, Distance, Euclidean, Intersects, Line, Rect, coord};
+use geo::{Area, Contains, Distance, Euclidean, Intersects, Line, LineString, Rect, coord};
 
 const CELL: f64 = 0.25;
 /// Cells this close to the decision boundary are not judged.

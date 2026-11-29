@@ -10,6 +10,7 @@ use geo::{MultiPolygon, Polygon};
 use spiling_contracts::manufacturing::{ManufacturingError, ManufacturingErrorCode};
 use std::sync::atomic::AtomicBool;
 
+pub(crate) mod int_overlay;
 mod prepared;
 #[cfg(test)]
 mod sift_tests;

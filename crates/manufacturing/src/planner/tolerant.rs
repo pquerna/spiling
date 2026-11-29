@@ -91,43 +91,16 @@ pub(super) fn material_from_section(
     model: &TolerantModel,
     section: &TolerantSection,
 ) -> MultiPolygon<f64> {
-    let mut result = polygons(section);
-    // Chords of flat faces cross the plane in runs of collinear points, and
-    // freeform faces in sub-micrometre steps. Drop vertices within a quarter
-    // of the profile tolerance, the sag analytic curves were densified to, so
-    // walls see the section's shape rather than its triangle fans. Kept
-    // vertices stay on the BREP.
-    // Simplification keeps each ring's first point, so start every ring at
-    // its lexicographically least vertex, a corner of its hull, not at
-    // whichever mesh crossing the chain began on: a prism's straight edges
-    // then lose every crossing and its layers share one bit-identical section.
-    let epsilon = model.policy().profile_mm * 0.25;
-    for polygon in &mut result.0 {
-        polygon.exterior_mut(start_at_least);
-        polygon.interiors_mut(|rings| rings.iter_mut().for_each(start_at_least));
-    }
-    result = geo::Simplify::simplify(&result, epsilon);
-    result
-        .0
-        .retain(|polygon| geo::Area::unsigned_area(polygon) > epsilon * epsilon);
-    result
-}
-
-fn start_at_least(ring: &mut LineString<f64>) {
-    if ring.0.len() < 4 {
-        return;
-    }
-    ring.0.pop();
-    let start = (0..ring.0.len())
-        .min_by(|&a, &b| {
-            ring.0[a]
-                .x
-                .total_cmp(&ring.0[b].x)
-                .then(ring.0[a].y.total_cmp(&ring.0[b].y))
-        })
+    // Emit section onto the 1 nm integer lattice once with deterministic
+    // lexicographic ring start and exact i128 Douglas-Peucker simplification
+    // within a quarter of the profile tolerance.
+    let eps_nm = spiling_contracts::units::Nm::from_mm((model.policy().profile_mm * 0.25).max(0.0))
+        .map(spiling_contracts::units::Nm::raw)
         .unwrap_or(0);
-    ring.0.rotate_left(start);
-    ring.0.push(ring.0[0]);
+    match section.to_region_arena(eps_nm) {
+        Ok(arena) => super::boolean::int_overlay::geo_from_arena(&arena),
+        Err(_) => polygons(section),
+    }
 }
 
 /// Raw converted sections at one exact Z, in placed occurrence order. The

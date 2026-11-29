@@ -301,7 +301,7 @@ fn partition(coverage: &PlanarRegionCoverage) {
         + coverage.solid_interior_area_mm2
         + coverage.sparse_interior_area_mm2;
     assert!(
-        (sum - coverage.section_area_mm2).abs() < 1e-7,
+        (sum - coverage.section_area_mm2).abs() < 1e-4,
         "partition residual {}: {coverage:?}",
         sum - coverage.section_area_mm2
     );

@@ -17,7 +17,7 @@
 //! outward set is a superset of the exact cover and the inward set a subset.
 
 use crate::{check_cancel, error};
-use geo::{LineString, MultiPolygon, Polygon};
+use geo::{MultiPolygon, Polygon};
 use spiling_contracts::manufacturing::{ManufacturingError, ManufacturingErrorCode};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -2921,39 +2921,11 @@ impl Raster<'_> {
         if contours.is_empty() {
             return Ok(MultiPolygon(Vec::new()));
         }
-        use i_overlay::core::overlay::ShapeType;
-        use i_overlay::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
-        use i_overlay::float::overlay::FloatOverlay;
-        use i_overlay::i_float::{adapter::FloatPointAdapter, float::rect::FloatRect};
-        let [lo, hi] = frame.bounds();
-        let adapter = FloatPointAdapter::<[f64; 2], i32>::new(FloatRect {
-            min_x: lo[0],
-            min_y: lo[1],
-            max_x: hi[0],
-            max_y: hi[1],
-        });
+        use i_overlay::core::fill_rule::FillRule;
         let points: usize = contours.iter().map(Vec::len).sum();
         (self.admit)(points.saturating_mul(64))?;
         self.charge(points);
-        let shapes = FloatOverlay::with_adapter(adapter, points)
-            .unsafe_add_source(&contours, ShapeType::Subject)
-            .overlay(OverlayRule::Subject, FillRule::EvenOdd);
-        Ok(MultiPolygon(
-            shapes
-                .into_iter()
-                .map(|shape| {
-                    let mut rings = shape.into_iter().map(|ring| {
-                        let mut line = LineString(ring.into_iter().map(geo::Coord::from).collect());
-                        line.close();
-                        line
-                    });
-                    Polygon::new(
-                        rings.next().unwrap_or_else(LineString::empty),
-                        rings.collect(),
-                    )
-                })
-                .collect(),
-        ))
+        crate::planner::boolean::int_overlay::overlay_rings_mm(&contours, FillRule::EvenOdd)
     }
 
     /// Closed boundary rings in corner coordinates, interior on the left
