@@ -26,6 +26,7 @@ use spiling_contracts::units::{Nm, OVERLAY_I30_MAX, OVERLAY_I30_MIN, UnitsError}
 /// Automatically dispatches to `Overlay<i32>` whenever the combined centered
 /// coordinates lie within `[-2^30, 2^30 - 1]` (`±1.0737 m`), and `Overlay<i64>`
 /// otherwise.
+#[cfg(test)]
 pub(crate) fn overlay_arenas(
     subj: &RegionArena,
     clip: Option<&RegionArena>,
@@ -58,6 +59,7 @@ pub(crate) fn overlay_arenas(
 }
 
 /// Compute `(subj \ clip, subj ∩ clip)` from a SINGLE native `1 nm` overlay graph!
+#[cfg(test)]
 pub(crate) fn split_arenas(
     subj: &RegionArena,
     clip: &RegionArena,
@@ -104,37 +106,6 @@ pub(crate) fn split_arenas(
             None => Ok((RegionArena::empty(), RegionArena::empty())),
         }
     }
-}
-
-/// Convert a `geo::MultiPolygon<f64>` onto the `1 nm` [`RegionArena`] spine.
-pub(crate) fn arena_from_geo(mp: &MultiPolygon<f64>) -> Result<RegionArena, ManufacturingError> {
-    if mp.0.is_empty() {
-        return Ok(RegionArena::empty());
-    }
-    let mut polys = Vec::with_capacity(mp.0.len());
-    for poly in &mp.0 {
-        let mut rings = Vec::with_capacity(1 + poly.interiors().len());
-        for ring in std::iter::once(poly.exterior()).chain(poly.interiors()) {
-            let mut pts = Vec::with_capacity(ring.0.len());
-            for c in &ring.0 {
-                let nx = Nm::from_mm(c.x).map_err(UnitsError::into_manufacturing_error)?;
-                let ny = Nm::from_mm(c.y).map_err(UnitsError::into_manufacturing_error)?;
-                if pts.last() != Some(&[nx, ny]) {
-                    pts.push([nx, ny]);
-                }
-            }
-            while pts.len() >= 2 && pts.first() == pts.last() {
-                pts.pop();
-            }
-            if pts.len() >= 3 {
-                rings.push(pts);
-            }
-        }
-        if !rings.is_empty() {
-            polys.push(rings);
-        }
-    }
-    RegionArena::from_nm_polygons(&polys)
 }
 
 /// Convert a [`RegionArena`] back to `geo::MultiPolygon<f64>` at the remaining boundary.
@@ -207,7 +178,7 @@ pub(crate) fn overlay_rings_mm(
     let bounds = Some([[Nm(min_x), Nm(min_y)], [Nm(max_x), Nm(max_y)]]);
     let (origin, use_i32) = combined_frame(bounds, None).unwrap();
 
-    let arena = if use_i32 {
+    if use_i32 {
         let mut ov = Overlay::<i32>::new(total_pts);
         for ring in &nm_rings {
             ov.add_path_iter(
@@ -218,7 +189,7 @@ pub(crate) fn overlay_rings_mm(
             );
         }
         let shapes = ov.overlay(OverlayRule::Subject, fill);
-        shapes_i32_to_arena(origin, shapes)?
+        Ok(shapes_i32_to_geo(origin, shapes))
     } else {
         let mut ov = Overlay::<i64>::new(total_pts);
         for ring in &nm_rings {
@@ -228,9 +199,8 @@ pub(crate) fn overlay_rings_mm(
             );
         }
         let shapes = ov.overlay(OverlayRule::Subject, fill);
-        shapes_i64_to_arena(shapes)?
-    };
-    Ok(geo_from_arena(&arena))
+        Ok(shapes_i64_to_geo(shapes))
+    }
 }
 
 /// Direct `1 nm` integer overlay of packed flat `f64` contour rings (`coordinates` + `ends`).
@@ -322,15 +292,200 @@ pub(crate) fn overlay_packed_mm(
     }
 }
 
+struct FlatNmRings {
+    coords: Vec<[Nm; 2]>,
+    ends: Vec<usize>,
+    bounds: Option<[[Nm; 2]; 2]>,
+}
+
+fn flatten_geo_nm(mp: &MultiPolygon<f64>) -> Result<FlatNmRings, ManufacturingError> {
+    if mp.0.is_empty() {
+        return Ok(FlatNmRings {
+            coords: Vec::new(),
+            ends: Vec::new(),
+            bounds: None,
+        });
+    }
+    let est_pts: usize =
+        mp.0.iter()
+            .map(|p| p.exterior().0.len() + p.interiors().iter().map(|r| r.0.len()).sum::<usize>())
+            .sum();
+    let est_rings: usize = mp.0.iter().map(|p| 1 + p.interiors().len()).sum();
+    let mut coords = Vec::with_capacity(est_pts);
+    let mut ends = Vec::with_capacity(est_rings);
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+
+    for poly in &mp.0 {
+        for ring in std::iter::once(poly.exterior()).chain(poly.interiors()) {
+            let start = coords.len();
+            for c in &ring.0 {
+                let nx = Nm::from_mm(c.x).map_err(UnitsError::into_manufacturing_error)?;
+                let ny = Nm::from_mm(c.y).map_err(UnitsError::into_manufacturing_error)?;
+                if coords.len() == start || coords[coords.len() - 1] != [nx, ny] {
+                    coords.push([nx, ny]);
+                }
+            }
+            while coords.len() - start >= 2 && coords[start] == coords[coords.len() - 1] {
+                coords.pop();
+            }
+            if coords.len() - start >= 3 {
+                for &[x, y] in &coords[start..] {
+                    min_x = min_x.min(x.0);
+                    min_y = min_y.min(y.0);
+                    max_x = max_x.max(x.0);
+                    max_y = max_y.max(y.0);
+                }
+                ends.push(coords.len());
+            } else {
+                coords.truncate(start);
+            }
+        }
+    }
+    let bounds = (!ends.is_empty()).then_some([[Nm(min_x), Nm(min_y)], [Nm(max_x), Nm(max_y)]]);
+    Ok(FlatNmRings {
+        coords,
+        ends,
+        bounds,
+    })
+}
+
+fn bounds_disjoint(a: [[Nm; 2]; 2], b: [[Nm; 2]; 2]) -> bool {
+    a[1][0].0 < b[0][0].0 || b[1][0].0 < a[0][0].0 || a[1][1].0 < b[0][1].0 || b[1][1].0 < a[0][1].0
+}
+
+fn feed_flat_i32(ov: &mut Overlay<i32>, flat: &FlatNmRings, origin: [Nm; 2], st: ShapeType) {
+    let ox = origin[0].0;
+    let oy = origin[1].0;
+    let mut start = 0;
+    for &end in &flat.ends {
+        ov.add_path_iter(
+            flat.coords[start..end]
+                .iter()
+                .map(|&[x, y]| IntPoint::new((x.0 - ox) as i32, (y.0 - oy) as i32)),
+            st,
+        );
+        start = end;
+    }
+}
+
+fn feed_flat_i64(ov: &mut Overlay<i64>, flat: &FlatNmRings, st: ShapeType) {
+    let mut start = 0;
+    for &end in &flat.ends {
+        ov.add_path_iter(
+            flat.coords[start..end]
+                .iter()
+                .map(|&[x, y]| IntPoint::new(x.0, y.0)),
+            st,
+        );
+        start = end;
+    }
+}
+
+fn shapes_i32_to_geo(origin: [Nm; 2], shapes: IntShapes<i32>) -> MultiPolygon<f64> {
+    let ox = origin[0].0;
+    let oy = origin[1].0;
+    let mut polys = Vec::with_capacity(shapes.len());
+    for shape in shapes {
+        let mut rings = shape.into_iter().map(|ring| {
+            let mut coords = Vec::with_capacity(ring.len() + 1);
+            for p in ring {
+                coords.push(Coord {
+                    x: Nm(ox + i64::from(p.x)).to_mm(),
+                    y: Nm(oy + i64::from(p.y)).to_mm(),
+                });
+            }
+            if let Some(&first) = coords.first() {
+                coords.push(first);
+            }
+            LineString(coords)
+        });
+        if let Some(exterior) = rings.next() {
+            polys.push(Polygon::new(exterior, rings.collect()));
+        }
+    }
+    MultiPolygon(polys)
+}
+
+fn shapes_i64_to_geo(shapes: Vec<Vec<Vec<IntPoint<i64>>>>) -> MultiPolygon<f64> {
+    let mut polys = Vec::with_capacity(shapes.len());
+    for shape in shapes {
+        let mut rings = shape.into_iter().map(|ring| {
+            let mut coords = Vec::with_capacity(ring.len() + 1);
+            for p in ring {
+                coords.push(Coord {
+                    x: Nm(p.x).to_mm(),
+                    y: Nm(p.y).to_mm(),
+                });
+            }
+            if let Some(&first) = coords.first() {
+                coords.push(first);
+            }
+            LineString(coords)
+        });
+        if let Some(exterior) = rings.next() {
+            polys.push(Polygon::new(exterior, rings.collect()));
+        }
+    }
+    MultiPolygon(polys)
+}
+
 /// Single-graph `(a \ b, a ∩ b)` on `MultiPolygon<f64>` using native `1 nm` `Overlay`.
 pub(crate) fn split_geo(
     a: &MultiPolygon<f64>,
     b: &MultiPolygon<f64>,
 ) -> Result<(MultiPolygon<f64>, MultiPolygon<f64>), ManufacturingError> {
-    let arena_a = arena_from_geo(a)?;
-    let arena_b = arena_from_geo(b)?;
-    let (diff, inter) = split_arenas(&arena_a, &arena_b, FillRule::EvenOdd)?;
-    Ok((geo_from_arena(&diff), geo_from_arena(&inter)))
+    if a.0.is_empty() {
+        return Ok((MultiPolygon(Vec::new()), MultiPolygon(Vec::new())));
+    }
+    if b.0.is_empty() {
+        return Ok((a.clone(), MultiPolygon(Vec::new())));
+    }
+    let flat_a = flatten_geo_nm(a)?;
+    let Some(ba) = flat_a.bounds else {
+        return Ok((MultiPolygon(Vec::new()), MultiPolygon(Vec::new())));
+    };
+    let flat_b = flatten_geo_nm(b)?;
+    let Some(bb) = flat_b.bounds else {
+        return Ok((a.clone(), MultiPolygon(Vec::new())));
+    };
+    if bounds_disjoint(ba, bb) {
+        return Ok((a.clone(), MultiPolygon(Vec::new())));
+    }
+    let (origin, use_i32) = combined_frame(Some(ba), Some(bb)).unwrap();
+    let cap = flat_a.coords.len() + flat_b.coords.len();
+    if use_i32 {
+        let mut ov = Overlay::<i32>::new(cap);
+        feed_flat_i32(&mut ov, &flat_a, origin, ShapeType::Subject);
+        feed_flat_i32(&mut ov, &flat_b, origin, ShapeType::Clip);
+        match ov.build_graph_view(FillRule::EvenOdd) {
+            Some(graph) => {
+                let mut buf = Default::default();
+                let diff = graph.extract_shapes(OverlayRule::Difference, &mut buf);
+                let inter = graph.extract_shapes(OverlayRule::Intersect, &mut buf);
+                Ok((
+                    shapes_i32_to_geo(origin, diff),
+                    shapes_i32_to_geo(origin, inter),
+                ))
+            }
+            None => Ok((MultiPolygon(Vec::new()), MultiPolygon(Vec::new()))),
+        }
+    } else {
+        let mut ov = Overlay::<i64>::new(cap);
+        feed_flat_i64(&mut ov, &flat_a, ShapeType::Subject);
+        feed_flat_i64(&mut ov, &flat_b, ShapeType::Clip);
+        match ov.build_graph_view(FillRule::EvenOdd) {
+            Some(graph) => {
+                let mut buf = Default::default();
+                let diff = graph.extract_shapes(OverlayRule::Difference, &mut buf);
+                let inter = graph.extract_shapes(OverlayRule::Intersect, &mut buf);
+                Ok((shapes_i64_to_geo(diff), shapes_i64_to_geo(inter)))
+            }
+            None => Ok((MultiPolygon(Vec::new()), MultiPolygon(Vec::new()))),
+        }
+    }
 }
 
 /// Native `1 nm` Boolean operation (`Union`, `Intersect`, `Difference`) on `MultiPolygon<f64>`.
@@ -339,16 +494,42 @@ pub(crate) fn boolean_geo(
     b: &MultiPolygon<f64>,
     rule: OverlayRule,
 ) -> Result<MultiPolygon<f64>, ManufacturingError> {
-    let arena_a = arena_from_geo(a)?;
-    let arena_b = arena_from_geo(b)?;
-    let out = overlay_arenas(
-        &arena_a,
-        Some(&arena_b),
-        rule,
-        FillRule::EvenOdd,
-        Solver::AUTO,
-    )?;
-    Ok(geo_from_arena(&out))
+    if a.0.is_empty() && matches!(rule, OverlayRule::Intersect | OverlayRule::Difference) {
+        return Ok(MultiPolygon(Vec::new()));
+    }
+    if b.0.is_empty() && rule == OverlayRule::Intersect {
+        return Ok(MultiPolygon(Vec::new()));
+    }
+    let flat_a = flatten_geo_nm(a)?;
+    let flat_b = flatten_geo_nm(b)?;
+    if let (Some(ba), Some(bb)) = (flat_a.bounds, flat_b.bounds)
+        && bounds_disjoint(ba, bb)
+    {
+        if rule == OverlayRule::Intersect {
+            return Ok(MultiPolygon(Vec::new()));
+        }
+        if rule == OverlayRule::Difference {
+            return Ok(a.clone());
+        }
+    }
+    let (origin, use_i32) = match combined_frame(flat_a.bounds, flat_b.bounds) {
+        Some(frame) => frame,
+        None => return Ok(MultiPolygon(Vec::new())),
+    };
+    let cap = flat_a.coords.len() + flat_b.coords.len();
+    if use_i32 {
+        let mut ov = Overlay::<i32>::new_custom(cap, IntOverlayOptions::default(), Solver::AUTO);
+        feed_flat_i32(&mut ov, &flat_a, origin, ShapeType::Subject);
+        feed_flat_i32(&mut ov, &flat_b, origin, ShapeType::Clip);
+        let shapes = ov.overlay(rule, FillRule::EvenOdd);
+        Ok(shapes_i32_to_geo(origin, shapes))
+    } else {
+        let mut ov = Overlay::<i64>::new_custom(cap, IntOverlayOptions::default(), Solver::AUTO);
+        feed_flat_i64(&mut ov, &flat_a, ShapeType::Subject);
+        feed_flat_i64(&mut ov, &flat_b, ShapeType::Clip);
+        let shapes = ov.overlay(rule, FillRule::EvenOdd);
+        Ok(shapes_i64_to_geo(shapes))
+    }
 }
 
 /// Native `1 nm` `subject \ clip_rings` with `FillRule::NonZero` and serial solver
@@ -425,7 +606,7 @@ pub(crate) fn difference_with_nonzero_clips_mm(
         ..Solver::AUTO
     };
 
-    let arena = if use_i32 {
+    if use_i32 {
         let mut ov = Overlay::<i32>::new_custom(total_pts, IntOverlayOptions::default(), serial);
         for ring in &subj {
             ov.add_path_iter(
@@ -444,7 +625,7 @@ pub(crate) fn difference_with_nonzero_clips_mm(
             );
         }
         let shapes = ov.overlay(OverlayRule::Difference, FillRule::NonZero);
-        shapes_i32_to_arena(origin, shapes)?
+        Ok(shapes_i32_to_geo(origin, shapes))
     } else {
         let mut ov = Overlay::<i64>::new_custom(total_pts, IntOverlayOptions::default(), serial);
         for ring in &subj {
@@ -460,9 +641,8 @@ pub(crate) fn difference_with_nonzero_clips_mm(
             );
         }
         let shapes = ov.overlay(OverlayRule::Difference, FillRule::NonZero);
-        shapes_i64_to_arena(shapes)?
-    };
-    Ok(geo_from_arena(&arena))
+        Ok(shapes_i64_to_geo(shapes))
+    }
 }
 
 fn combined_frame(a: Option<[[Nm; 2]; 2]>, b: Option<[[Nm; 2]; 2]>) -> Option<([Nm; 2], bool)> {
@@ -490,6 +670,7 @@ fn combined_frame(a: Option<[[Nm; 2]; 2]>, b: Option<[[Nm; 2]; 2]>) -> Option<([
     Some(([Nm(ox), Nm(oy)], use_i32))
 }
 
+#[cfg(test)]
 fn feed_arena_i32(
     ov: &mut Overlay<i32>,
     arena: &RegionArena,
@@ -518,6 +699,7 @@ fn feed_arena_i32(
     }
 }
 
+#[cfg(test)]
 fn feed_arena_i64(ov: &mut Overlay<i64>, arena: &RegionArena, shape_type: ShapeType) {
     for r in 0..arena.ring_count() {
         ov.add_path_iter(
@@ -529,6 +711,7 @@ fn feed_arena_i64(ov: &mut Overlay<i64>, arena: &RegionArena, shape_type: ShapeT
     }
 }
 
+#[cfg(test)]
 fn shapes_i32_to_arena(
     origin: [Nm; 2],
     shapes: IntShapes<i32>,
@@ -547,6 +730,7 @@ fn shapes_i32_to_arena(
     RegionArena::from_local_i32_polygons(origin, &polys)
 }
 
+#[cfg(test)]
 fn shapes_i64_to_arena(shapes: IntShapes<i64>) -> Result<RegionArena, ManufacturingError> {
     let polys: Vec<Vec<Vec<[Nm; 2]>>> = shapes
         .into_iter()

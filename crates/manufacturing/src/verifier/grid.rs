@@ -81,12 +81,20 @@ fn delta(origin: Point, point: Point) -> [i128; 2] {
     std::array::from_fn(|axis| i128::from(point[axis]) - i128::from(origin[axis]))
 }
 
+/// Bound (`2^30` nm = `1.0737 m`) below which two-axis products `dx*px + dy*py`
+/// and `dx*py - dy*px` are strictly `< 2^61 < i64::MAX`, enabling exact 64-bit
+/// integer arithmetic with zero `i128` or 256-bit overhead.
+const FAST_CORD_BOUND: u64 = 1u64 << 30;
+
 #[derive(Clone, Copy)]
 struct Chord {
     start: Point,
     end: Point,
     vector: [i128; 2],
     length_squared: i128,
+    vector_i64: [i64; 2],
+    length_squared_i64: i64,
+    small: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -105,16 +113,21 @@ impl Parameter {
         denominator: 1,
     };
 
+    #[inline]
     fn cmp(self, other: Self) -> Ordering {
         (u128::from(self.numerator) * u128::from(other.denominator))
             .cmp(&(u128::from(other.numerator) * u128::from(self.denominator)))
     }
 
+    #[inline]
     fn cmp_projection(self, projection: i128, length_squared: i128) -> Ordering {
-        wide_product(u128::from(self.numerator), length_squared as u128).cmp(&wide_product(
-            projection as u128,
-            u128::from(self.denominator),
-        ))
+        let proj = projection as u128;
+        let len2 = length_squared as u128;
+        if proj <= u64::MAX as u128 && len2 <= u64::MAX as u128 {
+            return (u128::from(self.numerator) * len2).cmp(&(proj * u128::from(self.denominator)));
+        }
+        wide_product(u128::from(self.numerator), len2)
+            .cmp(&wide_product(proj, u128::from(self.denominator)))
     }
 }
 
@@ -128,14 +141,24 @@ impl Chord {
             return Err(failed("invalid actual chord for support replay grid"));
         }
         let vector = delta(start, end);
+        let length_squared = squared(vector);
+        let dx = end[0].wrapping_sub(start[0]);
+        let dy = end[1].wrapping_sub(start[1]);
+        let small = vector[0].unsigned_abs() < u128::from(FAST_CORD_BOUND)
+            && vector[1].unsigned_abs() < u128::from(FAST_CORD_BOUND);
+        let length_squared_i64 = if small { dx * dx + dy * dy } else { 0 };
         Ok(Self {
             start,
             end,
             vector,
-            length_squared: squared(vector),
+            length_squared,
+            vector_i64: [dx, dy],
+            length_squared_i64,
+            small,
         })
     }
 
+    #[inline]
     fn projection(self, point: Point) -> i128 {
         dot(self.vector, delta(self.start, point))
     }
@@ -174,7 +197,31 @@ impl Chord {
         })
     }
 
+    #[inline]
     fn point_within(self, point: Point, radius_squared: i128) -> bool {
+        if self.small && radius_squared <= i64::MAX as i128 {
+            let px = point[0].wrapping_sub(self.start[0]);
+            let py = point[1].wrapping_sub(self.start[1]);
+            if (px.unsigned_abs() | py.unsigned_abs()) < FAST_CORD_BOUND {
+                let r2 = radius_squared as i64;
+                let [dx, dy] = self.vector_i64;
+                let proj = dx * px + dy * py;
+                if proj <= 0 {
+                    return px * px + py * py <= r2;
+                }
+                if proj >= self.length_squared_i64 {
+                    let qx = point[0].wrapping_sub(self.end[0]);
+                    let qy = point[1].wrapping_sub(self.end[1]);
+                    if (qx.unsigned_abs() | qy.unsigned_abs()) < FAST_CORD_BOUND {
+                        return qx * qx + qy * qy <= r2;
+                    }
+                    return squared(delta(self.end, point)) <= radius_squared;
+                }
+                let area = (dx * py - dy * px).unsigned_abs();
+                return u128::from(area) * u128::from(area)
+                    <= (r2 as u128) * (self.length_squared_i64 as u128);
+            }
+        }
         let projection = self.projection(point);
         if projection <= 0 {
             return squared(delta(self.start, point)) <= radius_squared;
@@ -194,13 +241,47 @@ impl Chord {
             .all(|corner| self.point_within(corner, radius_squared))
     }
 
+    #[inline]
     fn cell_within_span(
         self,
         cell: Cell,
         radius_squared: i128,
         [start, end]: [Parameter; 2],
     ) -> bool {
+        let fast_span = self.small && radius_squared <= i64::MAX as i128;
+        let r2 = radius_squared as i64;
+        let [dx, dy] = self.vector_i64;
+        let len2_i64 = self.length_squared_i64;
+        let len2_u128 = len2_i64 as u128;
         cell.corners().into_iter().all(|corner| {
+            if fast_span {
+                let px = corner[0].wrapping_sub(self.start[0]);
+                let py = corner[1].wrapping_sub(self.start[1]);
+                if (px.unsigned_abs() | py.unsigned_abs()) < FAST_CORD_BOUND {
+                    let proj = dx * px + dy * py;
+                    let clamped = proj.clamp(0, len2_i64) as u128;
+                    if u128::from(start.numerator) * len2_u128
+                        > clamped * u128::from(start.denominator)
+                        || u128::from(end.numerator) * len2_u128
+                            < clamped * u128::from(end.denominator)
+                    {
+                        return false;
+                    }
+                    if proj <= 0 {
+                        return px * px + py * py <= r2;
+                    }
+                    if proj >= len2_i64 {
+                        let qx = corner[0].wrapping_sub(self.end[0]);
+                        let qy = corner[1].wrapping_sub(self.end[1]);
+                        if (qx.unsigned_abs() | qy.unsigned_abs()) < FAST_CORD_BOUND {
+                            return qx * qx + qy * qy <= r2;
+                        }
+                        return squared(delta(self.end, corner)) <= radius_squared;
+                    }
+                    let area = (dx * py - dy * px).unsigned_abs();
+                    return u128::from(area) * u128::from(area) <= (r2 as u128) * len2_u128;
+                }
+            }
             let projection = self.projection(corner).clamp(0, self.length_squared);
             !start
                 .cmp_projection(projection, self.length_squared)
@@ -298,23 +379,61 @@ impl Chord {
         Ok(())
     }
 
+    #[inline]
     fn cell_intersects(self, cell: Cell, radius_squared: i128) -> bool {
         let corners = cell.corners();
         let lower = corners[0];
         let upper = corners[3];
-        let bbox_overlaps = (0..2).all(|axis| {
-            lower[axis] <= self.start[axis].max(self.end[axis])
-                && upper[axis] >= self.start[axis].min(self.end[axis])
-        });
+        let bbox_overlaps = lower[0] <= self.start[0].max(self.end[0])
+            && upper[0] >= self.start[0].min(self.end[0])
+            && lower[1] <= self.start[1].max(self.end[1])
+            && upper[1] >= self.start[1].min(self.end[1]);
         if bbox_overlaps {
-            let sides = corners.map(|point| cross(self.vector, delta(self.start, point)));
-            if sides.iter().any(|side| *side <= 0) && sides.iter().any(|side| *side >= 0) {
-                return true;
+            if self.small {
+                let [dx, dy] = self.vector_i64;
+                let mut has_le = false;
+                let mut has_ge = false;
+                let mut overflowed = false;
+                for point in corners {
+                    let px = point[0].wrapping_sub(self.start[0]);
+                    let py = point[1].wrapping_sub(self.start[1]);
+                    if (px.unsigned_abs() | py.unsigned_abs()) >= FAST_CORD_BOUND {
+                        overflowed = true;
+                        break;
+                    }
+                    let side = dx * py - dy * px;
+                    has_le |= side <= 0;
+                    has_ge |= side >= 0;
+                }
+                if !overflowed {
+                    if has_le && has_ge {
+                        return true;
+                    }
+                } else {
+                    let sides = corners.map(|point| cross(self.vector, delta(self.start, point)));
+                    if sides.iter().any(|side| *side <= 0) && sides.iter().any(|side| *side >= 0) {
+                        return true;
+                    }
+                }
+            } else {
+                let sides = corners.map(|point| cross(self.vector, delta(self.start, point)));
+                if sides.iter().any(|side| *side <= 0) && sides.iter().any(|side| *side >= 0) {
+                    return true;
+                }
             }
         }
         for point in [self.start, self.end] {
-            let closest = std::array::from_fn(|axis| point[axis].clamp(lower[axis], upper[axis]));
-            if squared(delta(point, closest)) <= radius_squared {
+            let cx = point[0].clamp(lower[0], upper[0]);
+            let cy = point[1].clamp(lower[1], upper[1]);
+            let dx = cx.wrapping_sub(point[0]);
+            let dy = cy.wrapping_sub(point[1]);
+            if (dx.unsigned_abs() | dy.unsigned_abs()) < FAST_CORD_BOUND
+                && radius_squared <= i64::MAX as i128
+            {
+                if dx * dx + dy * dy <= radius_squared as i64 {
+                    return true;
+                }
+            } else if squared(delta(point, [cx, cy])) <= radius_squared {
                 return true;
             }
         }
@@ -370,14 +489,33 @@ impl Chord {
         let bottom = (start[1] - outer_radius - 1).div_euclid(CELL_TICKS);
         let top = (end[1] + outer_radius).div_euclid(CELL_TICKS);
         let rise = i128::from(end[1]) - i128::from(start[1]);
+        let run = i128::from(end[0]) - i128::from(start[0]);
+        let fast_div = rise > 0
+            && rise < i128::from(FAST_CORD_BOUND)
+            && run.unsigned_abs() < u128::from(FAST_CORD_BOUND)
+            && start[0].unsigned_abs() < FAST_CORD_BOUND;
+        let rise_i64 = rise as i64;
+        let run_i64 = run as i64;
+        let base_i64 = if fast_div { start[0] * rise_i64 } else { 0 };
         for row in bottom..=top {
             cancelled(cancel)?;
             let y_min = row * CELL_TICKS - outer_radius;
             let y_max = (row + 1) * CELL_TICKS + outer_radius;
             let [x_min, x_max, seed_x] = if rise == 0 {
                 [start[0].min(end[0]), start[0].max(end[0]), start[0]]
+            } else if fast_div {
+                let project =
+                    |height: i64| base_i64 + (height.clamp(start[1], end[1]) - start[1]) * run_i64;
+                let left = project(y_min);
+                let right = project(y_max);
+                let lo = left.min(right);
+                let hi = left.max(right);
+                [
+                    lo.div_euclid(rise_i64),
+                    -(-hi).div_euclid(rise_i64),
+                    project(row * CELL_TICKS + CELL_TICKS / 2).div_euclid(rise_i64),
+                ]
             } else {
-                let run = i128::from(end[0]) - i128::from(start[0]);
                 let project = |height: i64| {
                     i128::from(start[0]) * rise
                         + i128::from(height.clamp(start[1], end[1]) - start[1]) * run

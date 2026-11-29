@@ -79,7 +79,55 @@ enum RoundMode {
 
 /// Exact IEEE-754 `f64` rational conversion to `round(mm * scale)` in `i64`,
 /// with no intermediate floating-point rounding.
+///
+/// Uses a 3-instruction `f64` fast path whenever the product is far enough from
+/// any tie or integer boundary that `±0.5 ULP` cannot change the rounded integer;
+/// falls back to exact `u128` rational arithmetic near ties, non-finite inputs,
+/// or extreme magnitudes. Bit-identical to [`scale_f64_exact_slow`] on all `f64`.
+#[inline(always)]
 fn scale_f64_exact(mm: f64, scale: u64, max_abs: i64, mode: RoundMode) -> Result<i64, UnitsError> {
+    // For |p| <= 2^42 (~4.39e12, > 4 km in nm), 0.5 ULP(p) <= 2^-11 < 0.0005.
+    // A guard margin of 0.001 strictly dominates 0.5 ULP(p), so any value
+    // outside that band cannot cross a rounding boundary due to the single
+    // IEEE-754 rounding in `mm * (scale as f64)`.
+    const FAST_LIMIT: f64 = (1i64 << 42) as f64;
+    let p = mm * (scale as f64);
+    let abs_p = p.abs();
+    if abs_p <= FAST_LIMIT && abs_p <= (max_abs as f64 - 1.0) {
+        match mode {
+            RoundMode::NearestTiesAway => {
+                let r = p.round();
+                if (p - r).abs() < 0.499 {
+                    return Ok(r as i64);
+                }
+            }
+            RoundMode::Floor => {
+                let f = p.floor();
+                let frac = p - f;
+                if frac > 0.001 && frac < 0.999 {
+                    return Ok(f as i64);
+                }
+            }
+            RoundMode::Ceil => {
+                let c = p.ceil();
+                let frac = c - p;
+                if frac > 0.001 && frac < 0.999 {
+                    return Ok(c as i64);
+                }
+            }
+        }
+    }
+    scale_f64_exact_slow(mm, scale, max_abs, mode)
+}
+
+#[cold]
+#[inline(never)]
+fn scale_f64_exact_slow(
+    mm: f64,
+    scale: u64,
+    max_abs: i64,
+    mode: RoundMode,
+) -> Result<i64, UnitsError> {
     let bits = mm.to_bits();
     let neg = (bits >> 63) != 0;
     let exp_bits = ((bits >> 52) & 0x7FF) as i32;
@@ -818,5 +866,60 @@ mod tests {
         assert!(!LocalNm(OVERLAY_I30_MAX + 1).in_overlay_i30());
         assert_eq!(WidthNm::from_mm(0.45).unwrap(), WidthNm(450_000));
         assert_eq!(WidthNm::from_mm(-0.1), Err(UnitsError::Negative));
+    }
+
+    #[test]
+    fn fast_path_scale_f64_matches_exact_slow_path_bit_for_bit() {
+        let mut samples = vec![
+            0.0,
+            -0.0,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e9,
+            -1e9,
+            1e10,
+            -1e10,
+            169.2755,
+            -169.2755,
+            169.2755_f64.next_up(),
+            169.2755_f64.next_down(),
+            0.0005,
+            -0.0005,
+            0.0005_f64.next_up(),
+            0.0005_f64.next_down(),
+            0.000_000_5,
+            -0.000_000_5,
+        ];
+        // Sweep across ties, near-ties, and pseudo-random coordinates.
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+        for i in -5000..=5000 {
+            let base = i as f64 * 0.0005;
+            samples.push(base);
+            samples.push(base.next_up());
+            samples.push(base.next_down());
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let frac = (state >> 11) as f64 * (1.0 / (1u64 << 53) as f64);
+            samples.push((frac - 0.5) * 4000.0);
+        }
+        for (scale, max_abs) in [(1_000u64, MAX_NM / 1_000), (1_000_000u64, MAX_NM)] {
+            for mode in [
+                RoundMode::NearestTiesAway,
+                RoundMode::Floor,
+                RoundMode::Ceil,
+            ] {
+                for &mm in &samples {
+                    assert_eq!(
+                        scale_f64_exact(mm, scale, max_abs, mode),
+                        scale_f64_exact_slow(mm, scale, max_abs, mode),
+                        "mismatch for mm={mm:?} scale={scale}"
+                    );
+                }
+            }
+        }
     }
 }

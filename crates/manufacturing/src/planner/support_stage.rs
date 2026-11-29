@@ -140,7 +140,8 @@ pub(super) fn run(
          retained_support_bytes,
          anchor_owned_bytes,
          planar_work,
-         recovery| {
+         recovery,
+         existing_plain| {
             *neighborhoods.work_mut() = *planar_work;
             let outcome = (|| {
                 let entry = classifications.partition_point(|entry| entry.0 <= index);
@@ -236,6 +237,14 @@ pub(super) fn run(
                         &mut skin_command_fits,
                         cancel,
                     )?
+                } else if let Some((existing_paths, existing_fits)) = existing_plain {
+                    let reused_segments: usize = existing_paths
+                        .iter()
+                        .map(|path| path.points_mm.len().saturating_sub(1))
+                        .sum();
+                    *segments = segments.saturating_add(reused_segments);
+                    skin_command_fits = existing_fits.to_vec();
+                    existing_paths.to_vec()
                 } else {
                     let (paths, _, fits) = classified.paths(
                         elevation.z,

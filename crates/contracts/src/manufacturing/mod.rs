@@ -6336,7 +6336,24 @@ impl ManufacturingBundle {
             ));
         }
         self.summary().validate()?;
-        json_bytes(self, MAX_MANUFACTURING_BUNDLE_BYTES as usize)?;
+        // `SPMB v2` stores path geometry in compact integer columns bounded
+        // directly by `encode_bundle` / `decode_bundle`; validate an explicit
+        // structural upper bound here without formatting millions of floats to
+        // discarded JSON bytes.
+        let mut estimated_bytes: usize = 64 * 1024;
+        for layer in &self.plan.layers {
+            let layer_bytes = layer.paths.len().saturating_mul(64).saturating_add(
+                layer
+                    .paths
+                    .iter()
+                    .map(|p| p.points_mm.len().saturating_mul(24))
+                    .sum::<usize>(),
+            );
+            estimated_bytes = estimated_bytes.saturating_add(layer_bytes);
+            if estimated_bytes > MAX_MANUFACTURING_BUNDLE_BYTES as usize {
+                return Err(resource("manufacturing bundle exceeds declared byte limit"));
+            }
+        }
         Ok(())
     }
     /// Call after validation; measurements describe stored replay, not physical support.

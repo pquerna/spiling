@@ -830,6 +830,98 @@ impl PlanArena {
         self.apply_to_layers(layers, false)
     }
 
+    /// Canonicalize `PrintLayer` heights, path coordinates, widths, and layer
+    /// witnesses onto the exact `1 nm` lattice directly in place with zero
+    /// intermediate `PlanArena` allocations (used before realization so routing,
+    /// seam selection, and arc attachment see the final `1 nm` lattice).
+    pub fn canonicalize_layers_in_place(
+        layers: &mut [PrintLayer],
+    ) -> Result<(), ManufacturingError> {
+        let snap_nm = |v: f64| -> Result<f64, ManufacturingError> {
+            Nm::from_mm(v)
+                .map(Nm::to_mm)
+                .map_err(UnitsError::into_manufacturing_error)
+        };
+        let snap_width = |w: f64| -> Result<f64, ManufacturingError> {
+            WidthNm::from_mm(w)
+                .map(WidthNm::to_mm)
+                .map_err(UnitsError::into_manufacturing_error)
+        };
+        for layer in layers.iter_mut() {
+            let old_z = layer.z_mm;
+            layer.z_mm = snap_nm(layer.z_mm)?;
+            layer.lower_z_mm = snap_nm(layer.lower_z_mm)?;
+            layer.height_mm = snap_nm(layer.height_mm)?;
+            layer.section_z_mm = snap_nm(layer.section_z_mm)?;
+            for domain in &mut layer.skin_command_fits {
+                for fit in &mut domain.fits {
+                    for pt in fit.required_mm.iter_mut().chain(&mut fit.fitted_mm) {
+                        if pt[2] == old_z {
+                            pt[2] = layer.z_mm;
+                        }
+                    }
+                }
+            }
+            for plate in &mut layer.region_coverage.process_diaphragms {
+                plate.physical_z_mm[0] = snap_nm(plate.physical_z_mm[0])?;
+                plate.physical_z_mm[1] = snap_nm(plate.physical_z_mm[1])?;
+            }
+            for iface in &mut layer.region_coverage.process_interfaces {
+                iface.coordinate_mm = snap_nm(iface.coordinate_mm)?;
+                for seg in &mut iface.centerlines_mm {
+                    for pt in seg {
+                        pt[0] = snap_nm(pt[0])?;
+                        pt[1] = snap_nm(pt[1])?;
+                    }
+                }
+                for pair in &mut iface.endpoint_bonds {
+                    for bond in pair {
+                        match bond {
+                            super::ProcessEndpointBond::Wall { wall_segment_mm } => {
+                                for pt in wall_segment_mm {
+                                    pt[0] = snap_nm(pt[0])?;
+                                    pt[1] = snap_nm(pt[1])?;
+                                }
+                            }
+                            super::ProcessEndpointBond::Skin {
+                                skin_segment_mm,
+                                wall_segment_mm,
+                                ..
+                            } => {
+                                for pt in
+                                    skin_segment_mm.iter_mut().chain(wall_segment_mm.iter_mut())
+                                {
+                                    pt[0] = snap_nm(pt[0])?;
+                                    pt[1] = snap_nm(pt[1])?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for path in &mut layer.paths {
+                path.physical_z_mm[0] = snap_nm(path.physical_z_mm[0])?;
+                path.physical_z_mm[1] = snap_nm(path.physical_z_mm[1])?;
+                match &mut path.width {
+                    WidthProfile::Constant { width_mm } => {
+                        *width_mm = snap_width(*width_mm)?;
+                    }
+                    WidthProfile::PerEdge { widths_mm } => {
+                        for w in widths_mm.iter_mut() {
+                            *w = snap_width(*w)?;
+                        }
+                    }
+                }
+                for pt in &mut path.points_mm {
+                    pt[0] = snap_nm(pt[0])?;
+                    pt[1] = snap_nm(pt[1])?;
+                    pt[2] = snap_nm(pt[2])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn apply_to_layers(
         &self,
         layers: &mut [PrintLayer],

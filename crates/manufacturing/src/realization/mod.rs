@@ -92,7 +92,15 @@ fn wipe_target(
     }
 }
 
+#[inline]
 fn seg_strictly_crosses(a: [f64; 2], b: [f64; 2], p: [f64; 2], q: [f64; 2]) -> bool {
+    if a[0].max(b[0]) < p[0].min(q[0])
+        || p[0].max(q[0]) < a[0].min(b[0])
+        || a[1].max(b[1]) < p[1].min(q[1])
+        || p[1].max(q[1]) < a[1].min(b[1])
+    {
+        return false;
+    }
     let orient = |u: [f64; 2], v: [f64; 2], w: [f64; 2]| {
         (v[0] - u[0]) * (w[1] - u[1]) - (v[1] - u[1]) * (w[0] - u[0])
     };

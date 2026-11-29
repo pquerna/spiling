@@ -114,16 +114,32 @@ fn arithmetic_slack(value: f64) -> f64 {
     32.0 * f64::EPSILON * value.abs().max(1.0)
 }
 
+#[inline]
 fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
-    (a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2])
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    let m = dx.abs().max(dy.abs()).max(dz.abs());
+    if m == 0.0 {
+        0.0
+    } else if (1e-100..=1e100).contains(&m) {
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    } else {
+        dx.hypot(dy).hypot(dz)
+    }
 }
 
+#[inline]
 fn xyz_endpoint_error(point: [f64; 3]) -> Result<f64, ManufacturingError> {
-    let [x, y, z] = point;
-    Ok(program_coordinates::xyz6_coordinate_error_mm(x)?
-        .hypot(program_coordinates::xyz6_coordinate_error_mm(y)?)
-        .hypot(program_coordinates::xyz6_coordinate_error_mm(z)?)
-        .next_up())
+    let ex = program_coordinates::xyz6_coordinate_error_mm(point[0])?;
+    let ey = program_coordinates::xyz6_coordinate_error_mm(point[1])?;
+    let ez = program_coordinates::xyz6_coordinate_error_mm(point[2])?;
+    let sum = ex * ex + ey * ey + ez * ez;
+    if sum == 0.0 {
+        Ok(0.0_f64.next_up())
+    } else {
+        Ok(sum.sqrt().next_up())
+    }
 }
 
 /// Binary parsing uncertainty of an actual decoded E8 endpoint, not the
@@ -2002,7 +2018,11 @@ fn verify_reader(
                         .max(0.0);
                     // A bead's lateral error is in XY; its Z is enclosed by the
                     // bead height checks.
-                    let lateral = |a: [f64; 3], b: [f64; 3]| (a[0] - b[0]).hypot(a[1] - b[1]);
+                    let lateral = |a: [f64; 3], b: [f64; 3]| {
+                        let dx = a[0] - b[0];
+                        let dy = a[1] - b[1];
+                        (dx * dx + dy * dy).sqrt()
+                    };
                     // An arc replays through its rounded I/J centre, which moves
                     // the decoded curve up to half a step on each axis on its own.
                     let centre_rounding = std::f64::consts::SQRT_2 * XYZ_HALF_STEP;

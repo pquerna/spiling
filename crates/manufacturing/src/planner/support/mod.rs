@@ -876,6 +876,7 @@ pub(super) fn realize(
         usize,
         &mut usize,
         Option<&mut super::classification::ComponentAnchorCheck<'_>>,
+        Option<(&[DepositionPath], &[SkinCommandFitDomain])>,
     ) -> Result<RasterCandidate, ManufacturingError>,
     mut project_voids: impl FnMut(
         &[[[f64; 2]; 2]],
@@ -1109,6 +1110,11 @@ pub(super) fn realize(
                         };
                     let raster_before = work;
                     let t2 = split.start();
+                    let existing_plain = (!recover_components
+                        && layer.region_coverage.process_interfaces.is_empty()
+                        && layer.region_coverage.skin_bridge_domains.is_empty()
+                        && !layer.paths.iter().any(|p| p.kind == DepositionKind::Bridge))
+                    .then_some((layer.paths.as_slice(), layer.skin_command_fits.as_slice()));
                     let candidate = raster(
                         index,
                         axis,
@@ -1118,6 +1124,7 @@ pub(super) fn realize(
                         staged_anchor_bytes,
                         &mut work,
                         recovery,
+                        existing_plain,
                     );
                     exclude_object_raster_work(&mut foreign_work, raster_before, work)?;
                     let mut candidate = candidate?;
@@ -2281,6 +2288,7 @@ pub(super) fn realize(
                     staged_anchor_bytes,
                     &mut work,
                     Some(&mut check_component),
+                    None,
                 );
                 exclude_object_raster_work(&mut foreign_work, raster_before, work)?;
                 let mut candidate = candidate?;
@@ -2414,6 +2422,13 @@ pub(super) fn realize(
                         };
                     let raster_before = work;
                     let t2 = split.start();
+                    let existing_plain = (!recover_components
+                        && layer.region_coverage.process_interfaces.is_empty()
+                        && layer.region_coverage.skin_bridge_domains.is_empty()
+                        && !layer.paths[begin..]
+                            .iter()
+                            .any(|p| p.kind == DepositionKind::Bridge))
+                    .then_some((&layer.paths[begin..], layer.skin_command_fits.as_slice()));
                     let candidate = raster(
                         index,
                         axis,
@@ -2423,6 +2438,7 @@ pub(super) fn realize(
                         staged_anchor_bytes,
                         &mut work,
                         recovery,
+                        existing_plain,
                     );
                     exclude_object_raster_work(&mut foreign_work, raster_before, work)?;
                     let mut candidate = candidate?;
@@ -4385,7 +4401,7 @@ mod tests {
                     &mut spiling_geometry::GeometryWorkBudget::compile(),
                     false,
                     &mut bank,
-                    |index, _, _, _, _, _, _, _| {
+                    |index, _, _, _, _, _, _, _, _| {
                         Ok(RasterCandidate {
                             paths: candidates[index].clone(),
                             whole_rows: Vec::new(),

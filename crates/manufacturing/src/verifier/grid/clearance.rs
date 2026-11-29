@@ -57,16 +57,26 @@ impl Road {
         } = input;
         let chord = Chord::new([from[0], from[1]], [to[0], to[1]])?;
         let bead_height = -enclosed_vertical_gap_mm(physical_z[0], physical_z[1])?;
-        let [mut lower, mut upper] = [f64::INFINITY, f64::NEG_INFINITY];
-        for tick in [from[2], to[2]] {
-            let top = tick as f64 / 1_000_000.0;
+        let [lower, upper] = if from[2] == to[2] {
+            let top = from[2] as f64 / 1_000_000.0;
             let error = xyz6_coordinate_error_mm(top)?;
-            lower = lower.min(enclosed_vertical_gap_mm(
-                enclosed_vertical_gap_mm(top, bead_height)?,
-                error,
-            )?);
-            upper = upper.max(-enclosed_vertical_gap_mm(-top, error)?);
-        }
+            [
+                enclosed_vertical_gap_mm(enclosed_vertical_gap_mm(top, bead_height)?, error)?,
+                -enclosed_vertical_gap_mm(-top, error)?,
+            ]
+        } else {
+            let [mut lower, mut upper] = [f64::INFINITY, f64::NEG_INFINITY];
+            for tick in [from[2], to[2]] {
+                let top = tick as f64 / 1_000_000.0;
+                let error = xyz6_coordinate_error_mm(top)?;
+                lower = lower.min(enclosed_vertical_gap_mm(
+                    enclosed_vertical_gap_mm(top, bead_height)?,
+                    error,
+                )?);
+                upper = upper.max(-enclosed_vertical_gap_mm(-top, error)?);
+            }
+            [lower, upper]
+        };
         Ok(Self {
             chord,
             height: [lower, upper],
@@ -931,33 +941,35 @@ impl Rows {
         work: &mut usize,
         cancel: &AtomicBool,
     ) -> Result<(), ManufacturingError> {
+        debit(work, self.entries.len(), cancel)?;
         for entry in &self.entries {
-            debit(work, 1, cancel)?;
             buckets[(entry.row - first) as usize].end += 1;
         }
+        debit(work, buckets.len(), cancel)?;
         let mut end = 0;
         for bucket in &mut *buckets {
-            debit(work, 1, cancel)?;
             bucket.next = end;
             end += bucket.end;
             bucket.end = end;
         }
+        let mut swaps = 0usize;
         for index in 0..buckets.len() {
             while buckets[index].next < buckets[index].end {
-                debit(work, 1, cancel)?;
+                swaps = swaps.saturating_add(1);
                 let current = buckets[index].next;
                 let target = &mut buckets[(self.entries[current].row - first) as usize];
                 self.entries.swap(current, target.next);
                 target.next += 1;
             }
         }
+        debit(work, swaps, cancel)?;
         // Rows are disjoint ranges, so each sorts on its own; keys are
         // unique per row, so the order is the same on any thread.
         let sorted = sort_rows(&mut self.entries, buckets, 0, cancel)?;
         debit(work, sorted, cancel)?;
+        debit(work, buckets.len(), cancel)?;
         let mut start = 0;
         for (entry, bucket) in self.entries.iter_mut().zip(&*buckets) {
-            debit(work, 1, cancel)?;
             entry.row = start as i64;
             start = bucket.end;
         }
@@ -1026,6 +1038,7 @@ impl Rows {
         admission.release(self.entries);
     }
 
+    #[inline]
     pub(super) fn intersect(&self, row: i64, first: i64, last: i64) -> &[Incidence] {
         let Some(directory) = &self.directory else {
             let start = self
@@ -1050,9 +1063,32 @@ impl Rows {
             self.entries[offset + 1].row as usize
         };
         let entries = &self.entries[start..end];
-        let start = entries.partition_point(|entry| entry.prefix_right < first);
-        let end = entries[start..].partition_point(|entry| entry.left <= last);
-        &entries[start..start + end]
+        if entries.is_empty()
+            || entries[entries.len() - 1].prefix_right < first
+            || entries[0].left > last
+        {
+            return &[];
+        }
+        let s = if entries.len() <= 16 {
+            let mut idx = 0;
+            while idx < entries.len() && entries[idx].prefix_right < first {
+                idx += 1;
+            }
+            idx
+        } else {
+            entries.partition_point(|entry| entry.prefix_right < first)
+        };
+        let tail = &entries[s..];
+        let e = if tail.len() <= 16 {
+            let mut idx = 0;
+            while idx < tail.len() && tail[idx].left <= last {
+                idx += 1;
+            }
+            idx
+        } else {
+            tail.partition_point(|entry| entry.left <= last)
+        };
+        &tail[..e]
     }
 }
 

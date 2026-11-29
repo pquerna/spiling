@@ -700,18 +700,24 @@ impl Raster<'_> {
         let col_limit = col_origin + width * 64;
         let mut data = self.zeroed(rows * width)?;
         let mut crossings: Vec<(u32, f64)> = Vec::new();
+        let mut row_counts: Vec<u32> = Vec::new();
+        let mut bucketed: Vec<f64> = Vec::new();
         let mut total_work = 0usize;
-        let centre = |x: f64| ((x - frame.origin[0]) / frame.cell - 0.5).ceil();
+        let ox = frame.origin[0];
+        let oy = frame.origin[1];
+        let cell = frame.cell;
+        let inv_cell = 1.0 / cell;
+        let cols_f = frame.cols as f64;
+        let rows_f = frame.rows as f64;
+        let centre = |x: f64| ((x - ox) * inv_cell - 0.5).ceil();
         for polygon in polygons {
             check_cancel(self.cancel)?;
             crossings.clear();
             for [a, b] in edges(polygon) {
                 if a[1] != b[1] {
                     let (lo, hi) = (a[1].min(b[1]), a[1].max(b[1]));
-                    let first = ((lo - frame.origin[1]) / frame.cell - 1.5).ceil().max(0.0);
-                    let last = ((hi - frame.origin[1]) / frame.cell + 0.5)
-                        .ceil()
-                        .min(frame.rows as f64);
+                    let first = ((lo - oy) * inv_cell - 1.5).ceil().max(0.0);
+                    let last = ((hi - oy) * inv_cell + 0.5).ceil().min(rows_f);
                     if !(first.is_finite() && last.is_finite()) {
                         return Err(error(
                             ManufacturingErrorCode::NativeConditioningFailure,
@@ -724,7 +730,7 @@ impl Raster<'_> {
                         total_work = total_work.saturating_add(last - first);
                         let dx_over_dy = (b[0] - a[0]) / (b[1] - a[1]);
                         for row in first..last {
-                            let y = frame.y(row as f64 + 0.5);
+                            let y = oy + (row as f64 + 0.5) * cell;
                             if (a[1] <= y) == (b[1] <= y) {
                                 continue;
                             }
@@ -743,7 +749,11 @@ impl Raster<'_> {
                 }
                 total_work = total_work.saturating_add(er1 - er0 + 1);
                 if a[1] == b[1] {
-                    if let Some((ec0, ec1)) = frame.touching(0, a[0].min(b[0]), a[0].max(b[0])) {
+                    let u0 = (a[0].min(b[0]) - GUARD_MM - ox) * inv_cell;
+                    let u1 = (a[0].max(b[0]) + GUARD_MM - ox) * inv_cell;
+                    if u1 >= 0.0 && u0 < cols_f {
+                        let ec0 = if u0 <= 0.0 { 0 } else { u0 as usize };
+                        let ec1 = (u1 as usize).min(frame.cols - 1);
                         let from = ec0.max(col_origin);
                         let to = (ec1 + 1).min(col_limit);
                         if from < to {
@@ -758,13 +768,18 @@ impl Raster<'_> {
                     let inv_dy = 1.0 / (q[1] - p[1]);
                     let dx = q[0] - p[0];
                     for row in er0..=er1 {
-                        let sy0 = frame.y(row as f64) - GUARD_MM;
-                        let sy1 = frame.y((row + 1) as f64) + GUARD_MM;
+                        let sy0 = oy + row as f64 * cell - GUARD_MM;
+                        let sy1 = oy + (row + 1) as f64 * cell + GUARD_MM;
                         let t0 = ((sy0 - p[1]) * inv_dy).clamp(0.0, 1.0);
                         let t1 = ((sy1 - p[1]) * inv_dy).clamp(0.0, 1.0);
                         let x0 = p[0] + dx * t0;
                         let x1 = p[0] + dx * t1;
-                        if let Some((ec0, ec1)) = frame.touching(0, x0.min(x1), x0.max(x1)) {
+                        let (lo_x, hi_x) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+                        let u0 = (lo_x - GUARD_MM - ox) * inv_cell;
+                        let u1 = (hi_x + GUARD_MM - ox) * inv_cell;
+                        if u1 >= 0.0 && u0 < cols_f {
+                            let ec0 = if u0 <= 0.0 { 0 } else { u0 as usize };
+                            let ec1 = (u1 as usize).min(frame.cols - 1);
                             let from = ec0.max(col_origin);
                             let to = (ec1 + 1).min(col_limit);
                             if from < to {
@@ -775,24 +790,87 @@ impl Raster<'_> {
                     }
                 }
             }
-            crossings.sort_unstable_by(|p, q| p.0.cmp(&q.0).then(p.1.total_cmp(&q.1)));
-            let (pairs, odd) = crossings.as_chunks::<2>();
-            for &[(row, from), (other, to)] in pairs {
-                if row != other || !odd.is_empty() {
+            if crossings.len() > 64 && rows <= 65_536 {
+                row_counts.clear();
+                row_counts.resize(rows, 0);
+                let mut total_in_window = 0usize;
+                for &(r, _) in &crossings {
+                    let r = r as usize;
+                    if r >= row0 && r < row0 + rows {
+                        row_counts[r - row0] += 1;
+                        total_in_window += 1;
+                    }
+                }
+                let mut odd_row = false;
+                let mut offset = 0usize;
+                for count in &mut row_counts {
+                    let c = *count as usize;
+                    if !c.is_multiple_of(2) {
+                        odd_row = true;
+                        break;
+                    }
+                    *count = offset as u32;
+                    offset += c;
+                }
+                if odd_row || !crossings.len().is_multiple_of(2) {
                     return Err(error(
                         ManufacturingErrorCode::NativeConditioningFailure,
                         "support grid polygon ring is not closed",
                     ));
                 }
-                let row = row as usize;
-                if row < row0 || row >= row0 + rows {
-                    continue;
+                bucketed.resize(total_in_window, 0.0);
+                let mut cursor = row_counts.clone();
+                for &(r, x) in &crossings {
+                    let r = r as usize;
+                    if r >= row0 && r < row0 + rows {
+                        let slot = &mut cursor[r - row0];
+                        bucketed[*slot as usize] = x;
+                        *slot += 1;
+                    }
                 }
-                let from = (centre(from).clamp(0.0, frame.cols as f64) as usize).max(col_origin);
-                let to = (centre(to).clamp(0.0, frame.cols as f64) as usize).min(col_limit);
-                if from < to {
-                    let slice = &mut data[(row - row0) * width..][..width];
-                    set_range(slice, from - col_origin, to - col_origin);
+                for rel in 0..rows {
+                    let start = row_counts[rel] as usize;
+                    let end = cursor[rel] as usize;
+                    if start == end {
+                        continue;
+                    }
+                    let xs = &mut bucketed[start..end];
+                    if xs.len() == 2 {
+                        if xs[0] > xs[1] {
+                            xs.swap(0, 1);
+                        }
+                    } else {
+                        xs.sort_unstable_by(f64::total_cmp);
+                    }
+                    let slice = &mut data[rel * width..][..width];
+                    for &[from_x, to_x] in xs.as_chunks::<2>().0 {
+                        let from = (centre(from_x).clamp(0.0, cols_f) as usize).max(col_origin);
+                        let to = (centre(to_x).clamp(0.0, cols_f) as usize).min(col_limit);
+                        if from < to {
+                            set_range(slice, from - col_origin, to - col_origin);
+                        }
+                    }
+                }
+            } else {
+                crossings.sort_unstable_by(|p, q| p.0.cmp(&q.0).then(p.1.total_cmp(&q.1)));
+                let (pairs, odd) = crossings.as_chunks::<2>();
+                for &[(row, from), (other, to)] in pairs {
+                    if row != other || !odd.is_empty() {
+                        return Err(error(
+                            ManufacturingErrorCode::NativeConditioningFailure,
+                            "support grid polygon ring is not closed",
+                        ));
+                    }
+                    let row = row as usize;
+                    if row < row0 || row >= row0 + rows {
+                        continue;
+                    }
+                    let from = (centre(from).clamp(0.0, cols_f) as usize).max(col_origin);
+                    let to = (centre(to).clamp(0.0, cols_f) as usize).min(col_limit);
+                    if from < to {
+                        let slice = &mut data[(row - row0) * width..][..width];
+                        set_range(slice, from - col_origin, to - col_origin);
+                    }
                 }
             }
         }
@@ -856,8 +934,17 @@ impl Raster<'_> {
         groups: &[G],
     ) -> Result<Vec<Option<Bits>>, ManufacturingError> {
         use rayon::prelude::*;
-        const POLY_CHUNK: usize = 4;
         let working_set = crate::working_set::current();
+        let non_empty_groups = groups.iter().filter(|g| !g.as_ref().is_empty()).count();
+        let total_polys: usize = groups.iter().map(|g| g.as_ref().len()).sum();
+        // When many groups already run in parallel across Rayon, keep each group
+        // intact to avoid redundant full-frame bitmap allocations and union_many
+        // merges; split large groups only when few groups are active.
+        let poly_chunk = if non_empty_groups >= 16 {
+            usize::MAX
+        } else {
+            (total_polys / 16).max(16)
+        };
         let mut tasks: Vec<(usize, &[&'p Polygon<f64>])> = Vec::new();
         let mut group_task_counts = vec![0usize; groups.len()];
         for (group_idx, group) in groups.iter().enumerate() {
@@ -865,7 +952,7 @@ impl Raster<'_> {
             if slice.is_empty() {
                 continue;
             }
-            for chunk in slice.chunks(POLY_CHUNK) {
+            for chunk in slice.chunks(poly_chunk) {
                 tasks.push((group_idx, chunk));
                 group_task_counts[group_idx] += 1;
             }
