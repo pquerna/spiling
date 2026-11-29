@@ -91,6 +91,10 @@ pub(crate) enum JobResult {
         diff: CadRevisionDiff,
         applied: bool,
     },
+    OrientationsProposed {
+        occurrence_id: OccurrenceId,
+        proposals: Vec<OrientationProposal>,
+    },
     ProjectSaved {
         info: ProjectInfo,
     },

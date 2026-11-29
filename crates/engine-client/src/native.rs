@@ -11,8 +11,8 @@ use spiling_contracts::{
     geometry::{
         ArtifactChunkMetadata, ArtifactSummary, BedGroupPlacement, CadRevisionDiff, DefinitionId,
         GeometryCommand, GeometryError, GeometryErrorCode, GeometryResponse, JobError, JobResult,
-        MAX_GEOMETRY_CHUNK_BYTES, ModelImportOptions, NativePath, OccurrenceId, SceneSummary,
-        SessionId, SourceDisplayDemand, SourceHash,
+        MAX_GEOMETRY_CHUNK_BYTES, ModelImportOptions, NativePath, OccurrenceId, OrientationGoal,
+        OrientationProposal, SceneSummary, SessionId, SourceDisplayDemand, SourceHash,
     },
     manufacturing::{
         DeliveryPackageDescriptor, MAX_DELIVERY_PACKAGE_BYTES, MAX_MANUFACTURING_BUNDLE_BYTES,
@@ -437,6 +437,17 @@ impl EngineRpc {
             GeometryCall::ReloadDefinition(request) => {
                 let operation = client
                     .reload_definition(self.request(bounded(request)?))
+                    .await
+                    .map_err(rpc_error)?
+                    .into_inner();
+                Ok(GeometryResponse::OperationAccepted {
+                    operation: native::native_operation_view(&operation)
+                        .map_err(ClientError::Protocol)?,
+                })
+            }
+            GeometryCall::ProposeOrientations(request) => {
+                let operation = client
+                    .propose_orientations(self.request(bounded(request)?))
                     .await
                     .map_err(rpc_error)?
                     .into_inner();
@@ -885,6 +896,29 @@ impl EngineRpc {
         center_xy: bool,
         auto_orient: bool,
     ) -> Result<(SceneSummary, BedGroupPlacement), ClientError> {
+        self.place_on_bed_with_goal(
+            scene,
+            project_revision,
+            occurrence_id,
+            center_xy,
+            auto_orient,
+            None,
+            None,
+        )
+        .await
+    }
+    /// Same bed placement rule with optional explicit orientation goal and load axis.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn place_on_bed_with_goal(
+        &self,
+        scene: &SceneSummary,
+        project_revision: ProjectRevision,
+        occurrence_id: Option<OccurrenceId>,
+        center_xy: bool,
+        auto_orient: bool,
+        orientation_goal: Option<OrientationGoal>,
+        load_axis_local: Option<[f64; 3]>,
+    ) -> Result<(SceneSummary, BedGroupPlacement), ClientError> {
         let response = self
             .geometry(GeometryCommand::PlaceOnBed {
                 session_id: scene.session_id.clone(),
@@ -893,6 +927,8 @@ impl EngineRpc {
                 occurrence_id,
                 center_xy,
                 auto_orient,
+                orientation_goal,
+                load_axis_local,
             })
             .await?;
         let GeometryResponse::OperationAccepted { operation } = response else {
@@ -1010,6 +1046,66 @@ impl EngineRpc {
             ));
         }
         Ok((summary, diff, applied))
+    }
+
+    /// Evaluate ranked multi-option orientation proposals for one occurrence.
+    pub async fn propose_orientations(
+        &self,
+        scene: &SceneSummary,
+        project_revision: ProjectRevision,
+        occurrence_id: OccurrenceId,
+        load_axis_local: Option<[f64; 3]>,
+    ) -> Result<(OccurrenceId, Vec<OrientationProposal>), ClientError> {
+        let response = self
+            .geometry(GeometryCommand::ProposeOrientations {
+                session_id: scene.session_id.clone(),
+                base_revision: scene.revision,
+                project_revision,
+                occurrence_id,
+                load_axis_local,
+            })
+            .await?;
+        let GeometryResponse::OperationAccepted { operation } = response else {
+            return Err(ClientError::Protocol(
+                "propose orientations operation was not admitted".into(),
+            ));
+        };
+        let name = operation.name.clone();
+        let mut terminal = operation;
+        if !terminal.done {
+            let mut watch = self.watch_operation(name.clone()).await?;
+            loop {
+                let operation = watch.message().await.map_err(rpc_error)?.ok_or_else(|| {
+                    ClientError::Protocol(
+                        "propose orientations observation ended before a terminal result".into(),
+                    )
+                })?;
+                if operation.name != name {
+                    return Err(ClientError::Protocol(
+                        "propose orientations observation name mismatch".into(),
+                    ));
+                }
+                let operation = self.resolve_operation(operation).await?;
+                terminal =
+                    native::native_operation_view(&operation).map_err(ClientError::Protocol)?;
+                if terminal.done {
+                    break;
+                }
+            }
+        }
+        if let Some(error) = terminal.error {
+            return Err(domain_error(error));
+        }
+        let Some(JobResult::OrientationsProposed {
+            occurrence_id: returned_id,
+            proposals,
+        }) = terminal.result
+        else {
+            return Err(ClientError::Protocol(
+                "propose orientations result missing".into(),
+            ));
+        };
+        Ok((returned_id, proposals))
     }
 
     pub async fn fetch_stock_report(
@@ -1484,6 +1580,40 @@ impl EngineClient {
                 center_xy,
                 auto_orient,
             )
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn place_on_bed_with_goal(
+        &self,
+        scene: &SceneSummary,
+        project_revision: ProjectRevision,
+        occurrence_id: Option<OccurrenceId>,
+        center_xy: bool,
+        auto_orient: bool,
+        orientation_goal: Option<OrientationGoal>,
+        load_axis_local: Option<[f64; 3]>,
+    ) -> Result<(SceneSummary, BedGroupPlacement), ClientError> {
+        self.rpc
+            .place_on_bed_with_goal(
+                scene,
+                project_revision,
+                occurrence_id,
+                center_xy,
+                auto_orient,
+                orientation_goal,
+                load_axis_local,
+            )
+            .await
+    }
+    pub async fn propose_orientations(
+        &self,
+        scene: &SceneSummary,
+        project_revision: ProjectRevision,
+        occurrence_id: OccurrenceId,
+        load_axis_local: Option<[f64; 3]>,
+    ) -> Result<(OccurrenceId, Vec<OrientationProposal>), ClientError> {
+        self.rpc
+            .propose_orientations(scene, project_revision, occurrence_id, load_axis_local)
             .await
     }
     #[allow(clippy::too_many_arguments)]

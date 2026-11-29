@@ -1065,6 +1065,7 @@ pub enum GeometryCall {
     StartSection(rpc::StartSectionRequest),
     PlaceOnBed(rpc::PlaceOnBedRequest),
     ReloadDefinition(rpc::ReloadDefinitionRequest),
+    ProposeOrientations(rpc::ProposeOrientationsRequest),
     PrepareLayout(rpc::PrepareLayoutRequest),
 }
 impl TryFrom<rpc::AddInstanceRequest> for GeometryCommand {
@@ -1290,6 +1291,8 @@ pub fn geometry_call(command: GeometryCommand, id: &str) -> Result<GeometryCall,
             occurrence_id,
             center_xy,
             auto_orient,
+            orientation_goal,
+            load_axis_local,
         } => {
             return Ok(GeometryCall::PlaceOnBed(rpc::PlaceOnBedRequest {
                 parent: format!("sessions/{}", session_id.as_str()),
@@ -1299,7 +1302,31 @@ pub fn geometry_call(command: GeometryCommand, id: &str) -> Result<GeometryCall,
                 center_xy,
                 occurrence_id: occurrence_id.map(OccurrenceId::get),
                 auto_orient,
+                orientation_goal: orientation_goal.map(super::auto_orient::goal_to_i32),
+                load_axis_local: load_axis_local
+                    .map(super::auto_orient::vec3_to_wire)
+                    .transpose()?,
             }));
+        }
+        GeometryCommand::ProposeOrientations {
+            session_id,
+            base_revision,
+            project_revision,
+            occurrence_id,
+            load_axis_local,
+        } => {
+            return Ok(GeometryCall::ProposeOrientations(
+                rpc::ProposeOrientationsRequest {
+                    parent: format!("sessions/{}", session_id.as_str()),
+                    request_id: id.into(),
+                    base_revision: base_revision.get(),
+                    project_revision: project_revision.0,
+                    occurrence_id: occurrence_id.get(),
+                    load_axis_local: load_axis_local
+                        .map(super::auto_orient::vec3_to_wire)
+                        .transpose()?,
+                },
+            ));
         }
         GeometryCommand::ReloadDefinition {
             session_id,
@@ -2085,14 +2112,25 @@ mod tests {
                 occurrence_id: None,
                 center_xy: true,
                 auto_orient: false,
+                orientation_goal: None,
+                load_axis_local: None,
             },
             GeometryCommand::PlaceOnBed {
-                session_id: session,
+                session_id: session.clone(),
                 base_revision: SceneRevision(4),
                 project_revision: crate::project::ProjectRevision(9),
                 occurrence_id: Some(OccurrenceId::new(2).unwrap()),
                 center_xy: false,
                 auto_orient: true,
+                orientation_goal: Some(OrientationGoal::Fastest),
+                load_axis_local: Some([0.0, 0.0, 1.0]),
+            },
+            GeometryCommand::ProposeOrientations {
+                session_id: session,
+                base_revision: SceneRevision(4),
+                project_revision: crate::project::ProjectRevision(9),
+                occurrence_id: OccurrenceId::new(2).unwrap(),
+                load_axis_local: Some([1.0, 0.0, 0.0]),
             },
         ];
         let id = SessionId::new();
@@ -2113,6 +2151,10 @@ mod tests {
                     GeometryCommand::try_from(request).unwrap()
                 }
                 GeometryCall::ReloadDefinition(request) => {
+                    assert_eq!(request.request_id, id.as_str());
+                    GeometryCommand::try_from(request).unwrap()
+                }
+                GeometryCall::ProposeOrientations(request) => {
                     assert_eq!(request.request_id, id.as_str());
                     GeometryCommand::try_from(request).unwrap()
                 }

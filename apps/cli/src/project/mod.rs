@@ -127,6 +127,8 @@ enum Operation {
     /// The engine's one placement rule: the named part, or every part of
     /// the plate as one rigid group; `(center_xy, auto_orient)`.
     PlaceOnBed(Option<OccurrenceId>, bool, bool),
+    OrientGoal(OccurrenceId, OrientationGoal, Option<[f64; 3]>),
+    ProposeOrientations(OccurrenceId, Option<[f64; 3]>),
     PrepareLayout(LayoutRequest),
     ApplyLayout,
     Remove(OccurrenceId),
@@ -377,6 +379,7 @@ pub fn parse(
     let mut operations = Vec::new();
     let mut import_options = ModelImportOptions::default();
     let mut confirm_ambiguous = false;
+    let mut load_axis_local: Option<[f64; 3]> = None;
     let mut layout_style = LayoutStyle::Balanced;
     let mut plane = None;
     let mut output = None;
@@ -1004,6 +1007,46 @@ pub fn parse(
                 )?;
                 operations.push(Operation::PlaceOnBed(Some(id), center, auto_orient));
             }
+            Some("--load-axis") => {
+                let raw = text(&mut args, "--load-axis x,y,z")?;
+                let comps: Vec<f64> = raw
+                    .split(',')
+                    .map(|c| c.trim().parse::<f64>())
+                    .collect::<Result<Vec<_>, _>>()?;
+                if comps.len() != 3 || !comps.iter().all(|c| c.is_finite()) {
+                    return Err(
+                        "--load-axis expects three finite comma-separated numbers x,y,z".into(),
+                    );
+                }
+                load_axis_local = Some([comps[0], comps[1], comps[2]]);
+            }
+            Some("--propose-orientations") => {
+                let id = OccurrenceId::new(text(&mut args, "--propose-orientations")?.parse()?)?;
+                operations.push(Operation::ProposeOrientations(id, None));
+            }
+            Some("--orient-goal") => {
+                let spec = text(
+                    &mut args,
+                    "--orient-goal <occurrence_id>:<least-support|fastest|cosmetic|strongest>",
+                )?;
+                let (occ_raw, goal_raw) = spec.split_once(':').ok_or(
+                    "--orient-goal expects <occurrence_id>:<least-support|fastest|cosmetic|strongest>",
+                )?;
+                let id = OccurrenceId::new(occ_raw.parse()?)?;
+                let goal = match goal_raw {
+                    "least-support" => OrientationGoal::LeastSupport,
+                    "fastest" => OrientationGoal::Fastest,
+                    "cosmetic" => OrientationGoal::BestCosmeticSurface,
+                    "strongest" => OrientationGoal::StrongestLoadAxis,
+                    other => {
+                        return Err(format!(
+                            "--orient-goal must be least-support, fastest, cosmetic, or strongest, not {other:?}"
+                        )
+                        .into());
+                    }
+                };
+                operations.push(Operation::OrientGoal(id, goal, None));
+            }
             Some("--compile") => operations.push(Operation::Compile),
             Some("--verify") => operations.push(Operation::Verify),
             Some("--manufacturing-out") => {
@@ -1122,6 +1165,11 @@ pub fn parse(
         {
             *confirm = confirm_ambiguous;
         }
+        if let Operation::ProposeOrientations(_, axis) | Operation::OrientGoal(_, _, axis) =
+            operation
+        {
+            *axis = load_axis_local;
+        }
         if let Operation::Defaults(_, q, s, si, p) = operation {
             defaults_ops += 1;
             *q = quality.unwrap_or(QualityPreset::Standard);
@@ -1151,6 +1199,7 @@ pub fn parse(
                             preview_only: true,
                             ..
                         }
+                        | Operation::ProposeOrientations(..)
                         | Operation::Analysis(analysis::Action::Run(..))
                         | Operation::Analysis(analysis::Action::Return(..))
                         | Operation::Analysis(analysis::Action::Saved(..))
@@ -3456,6 +3505,48 @@ async fn execute(
                     }
                     .into());
                 }
+            }
+            Operation::OrientGoal(occurrence_id, goal, axis) => {
+                label = "orient_goal";
+                let summary = geometry::scene(client, &session).await?;
+                let project_revision = info(client).await?.revision;
+                let (_, placement) = client
+                    .place_on_bed_with_goal(
+                        &summary,
+                        project_revision,
+                        Some(occurrence_id),
+                        false,
+                        true,
+                        Some(goal),
+                        axis,
+                    )
+                    .await?;
+                if placement.outcome == BedGroupOutcome::DoesNotFit {
+                    return Err(BuildEnvelopeExceeded {
+                        placed_bounds_mm: placement.placed_bounds_mm,
+                        build_envelope: placement.build_envelope_mm,
+                    }
+                    .into());
+                }
+                history.push(serde_json::json!({
+                    "step": "orient_goal",
+                    "occurrence_id": occurrence_id,
+                    "goal": goal,
+                    "outcome": placement.outcome,
+                }));
+            }
+            Operation::ProposeOrientations(occurrence_id, axis) => {
+                label = "propose_orientations";
+                let summary = geometry::scene(client, &session).await?;
+                let project_revision = info(client).await?.revision;
+                let (returned_id, proposals) = client
+                    .propose_orientations(&summary, project_revision, occurrence_id, axis)
+                    .await?;
+                history.push(serde_json::json!({
+                    "step": "propose_orientations",
+                    "occurrence_id": returned_id,
+                    "proposals": proposals,
+                }));
             }
             Operation::Remove(occurrence_id) => {
                 label = "remove";

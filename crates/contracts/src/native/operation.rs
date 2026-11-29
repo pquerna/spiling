@@ -563,6 +563,11 @@ pub fn native_operation_view(
                     return Err("definition reload capture session mismatch".into());
                 }
             }
+            JobResult::OrientationsProposed { .. } => {
+                if !meta.outputs.is_empty() {
+                    return Err("orientation proposal must not publish binary outputs".into());
+                }
+            }
             JobResult::Scene { summary } => {
                 if summary.session_id != session_id {
                     return Err("scene result session mismatch".into());
@@ -855,6 +860,15 @@ impl TryFrom<rpc::NativeOperationResult> for JobResult {
                 diff: required(value.diff, "definition reload diff")?.try_into()?,
                 applied: value.applied,
             },
+            R::OrientationsProposed(value) => Self::OrientationsProposed {
+                occurrence_id: OccurrenceId::new(value.occurrence_id)
+                    .map_err(|error| error.to_string())?,
+                proposals: value
+                    .proposals
+                    .into_iter()
+                    .map(OrientationProposal::try_from)
+                    .collect::<Result<Vec<_>, _>>()?,
+            },
             R::ManufacturingCompiled(v) => {
                 let record: ManufacturingArtifactRecord =
                     required(v.record, "manufacturing record")?.try_into()?;
@@ -1050,6 +1064,16 @@ impl TryFrom<JobResult> for rpc::NativeOperationResult {
                 summary: Some(summary.try_into()?),
                 diff: Some(diff.try_into()?),
                 applied,
+            }),
+            JobResult::OrientationsProposed {
+                occurrence_id,
+                proposals,
+            } => R::OrientationsProposed(rpc::OrientationsProposedResult {
+                occurrence_id: occurrence_id.get(),
+                proposals: proposals
+                    .into_iter()
+                    .map(rpc::OrientationProposal::try_from)
+                    .collect::<Result<Vec<_>, _>>()?,
             }),
             JobResult::ProjectSaved { info } => {
                 if info.save_uncertain {

@@ -21,6 +21,14 @@ impl TryFrom<rpc::PlaceOnBedRequest> for GeometryCommand {
                 .map_err(|error| error.to_string())?,
             center_xy: value.center_xy,
             auto_orient: value.auto_orient,
+            orientation_goal: value
+                .orientation_goal
+                .map(super::auto_orient::goal_from_i32)
+                .transpose()?,
+            load_axis_local: value
+                .load_axis_local
+                .map(super::auto_orient::vec3_from_wire)
+                .transpose()?,
         })
     }
 }

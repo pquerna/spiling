@@ -340,13 +340,15 @@ impl Workbench {
         // selection): rest on the bed, optionally choose a lower-overhang
         // resting orientation, keep XY when the printer admits it there, else
         // centre; one undo step.
-        let place = |center_xy, auto_orient| GeometryCommand::PlaceOnBed {
+        let place = |center_xy, auto_orient, orientation_goal| GeometryCommand::PlaceOnBed {
             session_id: hello.session_id.clone(),
             base_revision: scene.summary.revision,
             project_revision: project.revision,
             occurrence_id: occurrence.map(|o| o.occurrence_id),
             center_xy,
             auto_orient,
+            orientation_goal,
+            load_axis_local: None,
         };
         let (place_label, centre_label, orient_label) = if occurrence.is_some() {
             ("Place on bed", "Centre on bed", "Auto-orient")
@@ -354,14 +356,14 @@ impl Workbench {
             ("Place all on bed", "Centre all on bed", "Auto-orient all")
         };
         if ui::primary(ui, place_label, reason) {
-            self.queued_geometry = Some(place(false, false));
+            self.queued_geometry = Some(place(false, false, None));
         }
         if ui
             .add_enabled(reason.is_none(), egui::Button::new(centre_label))
             .on_disabled_hover_text(reason.unwrap_or_default())
             .clicked()
         {
-            self.queued_geometry = Some(place(true, false));
+            self.queued_geometry = Some(place(true, false, None));
         }
         if ui
             .add_enabled(reason.is_none(), egui::Button::new(orient_label))
@@ -371,7 +373,90 @@ impl Workbench {
             .on_disabled_hover_text(reason.unwrap_or_default())
             .clicked()
         {
-            self.queued_geometry = Some(place(false, true));
+            self.queued_geometry = Some(place(false, true, None));
+        }
+        if let Some(occ) = occurrence
+            && ui
+                .add_enabled(reason.is_none(), egui::Button::new("Compare orientations"))
+                .on_hover_text(
+                    "Evaluate Least Support, Fastest, Cosmetic, and Strongest Load Axis orientation trade-offs",
+                )
+                .on_disabled_hover_text(reason.unwrap_or_default())
+                .clicked()
+        {
+            self.queued_geometry = Some(GeometryCommand::ProposeOrientations {
+                session_id: hello.session_id.clone(),
+                base_revision: scene.summary.revision,
+                project_revision: project.revision,
+                occurrence_id: occ.occurrence_id,
+                load_axis_local: None,
+            });
+        }
+    }
+
+    fn orientation_proposals_ui(&mut self, ui: &mut egui::Ui, writable: bool) {
+        let Some(entry) = self.state.orientation_proposals.clone() else {
+            ui.weak(
+                "Select a part and click Compare orientations to review ranked print trade-offs.",
+            );
+            return;
+        };
+        let (occ_id, proposals) = entry.as_ref();
+        ui::group(ui, format!("Orientation proposals · Part {}", occ_id.get()));
+        if proposals.is_empty() {
+            ui.weak("No orientation proposals available for this part.");
+            return;
+        }
+        let (Some(hello), Some(project), Some(scene)) = (
+            self.state.hello.clone(),
+            self.state.project.clone(),
+            self.state.display.clone(),
+        ) else {
+            return;
+        };
+        for proposal in proposals {
+            let label = match proposal.goal {
+                OrientationGoal::LeastSupport => "Least support",
+                OrientationGoal::Fastest => "Fastest (fewest layers)",
+                OrientationGoal::BestCosmeticSurface => "Best cosmetic surface",
+                OrientationGoal::StrongestLoadAxis => "Strongest load axis",
+            };
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(label);
+                    if !proposal.fits_bed {
+                        ui.colored_label(ui::Tokens::for_ui(ui).warning, "Exceeds bed");
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(writable && proposal.fits_bed, egui::Button::new("Apply"))
+                            .clicked()
+                        {
+                            self.queued_geometry = Some(GeometryCommand::PlaceOnBed {
+                                session_id: hello.session_id.clone(),
+                                base_revision: scene.summary.revision,
+                                project_revision: project.revision,
+                                occurrence_id: Some(*occ_id),
+                                center_xy: false,
+                                auto_orient: true,
+                                orientation_goal: Some(proposal.goal),
+                                load_axis_local: None,
+                            });
+                        }
+                    });
+                });
+                let mut metrics = format!(
+                    "{} layers · {:.1} mm tall · {:.1} mm² overhang · {:.1} mm² bed contact",
+                    proposal.estimated_layers,
+                    proposal.height_mm,
+                    proposal.overhang_area_mm2,
+                    proposal.bed_contact_area_mm2,
+                );
+                if let Some(z_align) = proposal.z_load_alignment {
+                    metrics.push_str(&format!(" · Z-load {:.0}%", z_align * 100.0));
+                }
+                ui.weak(metrics);
+            });
         }
     }
     pub(super) fn manufacturing_ui(&mut self, ui: &mut egui::Ui) {
@@ -466,6 +551,9 @@ impl Workbench {
                 ui.collapsing("Material regions", |ui| {
                     self.functional_material_ui(ui, writable)
                 });
+            }
+            if section == 3 {
+                self.orientation_proposals_ui(ui, writable);
             }
             if section == 4 {
                 self.process_ui(ui, writable && self.display_current());

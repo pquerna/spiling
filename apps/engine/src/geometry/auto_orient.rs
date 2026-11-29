@@ -12,7 +12,10 @@
 //! rule through `Geometry.PlaceOnBed { auto_orient: true }`.
 
 use super::{check_cancel, error};
-use spiling_contracts::{geometry::*, manufacturing::PrinterSpecification};
+use spiling_contracts::{
+    geometry::*,
+    manufacturing::{BedExclusion, PrinterSpecification},
+};
 use spiling_geometry::{source::SourceDefinition as Definition, tolerant::TolerantPolicy};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
@@ -43,8 +46,7 @@ struct ScoredOrientation {
 
 /// Evaluate ranked multi-option orientation proposals (`LeastSupport`, `Fastest`,
 /// `BestCosmeticSurface`, and `StrongestLoadAxis` when `load_axis_local` is
-/// provided) for `definition` on `printer.build_envelope`.
-#[allow(dead_code)]
+/// provided) for `definition` on `printer.build_envelope` and `printer.bed_exclusions`.
 pub(super) fn propose_orientations(
     definition: &Definition,
     current_pose: RigidPoseMm,
@@ -65,6 +67,7 @@ pub(super) fn propose_orientations(
         model.triangles(),
         current_pose.rotation_xyzw,
         printer.build_envelope,
+        &printer.bed_exclusions,
         printer.motion_resolution.xy_mm,
         layer_height_mm,
         load_axis_local,
@@ -73,12 +76,17 @@ pub(super) fn propose_orientations(
 }
 
 /// Choose the best printing rotation for `definition` starting from `current_pose`,
-/// respecting `printer.build_envelope`. Preserves the existing translation (which
-/// `bed_pose` + `bed_group` subsequently rests on the bed and centres as needed).
+/// respecting `printer.build_envelope` and `printer.bed_exclusions`. When `goal` is
+/// `Some(...)`, selects the matching multi-option proposal; otherwise uses the
+/// default balanced overhang-minimization heuristic.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn choose_pose(
     definition: &Definition,
     current_pose: RigidPoseMm,
     printer: &PrinterSpecification,
+    layer_height_mm: f64,
+    goal: Option<OrientationGoal>,
+    load_axis_local: Option<[f64; 3]>,
     additional_bytes: usize,
     cancel: &AtomicBool,
 ) -> Result<RigidPoseMm, GeometryError> {
@@ -88,14 +96,41 @@ pub(super) fn choose_pose(
     if model.triangles().is_empty() || model.positions().is_empty() {
         return Ok(current_pose);
     }
-    let rotation_xyzw = choose_rotation_for_mesh(
-        model.positions(),
-        model.triangles(),
-        current_pose.rotation_xyzw,
-        printer.build_envelope,
-        printer.motion_resolution.xy_mm,
-        cancel,
-    )?;
+    let rotation_xyzw = if let Some(requested_goal) = goal {
+        let proposals = propose_orientations_for_mesh(
+            model.positions(),
+            model.triangles(),
+            current_pose.rotation_xyzw,
+            printer.build_envelope,
+            &printer.bed_exclusions,
+            printer.motion_resolution.xy_mm,
+            layer_height_mm,
+            load_axis_local,
+            cancel,
+        )?;
+        let selected = proposals
+            .iter()
+            .find(|p| p.goal == requested_goal)
+            .ok_or_else(|| {
+                error(
+                    GeometryErrorCode::InvalidGeometry,
+                    format!(
+                        "orientation goal {requested_goal:?} requires a load axis or valid part geometry"
+                    ),
+                )
+            })?;
+        selected.rotation_xyzw
+    } else {
+        choose_rotation_for_mesh(
+            model.positions(),
+            model.triangles(),
+            current_pose.rotation_xyzw,
+            printer.build_envelope,
+            &printer.bed_exclusions,
+            printer.motion_resolution.xy_mm,
+            cancel,
+        )?
+    };
     let pose = RigidPoseMm {
         translation_mm: current_pose.translation_mm,
         rotation_xyzw,
@@ -104,11 +139,75 @@ pub(super) fn choose_pose(
     Ok(pose)
 }
 
+/// Check whether a part of rotated dimensions `span = [sx, sy, sz]` can be placed
+/// inside `envelope` (within `xy_slack`) without overlapping any active `BedExclusion`.
+fn footprint_fits_bed(
+    span: [f64; 3],
+    envelope: AabbMm,
+    exclusions: &[BedExclusion],
+    xy_slack: f64,
+) -> bool {
+    let bed_x = envelope.max[0] - envelope.min[0] + 2.0 * xy_slack;
+    let bed_y = envelope.max[1] - envelope.min[1] + 2.0 * xy_slack;
+    let bed_z = envelope.max[2] - envelope.min[2];
+    if span[0] > bed_x || span[1] > bed_y || span[2] > bed_z {
+        return false;
+    }
+    let active: Vec<&BedExclusion> = exclusions
+        .iter()
+        .filter(|e| span[2] > e.max_material_z_mm)
+        .collect();
+    if active.is_empty() {
+        return true;
+    }
+    let min_cx = envelope.min[0] - xy_slack + 0.5 * span[0];
+    let max_cx = envelope.max[0] + xy_slack - 0.5 * span[0];
+    let min_cy = envelope.min[1] - xy_slack + 0.5 * span[1];
+    let max_cy = envelope.max[1] + xy_slack - 0.5 * span[1];
+    if min_cx > max_cx || min_cy > max_cy {
+        return false;
+    }
+    let eps = 1e-4;
+    let mut xs = vec![0.5 * (envelope.min[0] + envelope.max[0]), min_cx, max_cx];
+    let mut ys = vec![0.5 * (envelope.min[1] + envelope.max[1]), min_cy, max_cy];
+    for e in &active {
+        xs.push(e.max_xy_mm[0] + 0.5 * span[0] + eps);
+        xs.push(e.min_xy_mm[0] - 0.5 * span[0] - eps);
+        ys.push(e.max_xy_mm[1] + 0.5 * span[1] + eps);
+        ys.push(e.min_xy_mm[1] - 0.5 * span[1] - eps);
+    }
+    for cx in xs {
+        if cx < min_cx || cx > max_cx {
+            continue;
+        }
+        let x0 = cx - 0.5 * span[0];
+        let x1 = cx + 0.5 * span[0];
+        for &cy in &ys {
+            if cy < min_cy || cy > max_cy {
+                continue;
+            }
+            let y0 = cy - 0.5 * span[1];
+            let y1 = cy + 0.5 * span[1];
+            let hits = active.iter().any(|e| {
+                x1 > e.min_xy_mm[0]
+                    && x0 < e.max_xy_mm[0]
+                    && y1 > e.min_xy_mm[1]
+                    && y0 < e.max_xy_mm[1]
+            });
+            if !hits {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn choose_rotation_for_mesh(
     positions: &[[f64; 3]],
     triangles: &[[u32; 3]],
     current_q: [f64; 4],
     envelope: AabbMm,
+    exclusions: &[BedExclusion],
     xy_slack: f64,
     cancel: &AtomicBool,
 ) -> Result<[f64; 4], GeometryError> {
@@ -180,7 +279,7 @@ fn choose_rotation_for_mesh(
         // Also evaluate a 90° Z yaw when the bed is non-square so long parts can fit.
         let bed_x = envelope.max[0] - envelope.min[0];
         let bed_y = envelope.max[1] - envelope.min[1];
-        if (bed_x - bed_y).abs() > 1.0 {
+        if (bed_x - bed_y).abs() > 1.0 || !exclusions.is_empty() {
             candidates.push(quat_mul(
                 [
                     0.0,
@@ -218,11 +317,6 @@ fn choose_rotation_for_mesh(
     }
 
     let area_scale = total_area.sqrt().max(1.0);
-    let bed_size = [
-        envelope.max[0] - envelope.min[0] + 2.0 * xy_slack,
-        envelope.max[1] - envelope.min[1] + 2.0 * xy_slack,
-        envelope.max[2] - envelope.min[2],
-    ];
 
     let evaluate = |q: [f64; 4]| -> Result<ScoredOrientation, GeometryError> {
         check_cancel(cancel)?;
@@ -236,7 +330,7 @@ fn choose_rotation_for_mesh(
             }
         }
         let span = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-        let fits = span[0] <= bed_size[0] && span[1] <= bed_size[1] && span[2] <= bed_size[2];
+        let fits = footprint_fits_bed(span, envelope, exclusions, xy_slack);
         let mut bed_contact_mm2 = 0.0_f64;
         let mut overhang_mm2 = 0.0_f64;
         let mut elevated_overhang_mm2 = 0.0_f64;
@@ -316,6 +410,7 @@ pub(crate) fn propose_orientations_for_mesh(
     triangles: &[[u32; 3]],
     current_q: [f64; 4],
     envelope: AabbMm,
+    exclusions: &[BedExclusion],
     xy_slack: f64,
     layer_height_mm: f64,
     load_axis_local: Option<[f64; 3]>,
@@ -381,7 +476,21 @@ pub(crate) fn propose_orientations_for_mesh(
             return;
         }
         seen_down.push(unit);
-        candidates.push(rotation_aligning(unit, [0.0, 0.0, -1.0]));
+        let base_q = rotation_aligning(unit, [0.0, 0.0, -1.0]);
+        candidates.push(base_q);
+        let bed_x = envelope.max[0] - envelope.min[0];
+        let bed_y = envelope.max[1] - envelope.min[1];
+        if (bed_x - bed_y).abs() > 1.0 || !exclusions.is_empty() {
+            candidates.push(quat_mul(
+                [
+                    0.0,
+                    0.0,
+                    std::f64::consts::FRAC_1_SQRT_2,
+                    std::f64::consts::FRAC_1_SQRT_2,
+                ],
+                base_q,
+            ));
+        }
     };
     for axis in [
         [0.0, 0.0, -1.0],
@@ -405,11 +514,6 @@ pub(crate) fn propose_orientations_for_mesh(
     }
 
     let area_scale = total_area.sqrt().max(1.0);
-    let bed_size = [
-        envelope.max[0] - envelope.min[0] + 2.0 * xy_slack,
-        envelope.max[1] - envelope.min[1] + 2.0 * xy_slack,
-        envelope.max[2] - envelope.min[2],
-    ];
 
     let mut evaluated = Vec::with_capacity(candidates.len());
     for q in candidates {
@@ -427,7 +531,7 @@ pub(crate) fn propose_orientations_for_mesh(
             }
         }
         let span = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-        let fits = span[0] <= bed_size[0] && span[1] <= bed_size[1] && span[2] <= bed_size[2];
+        let fits = footprint_fits_bed(span, envelope, exclusions, xy_slack);
         let mut bed_contact_mm2 = 0.0_f64;
         let mut overhang_mm2 = 0.0_f64;
         let mut elevated_overhang_mm2 = 0.0_f64;
@@ -645,8 +749,9 @@ mod tests {
         let (v, t) = t_bracket_mesh();
         let envelope = AabbMm::new([0.0; 3], [220.0; 3]).unwrap();
         let cancel = AtomicBool::new(false);
-        let q = choose_rotation_for_mesh(&v, &t, [0.0, 0.0, 0.0, 1.0], envelope, 0.0125, &cancel)
-            .unwrap();
+        let q =
+            choose_rotation_for_mesh(&v, &t, [0.0, 0.0, 0.0, 1.0], envelope, &[], 0.0125, &cancel)
+                .unwrap();
         // Either flipped upside-down (flange on bed: +Z -> -Z) or laid flat on its
         // wide 50x35 side (±Y -> -Z); either eliminates the elevated overhang!
         let down = rotate_inv(q, [0.0, 0.0, -1.0]);
@@ -661,8 +766,9 @@ mod tests {
         let (v, t) = box_mesh([0.0, 0.0, 0.0], [60.0, 40.0, 8.0]);
         let envelope = AabbMm::new([0.0; 3], [220.0; 3]).unwrap();
         let cancel = AtomicBool::new(false);
-        let q = choose_rotation_for_mesh(&v, &t, [0.0, 0.0, 0.0, 1.0], envelope, 0.0125, &cancel)
-            .unwrap();
+        let q =
+            choose_rotation_for_mesh(&v, &t, [0.0, 0.0, 0.0, 1.0], envelope, &[], 0.0125, &cancel)
+                .unwrap();
         assert_eq!(q, [0.0, 0.0, 0.0, 1.0]);
     }
 
@@ -675,8 +781,9 @@ mod tests {
         let v: Vec<[f64; 3]> = v0.into_iter().map(|p| rotate(tilt, p)).collect();
         let envelope = AabbMm::new([0.0; 3], [220.0; 3]).unwrap();
         let cancel = AtomicBool::new(false);
-        let q = choose_rotation_for_mesh(&v, &t, [0.0, 0.0, 0.0, 1.0], envelope, 0.0125, &cancel)
-            .unwrap();
+        let q =
+            choose_rotation_for_mesh(&v, &t, [0.0, 0.0, 0.0, 1.0], envelope, &[], 0.0125, &cancel)
+                .unwrap();
         // After auto-orient, the thin Z height should be ~6 mm again!
         let mut z_min = f64::INFINITY;
         let mut z_max = f64::NEG_INFINITY;
@@ -697,8 +804,9 @@ mod tests {
         let (v, t) = box_mesh([0.0, 0.0, 0.0], [20.0, 20.0, 180.0]);
         let envelope = AabbMm::new([0.0; 3], [220.0, 220.0, 100.0]).unwrap();
         let cancel = AtomicBool::new(false);
-        let q = choose_rotation_for_mesh(&v, &t, [0.0, 0.0, 0.0, 1.0], envelope, 0.0125, &cancel)
-            .unwrap();
+        let q =
+            choose_rotation_for_mesh(&v, &t, [0.0, 0.0, 0.0, 1.0], envelope, &[], 0.0125, &cancel)
+                .unwrap();
         let mut z_min = f64::INFINITY;
         let mut z_max = f64::NEG_INFINITY;
         for &p in &v {
@@ -725,6 +833,7 @@ mod tests {
             &t,
             [0.0, 0.0, 0.0, 1.0],
             envelope,
+            &[],
             0.0125,
             0.2,
             Some([0.0, 0.0, 1.0]),
@@ -764,6 +873,55 @@ mod tests {
             strongest.z_load_alignment.unwrap() < 0.05,
             "StrongestLoadAxis must align load axis into XY (|dot(load,Z)| < 0.05), got {:?}",
             strongest.z_load_alignment
+        );
+    }
+
+    #[test]
+    fn bed_exclusion_drives_yaw_or_refuses_nonfitting_orientation() {
+        // Long 200x40x20 bar on a 220x220 bed with a front strip exclusion
+        // blocking Y in [0, 190] along X in [0, 40] -> usable X width is 180 mm,
+        // so 200 mm along X cannot clear the exclusion, while 90° yaw (40x200) fits!
+        let (v, t) = box_mesh([0.0, 0.0, 0.0], [200.0, 40.0, 20.0]);
+        let envelope = AabbMm::new([0.0; 3], [220.0; 3]).unwrap();
+        let exclusions = vec![BedExclusion {
+            id: "cutter-strip".into(),
+            min_xy_mm: [0.0, 0.0],
+            max_xy_mm: [40.0, 220.0],
+            max_material_z_mm: 5.0,
+        }];
+        let cancel = AtomicBool::new(false);
+        let proposals = propose_orientations_for_mesh(
+            &v,
+            &t,
+            [0.0, 0.0, 0.0, 1.0],
+            envelope,
+            &exclusions,
+            0.0125,
+            0.2,
+            None,
+            &cancel,
+        )
+        .unwrap();
+        let fastest = proposals
+            .iter()
+            .find(|p| p.goal == OrientationGoal::Fastest)
+            .unwrap();
+        assert!(
+            fastest.fits_bed,
+            "90° yaw should fit cleanly outside the X=[0,40] bed exclusion"
+        );
+        // Verify rotated X extent <= 180 mm (bar rotated onto Y axis).
+        let mut x_min = f64::INFINITY;
+        let mut x_max = f64::NEG_INFINITY;
+        for &p in &v {
+            let r = rotate(fastest.rotation_xyzw, p);
+            x_min = x_min.min(r[0]);
+            x_max = x_max.max(r[0]);
+        }
+        assert!(
+            x_max - x_min <= 45.0,
+            "expected bar yawed to clear X exclusion, got X span {:.1} mm",
+            x_max - x_min
         );
     }
 }

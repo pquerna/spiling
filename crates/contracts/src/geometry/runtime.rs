@@ -112,6 +112,21 @@ pub enum GeometryCommand {
         occurrence_id: Option<OccurrenceId>,
         center_xy: bool,
         auto_orient: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orientation_goal: Option<OrientationGoal>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        load_axis_local: Option<[f64; 3]>,
+    },
+    /// Evaluate ranked multi-option orientation trade-off proposals for one
+    /// occurrence against the active printer envelope, bed exclusions, and
+    /// explicit or analysis-derived load axis.
+    ProposeOrientations {
+        session_id: SessionId,
+        base_revision: SceneRevision,
+        project_revision: crate::project::ProjectRevision,
+        occurrence_id: OccurrenceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        load_axis_local: Option<[f64; 3]>,
     },
     /// Preview or atomically commit a `v1 -> v2` CAD source reload for one
     /// definition, remapping preserved BREP face bindings in one undo step.
@@ -221,6 +236,10 @@ pub enum JobResult {
         summary: SceneSummary,
         diff: CadRevisionDiff,
         applied: bool,
+    },
+    OrientationsProposed {
+        occurrence_id: OccurrenceId,
+        proposals: Vec<OrientationProposal>,
     },
     ProjectSaved {
         info: crate::project::ProjectInfo,

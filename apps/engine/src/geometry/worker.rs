@@ -199,8 +199,20 @@ pub enum Work {
         retained_source_bytes: usize,
         printer: Box<PrinterSpecification>,
         hardware: Option<Arc<ProjectHardwareCapture>>,
+        layer_height_mm: f64,
         center_xy: bool,
         auto_orient: bool,
+        orientation_goal: Option<OrientationGoal>,
+        load_axis_local: Option<[f64; 3]>,
+    },
+    ProposeOrientations {
+        occurrence_id: OccurrenceId,
+        definition_id: DefinitionId,
+        current_pose: RigidPoseMm,
+        retained_source_bytes: usize,
+        printer: Box<PrinterSpecification>,
+        layer_height_mm: f64,
+        load_axis_local: Option<[f64; 3]>,
     },
     ReloadDefinition {
         old_definition_id: DefinitionId,
@@ -294,6 +306,10 @@ pub enum Product {
         diff: CadRevisionDiff,
         preview_only: bool,
         confirm_ambiguous: bool,
+    },
+    OrientationsProposed {
+        occurrence_id: OccurrenceId,
+        proposals: Vec<OrientationProposal>,
     },
     LayoutPrepared(LayoutProposal),
     Verified {
@@ -433,6 +449,7 @@ fn run(
             Work::Verify { .. } => "verify_or_export",
             Work::PlaceOnBed { .. } => "place_on_bed",
             Work::ReloadDefinition { .. } => "reload_definition",
+            Work::ProposeOrientations { .. } => "propose_orientations",
             _ => "other",
         };
         let started = std::env::var_os("SPILING_TRACE_SLICE_PHASES")
@@ -717,8 +734,11 @@ fn run(
                 retained_source_bytes,
                 printer,
                 hardware,
+                layer_height_mm,
                 center_xy,
                 auto_orient,
+                orientation_goal,
+                load_axis_local,
             } => (|| {
                 let additional = crate::resources::source_growth(source_retention(
                     retained_source_bytes,
@@ -739,6 +759,9 @@ fn run(
                             &resident.definition,
                             request.pose,
                             &printer,
+                            layer_height_mm,
+                            orientation_goal,
+                            load_axis_local,
                             additional,
                             &cancel,
                         )?;
@@ -766,6 +789,40 @@ fn run(
                 Ok(Product::BedPlaced {
                     moves: decision.moves,
                     placement: decision.placement,
+                })
+            })()
+            .map_err(|error: GeometryError| JobError::from(error)),
+            Work::ProposeOrientations {
+                occurrence_id,
+                definition_id,
+                current_pose,
+                retained_source_bytes,
+                printer,
+                layer_height_mm,
+                load_axis_local,
+            } => (|| {
+                let additional = crate::resources::source_growth(source_retention(
+                    retained_source_bytes,
+                    &definitions,
+                )?)?;
+                let resident = definitions.get(&definition_id).ok_or_else(|| {
+                    error(
+                        GeometryErrorCode::StaleRevision,
+                        "native orientation definition was reclaimed",
+                    )
+                })?;
+                let proposals = super::auto_orient::propose_orientations(
+                    &resident.definition,
+                    current_pose,
+                    &printer,
+                    layer_height_mm,
+                    load_axis_local,
+                    additional,
+                    &cancel,
+                )?;
+                Ok(Product::OrientationsProposed {
+                    occurrence_id,
+                    proposals,
                 })
             })()
             .map_err(|error: GeometryError| JobError::from(error)),

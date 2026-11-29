@@ -956,6 +956,8 @@ fn manufacturing_review_export_stale_edit_and_source_independent_reopen() {
         occurrence_id: Some(o.occurrence_id),
         center_xy: true,
         auto_orient: false,
+        orientation_goal: None,
+        load_axis_local: None,
     })
     .unwrap();
     let s = idle_after(&host, serial);
@@ -2322,6 +2324,8 @@ fn place_on_bed(host: &Host) -> Snapshot {
         occurrence_id: Some(o.occurrence_id),
         center_xy: true,
         auto_orient: false,
+        orientation_goal: None,
+        load_axis_local: None,
     })
     .unwrap();
     idle_after(host, serial)

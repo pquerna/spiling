@@ -127,6 +127,12 @@ pub struct Snapshot {
     pub process_edit: Option<Arc<ProcessEditReceipt>>,
     pub layout_proposal: Option<Arc<spiling_contracts::geometry::LayoutProposal>>,
     pub reload_preview: Option<Arc<ReloadPreview>>,
+    pub orientation_proposals: Option<
+        Arc<(
+            spiling_contracts::geometry::OccurrenceId,
+            Vec<spiling_contracts::geometry::OrientationProposal>,
+        )>,
+    >,
     pub busy: bool,
     pub active_operation: bool,
     pub picker_open: bool,
@@ -171,6 +177,7 @@ impl Default for Snapshot {
             process_edit: None,
             layout_proposal: None,
             reload_preview: None,
+            orientation_proposals: None,
             busy: true,
             active_operation: false,
             picker_open: false,
@@ -2292,10 +2299,21 @@ impl Actor {
                 self.state.layout_proposal = Some(Arc::new(proposal.clone()));
             }
             (Receipt::Geometry, Some(JobResult::BedPlaced { placement, .. })) if completed => {
+                self.state.orientation_proposals = None;
                 if placement.outcome == spiling_contracts::geometry::BedGroupOutcome::DoesNotFit {
                     refusal =
                         Some("Doesn't fit the printer's build volume, even centred; nothing moved");
                 }
+            }
+            (
+                Receipt::Geometry,
+                Some(JobResult::OrientationsProposed {
+                    occurrence_id,
+                    proposals,
+                }),
+            ) if completed => {
+                self.state.orientation_proposals =
+                    Some(Arc::new((*occurrence_id, proposals.clone())));
             }
             (Receipt::Geometry, Some(JobResult::DefinitionReloaded { diff, applied, .. }))
                 if completed =>

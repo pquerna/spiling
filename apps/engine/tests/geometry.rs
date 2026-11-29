@@ -2192,3 +2192,67 @@ async fn reload_definition_remaps_face_rules_and_undoes_atomically() {
 
     client.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn propose_orientations_and_apply_goal_end_to_end() {
+    let mut client = EngineClient::spawn(ENGINE).await.unwrap();
+    // box-mm.step is 20x12x8 mm; tilt 90 deg so it stands 20 mm tall along Z.
+    let half = std::f64::consts::FRAC_PI_4;
+    let tilted = RigidPoseMm {
+        translation_mm: [40.0, 40.0, 20.0],
+        rotation_xyzw: [0.0, half.sin(), 0.0, half.cos()],
+    };
+    let captured = import(&mut client, "box-mm.step", tilted).await;
+    let occ = occurrences(&mut client, &captured).await.remove(0);
+    set_bed_intent(&mut client, &captured).await;
+
+    let rev = project_revision(&client).await;
+    let (returned_occ, proposals) = client
+        .propose_orientations(&captured, rev, occ.occurrence_id, Some([1.0, 0.0, 0.0]))
+        .await
+        .unwrap();
+    assert_eq!(returned_occ, occ.occurrence_id);
+    assert_eq!(proposals.len(), 4);
+    let fastest = proposals
+        .iter()
+        .find(|p| p.goal == OrientationGoal::Fastest)
+        .expect("Fastest proposal");
+    assert!(fastest.fits_bed);
+    assert!(
+        (fastest.height_mm - 8.0).abs() < 0.25,
+        "Fastest proposal must lay 20x12x8 box flat to 8 mm height, got {:.2}",
+        fastest.height_mm
+    );
+    let strongest = proposals
+        .iter()
+        .find(|p| p.goal == OrientationGoal::StrongestLoadAxis)
+        .expect("StrongestLoadAxis proposal");
+    assert!(
+        strongest.z_load_alignment.unwrap() < 0.05,
+        "StrongestLoadAxis must place local +X load axis into XY plane, got {:?}",
+        strongest.z_load_alignment
+    );
+
+    // Apply Fastest goal in one atomic bed-placement step.
+    let (placed_summary, placement) = client
+        .place_on_bed_with_goal(
+            &captured,
+            rev,
+            Some(occ.occurrence_id),
+            false,
+            true,
+            Some(OrientationGoal::Fastest),
+            Some([1.0, 0.0, 0.0]),
+        )
+        .await
+        .unwrap();
+    assert!(placed_summary.revision.get() > captured.revision.get());
+    assert_ne!(placement.outcome, BedGroupOutcome::DoesNotFit);
+    let height = placement.placed_bounds_mm.max[2] - placement.placed_bounds_mm.min[2];
+    assert!(
+        (height - 8.0).abs() < 0.25,
+        "applied Fastest goal must rest 8 mm tall on bed, got {height:.2} mm"
+    );
+
+    client.shutdown().await.unwrap();
+}

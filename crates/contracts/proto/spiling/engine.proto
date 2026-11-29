@@ -164,6 +164,7 @@ message NativeOperationResult {
     Artifact staged = 23;
     BedPlacedResult bed_placed = 24;
     DefinitionReloadedResult definition_reloaded = 25;
+    OrientationsProposedResult orientations_proposed = 26;
   }
   reserved 9;
 }
@@ -175,6 +176,10 @@ message DefinitionReloadedResult {
   SceneSummary summary = 1;
   CadRevisionDiff diff = 2;
   bool applied = 3;
+}
+message OrientationsProposedResult {
+  uint32 occurrence_id = 1;
+  repeated OrientationProposal proposals = 2;
 }
 
 // Presentation-only names. No project mutation, material assignment or color calibration.

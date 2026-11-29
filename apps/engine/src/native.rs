@@ -584,6 +584,7 @@ fn publish_terminal(
             | geometry::JobResult::LayoutPrepared { .. }
             | geometry::JobResult::BedPlaced { .. }
             | geometry::JobResult::DefinitionReloaded { applied: false, .. }
+            | geometry::JobResult::OrientationsProposed { .. }
             | geometry::JobResult::AnalysisFacePrepared { .. }
             | geometry::JobResult::AnalysisFastenerPrepared { .. }
             | geometry::JobResult::OpticalConstructionApplied { .. }
@@ -850,6 +851,13 @@ fn public_result(
             summary,
             diff,
             applied,
+        },
+        geometry::JobResult::OrientationsProposed {
+            occurrence_id,
+            proposals,
+        } => Public::OrientationsProposed {
+            occurrence_id,
+            proposals,
         },
         geometry::JobResult::AnalysisFastenerPrepared { preparation } => {
             Public::AnalysisFastenerPrepared { preparation }

@@ -132,6 +132,7 @@ enum Purpose {
     Section,
     PlaceOnBed,
     ReloadDefinition,
+    ProposeOrientations,
     PrepareLayout,
     Open,
     Save,
@@ -217,6 +218,10 @@ enum PublicationKind {
         definition: Option<DefinitionState>,
         artifact: Option<(ArtifactId, Artifact)>,
         diff: CadRevisionDiff,
+    },
+    OrientationsProposed {
+        occurrence_id: OccurrenceId,
+        proposals: Vec<OrientationProposal>,
     },
     LayoutPrepared(LayoutProposal),
     Verified {
@@ -525,6 +530,7 @@ impl Runtime {
                                 | Purpose::PrepareLayout
                                 | Purpose::PlaceOnBed
                                 | Purpose::ReloadDefinition
+                                | Purpose::ProposeOrientations
                                 | Purpose::ImportAppearancePalette
                                 | Purpose::CompareAppearance
                                 | Purpose::RunAnalysis { .. }
@@ -932,6 +938,13 @@ impl Runtime {
                                 applied,
                             })
                         }
+                        PublicationKind::OrientationsProposed {
+                            occurrence_id,
+                            proposals,
+                        } => Some(JobResult::OrientationsProposed {
+                            occurrence_id,
+                            proposals,
+                        }),
                         PublicationKind::Verified {
                             record,
                             inspection,
@@ -1390,6 +1403,19 @@ impl Runtime {
                 })
             }
             (
+                Purpose::ProposeOrientations,
+                Product::OrientationsProposed {
+                    occurrence_id,
+                    proposals,
+                },
+            ) => Ok(Publication {
+                kind: PublicationKind::OrientationsProposed {
+                    occurrence_id,
+                    proposals,
+                },
+                artifact: None,
+            }),
+            (
                 Purpose::Verify,
                 Product::Verified {
                     record,
@@ -1823,6 +1849,8 @@ impl Runtime {
                 occurrence_id,
                 center_xy,
                 auto_orient,
+                orientation_goal,
+                load_axis_local,
             } => {
                 self.base(&session_id, base_revision)?;
                 if project_revision != self.project.info().revision {
@@ -1854,6 +1882,15 @@ impl Runtime {
                 {
                     return Err(unknown());
                 }
+                let effective_load_axis = load_axis_local.or_else(|| {
+                    occurrence_id.and_then(|id| {
+                        dominant_load_axis_from_analysis(
+                            &snapshot.analysis,
+                            &snapshot.layout_id,
+                            id,
+                        )
+                    })
+                });
                 let envelope = intent.printer.build_envelope;
                 // Each member's own resting brackets: a wide XY envelope at the
                 // real bed height only gathers them; the group rule decides.
@@ -1882,13 +1919,69 @@ impl Runtime {
                     .map_err(|cause| error(GeometryErrorCode::ResourceLimit, cause.message))?;
                 let printer = Box::new(intent.printer.clone());
                 let hardware = intent.hardware.clone();
+                let layer_height_mm = intent.recipe.layer_height_mm;
                 self.start(Purpose::PlaceOnBed, 0, move |_, _, _| Work::PlaceOnBed {
                     requests,
                     retained_source_bytes,
                     printer,
                     hardware,
+                    layer_height_mm,
                     center_xy,
                     auto_orient,
+                    orientation_goal,
+                    load_axis_local: effective_load_axis,
+                })
+            }
+            GeometryCommand::ProposeOrientations {
+                session_id,
+                base_revision,
+                project_revision,
+                occurrence_id,
+                load_axis_local,
+            } => {
+                self.base(&session_id, base_revision)?;
+                if project_revision != self.project.info().revision {
+                    return Err(stale());
+                }
+                if self.active.is_some() {
+                    return Err(busy());
+                }
+                let snapshot = self.project.snapshot();
+                let intent = snapshot.manufacturing_intent.clone().ok_or_else(|| {
+                    error(
+                        GeometryErrorCode::InvalidGeometry,
+                        "Choose a printer before proposing print orientations",
+                    )
+                })?;
+                let occurrence = snapshot
+                    .occurrences
+                    .get(&occurrence_id)
+                    .ok_or_else(unknown)?;
+                let effective_load_axis = load_axis_local.or_else(|| {
+                    dominant_load_axis_from_analysis(
+                        &snapshot.analysis,
+                        &snapshot.layout_id,
+                        occurrence_id,
+                    )
+                });
+                let retained_source_bytes = self
+                    .project
+                    .retained_source_bytes()
+                    .map_err(|cause| error(GeometryErrorCode::ResourceLimit, cause.message))?;
+                let printer = Box::new(intent.printer.clone());
+                let layer_height_mm = intent.recipe.layer_height_mm;
+                let definition_id = occurrence.definition_id.clone();
+                let current_pose = occurrence.pose;
+                self.start(Purpose::ProposeOrientations, 0, move |_, _, _| {
+                    Work::ProposeOrientations {
+                        occurrence_id,
+                        definition_id,
+                        current_pose,
+                        retained_source_bytes,
+                        printer,
+                        layer_height_mm,
+                        load_axis_local: effective_load_axis,
+                    }
                 })
             }
             GeometryCommand::ReloadDefinition {
@@ -3093,6 +3186,7 @@ impl Runtime {
             Purpose::PrepareLayout => "finding_and_verifying_layout",
             Purpose::PlaceOnBed => "placing_parts_on_bed",
             Purpose::ReloadDefinition => "reloading_cad_definition",
+            Purpose::ProposeOrientations => "proposing_orientations",
             Purpose::Open => "opening",
             Purpose::Save => "saving",
             Purpose::StorageMaintenance => "maintaining_storage",
@@ -3257,6 +3351,27 @@ fn page(count: usize, offset: u32, size: u32) -> Domain<(usize, usize, Option<u3
     }
     let end = (start + size as usize).min(count);
     Ok((start, end, (end < count).then_some(end as u32)))
+}
+
+fn dominant_load_axis_from_analysis(
+    analysis: &spiling_contracts::analysis::AnalysisDocument,
+    layout_id: &PrintLayoutId,
+    occurrence_id: OccurrenceId,
+) -> Option<[f64; 3]> {
+    let mut best: Option<([f64; 3], f64)> = None;
+    for rec in &analysis.cases {
+        if rec.case.layout_id != *layout_id || rec.case.occurrence_id != occurrence_id {
+            continue;
+        }
+        for load in &rec.case.loads {
+            let f = load.force_n;
+            let mag2 = f[0] * f[0] + f[1] * f[1] + f[2] * f[2];
+            if mag2.is_finite() && mag2 > 1e-12 && best.is_none_or(|(_, best_m)| mag2 > best_m) {
+                best = Some((f, mag2));
+            }
+        }
+    }
+    best.map(|(f, _)| f)
 }
 
 fn same_geometry(left: &spiling_core::Snapshot, right: &spiling_core::Snapshot) -> bool {

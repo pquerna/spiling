@@ -26,6 +26,9 @@ service Geometry {
   rpc ReloadDefinition(ReloadDefinitionRequest) returns (google.longrunning.Operation) {
     option (google.longrunning.operation_info) = { response_type: "NativeOperationResult" metadata_type: "NativeOperationMetadata" };
   }
+  rpc ProposeOrientations(ProposeOrientationsRequest) returns (google.longrunning.Operation) {
+    option (google.longrunning.operation_info) = { response_type: "NativeOperationResult" metadata_type: "NativeOperationMetadata" };
+  }
 }
 message ImportPartRequest {
   string parent = 1;
@@ -53,6 +56,33 @@ message PlaceOnBedRequest {
   bool center_xy = 5;
   optional uint32 occurrence_id = 6;
   bool auto_orient = 7;
+  optional OrientationGoal orientation_goal = 8;
+  optional Vec3 load_axis_local = 9;
+}
+enum OrientationGoal {
+  ORIENTATION_GOAL_UNSPECIFIED = 0;
+  ORIENTATION_GOAL_LEAST_SUPPORT = 1;
+  ORIENTATION_GOAL_FASTEST = 2;
+  ORIENTATION_GOAL_BEST_COSMETIC_SURFACE = 3;
+  ORIENTATION_GOAL_STRONGEST_LOAD_AXIS = 4;
+}
+message ProposeOrientationsRequest {
+  string parent = 1;
+  string request_id = 2;
+  uint32 base_revision = 3;
+  uint32 project_revision = 4;
+  uint32 occurrence_id = 5;
+  optional Vec3 load_axis_local = 6;
+}
+message OrientationProposal {
+  OrientationGoal goal = 1;
+  Quaternion rotation_xyzw = 2;
+  bool fits_bed = 3;
+  uint32 estimated_layers = 4;
+  double overhang_area_mm2 = 5;
+  double bed_contact_area_mm2 = 6;
+  double height_mm = 7;
+  optional double z_load_alignment = 8;
 }
 enum BedGroupOutcome {
   BED_GROUP_OUTCOME_UNSPECIFIED = 0;
