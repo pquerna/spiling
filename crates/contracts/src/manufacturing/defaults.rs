@@ -117,12 +117,17 @@ pub struct DefaultIntentRequest {
     pub material: DefaultMaterialChoice,
     pub quality: QualityPreset,
     pub supports: SupportChoice,
+    /// Optional dedicated support-interface material (e.g. PETG on a PLA body
+    /// for Bambu AMS dissimilar-interface release supports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub support_interface_material: Option<DefaultMaterialChoice>,
 }
 impl DefaultIntentRequest {
-    pub fn validate(&self) -> Result<(), ManufacturingError> {
+    fn validate_material(choice: &DefaultMaterialChoice) -> Result<(), ManufacturingError> {
         let invalid =
             |m: String| ManufacturingError::new(ManufacturingErrorCode::InvalidSpecification, m);
-        match &self.material {
+        match choice {
             DefaultMaterialChoice::Generic { polymer_family } => {
                 if polymer_family.is_empty()
                     || polymer_family.len() > 64
@@ -153,6 +158,20 @@ impl DefaultIntentRequest {
         }
         Ok(())
     }
+
+    pub fn validate(&self) -> Result<(), ManufacturingError> {
+        Self::validate_material(&self.material)?;
+        if let Some(interface) = &self.support_interface_material {
+            if self.supports == SupportChoice::Off {
+                return Err(ManufacturingError::new(
+                    ManufacturingErrorCode::InvalidSpecification,
+                    "a support-interface material requires supports to be enabled",
+                ));
+            }
+            Self::validate_material(interface)?;
+        }
+        Ok(())
+    }
 }
 
 /// The polymer families the shipped generic profiles cover.
@@ -180,6 +199,7 @@ mod tests {
             },
             quality: QualityPreset::Standard,
             supports: SupportChoice::Off,
+            support_interface_material: None,
         };
         let error = request.validate().unwrap_err();
         assert!(error.message.contains("PLA, PETG"), "{}", error.message);
@@ -190,5 +210,17 @@ mod tests {
             ..request
         };
         request.validate().unwrap();
+        let bad_off = DefaultIntentRequest {
+            support_interface_material: Some(DefaultMaterialChoice::Generic {
+                polymer_family: "petg".into(),
+            }),
+            ..request.clone()
+        };
+        assert!(bad_off.validate().is_err());
+        let ok_ams = DefaultIntentRequest {
+            supports: SupportChoice::Automatic,
+            ..bad_off
+        };
+        ok_ams.validate().unwrap();
     }
 }

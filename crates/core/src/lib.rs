@@ -1460,6 +1460,23 @@ impl Project {
                         {
                             job.nozzle_temperature_c = profile.selection.nozzle_temperature_c();
                             job.bed_temperature_c = profile.selection.bed_temperature_c();
+                            job.first_layer_nozzle_temperature_c =
+                                profile.selection.first_layer_nozzle_temperature_c();
+                            job.first_layer_bed_temperature_c =
+                                profile.selection.first_layer_bed_temperature_c();
+                            let standby = profile.selection.profile.standby_nozzle_temperature_c;
+                            for step in &mut job.lifecycle.start {
+                                if let spiling_contracts::manufacturing::LifecycleStep::NozzleTarget {
+                                    standby_c,
+                                }
+                                | spiling_contracts::manufacturing::LifecycleStep::NozzleWait {
+                                    standby_c,
+                                } = step
+                                    && standby_c.is_some()
+                                {
+                                    *standby_c = Some(standby);
+                                }
+                            }
                         }
                     }
                     intent.validate().map_err(|e| invalid(e.message))?;

@@ -160,9 +160,9 @@ enum Operation {
     Hardware(Option<Arc<spiling_contracts::hardware::ProjectHardwareCapture>>),
     /// A shipped setup or My hardware machine by name.
     Printer(String),
-    /// Default intent from the project printer; quality/supports are filled after parsing.
+    /// Default intent from the project printer; quality/supports/interface are filled after parsing.
     /// Supports `None` uses the chosen printer's default (shared rule).
-    Defaults(String, QualityPreset, Option<SupportChoice>),
+    Defaults(String, QualityPreset, Option<SupportChoice>, Option<String>),
     ListPrinters,
     ListMaterials,
     LocalHardware(String, String, String),
@@ -318,6 +318,7 @@ pub fn parse(
     let mut inspections = Vec::new();
     let mut quality = None;
     let mut supports = None;
+    let mut support_interface = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--printer") => {
@@ -326,6 +327,7 @@ pub fn parse(
             Some("--material") => operations.push(Operation::Defaults(
                 text(&mut args, "--material FAMILY_OR_FILAMENT")?,
                 QualityPreset::Standard,
+                None,
                 None,
             )),
             Some("--quality") => set_once(
@@ -355,6 +357,11 @@ pub fn parse(
                 &mut supports,
                 defaults::supports(&text(&mut args, "--supports on|off")?)?,
                 "--supports",
+            )?,
+            Some("--support-interface-material") => set_once(
+                &mut support_interface,
+                text(&mut args, "--support-interface-material FAMILY_OR_FILAMENT")?,
+                "--support-interface-material",
             )?,
             Some("--list-printers") => operations.push(Operation::ListPrinters),
             Some("--list-materials") => operations.push(Operation::ListMaterials),
@@ -991,14 +998,18 @@ pub fn parse(
     }
     let mut defaults_ops = 0;
     for operation in &mut operations {
-        if let Operation::Defaults(_, q, s) = operation {
+        if let Operation::Defaults(_, q, s, si) = operation {
             defaults_ops += 1;
             *q = quality.unwrap_or(QualityPreset::Standard);
             *s = supports;
+            *si = support_interface.clone();
         }
     }
-    if defaults_ops == 0 && (quality.is_some() || supports.is_some()) {
-        return Err("--quality and --supports apply to --material".into());
+    if defaults_ops == 0 && (quality.is_some() || supports.is_some() || support_interface.is_some())
+    {
+        return Err(
+            "--quality, --supports and --support-interface-material apply to --material".into(),
+        );
     }
     if read_only
         && (matches!(mode.as_str(), "create" | "edit" | "save")
@@ -2665,7 +2676,7 @@ async fn execute(
                 defaults::set_printer(client, &current_layout, printer.capture).await?;
                 history.push(serde_json::json!({"step":"printer","resolved":printer.report}));
             }
-            Operation::Defaults(material, quality, supports) => {
+            Operation::Defaults(material, quality, supports, support_interface) => {
                 label = "defaults";
                 // Unspecified supports follow the printer, as in the workbench.
                 let supports = match supports {
@@ -2679,7 +2690,15 @@ async fn execute(
                         }),
                 };
                 history.push(
-                    defaults::create(client, &current_layout, &material, quality, supports).await?,
+                    defaults::create(
+                        client,
+                        &current_layout,
+                        &material,
+                        quality,
+                        supports,
+                        support_interface.as_deref(),
+                    )
+                    .await?,
                 );
             }
             Operation::ListPrinters => {
@@ -3413,7 +3432,7 @@ mod tests {
             [
                 Operation::Import(..),
                 Operation::Printer(p),
-                Operation::Defaults(m, QualityPreset::Fine, Some(SupportChoice::Off)),
+                Operation::Defaults(m, QualityPreset::Fine, Some(SupportChoice::Off), None),
                 Operation::Compile,
                 Operation::Save(_),
             ] if p == "mk4s" && m == "petg"
@@ -3454,10 +3473,34 @@ mod tests {
         };
         assert!(matches!(
             workflow.operations[0],
-            Operation::Defaults(_, QualityPreset::Standard, None)
+            Operation::Defaults(_, QualityPreset::Standard, None, None)
+        ));
+        let options = parse_args(&[
+            "create",
+            "p.spil",
+            "--printer",
+            "bambulab.a1.04",
+            "--material",
+            "pla",
+            "--support-interface-material",
+            "petg",
+        ])
+        .unwrap()
+        .unwrap();
+        let Command::Project { workflow, .. } = options.command else {
+            panic!("project expected")
+        };
+        assert!(matches!(
+            workflow.operations.as_slice(),
+            [
+                Operation::Printer(_),
+                Operation::Defaults(m, QualityPreset::Standard, None, Some(si)),
+                Operation::Save(_),
+            ] if m == "pla" && si == "petg"
         ));
         for bad in [
             &["create", "p.spil", "--quality", "fine"][..],
+            &["create", "p.spil", "--support-interface-material", "petg"],
             &[
                 "create",
                 "p.spil",

@@ -19,6 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     prost.boxed(".spiling.engine.PrinterIdentity.catalog_origin");
     prost.boxed(".spiling.engine.OwnedMachine.configuration.setup");
     prost.boxed(".spiling.engine.FixedDualJob.functional_construction.functional_material");
+    prost.boxed(".spiling.engine.CreateDefaultIntentRequest.support_interface_material");
     // Keep bounded protobuf control oneofs inline rather than adding per-call boxes.
     for oneof in [
         ".spiling.engine.ArtifactSummary.kind",
@@ -28,6 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ".spiling.engine.NativeOperationResult.result",
         ".spiling.engine.ManufacturingRequest.command",
         ".spiling.engine.CreateDefaultIntentRequest.material",
+        ".spiling.engine.DefaultMaterialChoiceMessage.choice",
         ".spiling.engine.EvaluateManufacturingAlternativeRequest.construction",
         ".spiling.engine.ManufacturingReply.result",
         ".spiling.engine.AppearancePaletteRow.evidence",

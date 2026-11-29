@@ -287,9 +287,21 @@ impl Runtime {
                     )
                 })?;
                 let materials = snapshot.materials.clone();
-                let intent = spiling_manufacturing::create_requested_intent(
+                let mut occupied_xy = Vec::new();
+                for occ in snapshot.occurrences.values() {
+                    if let Some(def) = self.definitions.get(&occ.definition_id)
+                        && let Ok(bounds) = placement::scene_bounds(occ.pose, def.record.bounds_mm)
+                    {
+                        occupied_xy.push((
+                            [bounds.min[0], bounds.min[1]],
+                            [bounds.max[0], bounds.max[1]],
+                        ));
+                    }
+                }
+                let intent = spiling_manufacturing::create_requested_intent_for_plate(
                     hardware,
                     &request,
+                    &occupied_xy,
                     |reference| {
                         let missing = || {
                             ManufacturingError::new(

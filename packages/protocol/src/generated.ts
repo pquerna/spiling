@@ -301,7 +301,12 @@ export type DeclaredAppearance = { color: AppearanceColor, source: DefinitionSou
 
 export type DeclaredJobTimeModel = { id: string, revision: string, linear_acceleration_mm_s2: number, filament_acceleration_mm_s2: number, tool_activation_seconds: [number, number], command_overhead_seconds: number, };
 
-export type DefaultIntentRequest = { material: DefaultMaterialChoice, quality: QualityPreset, supports: SupportChoice, };
+export type DefaultIntentRequest = { material: DefaultMaterialChoice, quality: QualityPreset, supports: SupportChoice,
+/**
+ * Optional dedicated support-interface material (e.g. PETG on a PLA body
+ * for Bambu AMS dissimilar-interface release supports).
+ */
+support_interface_material?: DefaultMaterialChoice, };
 
 export type DefaultMaterialChoice = { "kind": "generic", polymer_family: string, } | { "kind": "project_filament", reference: FilamentRef, profile_id: string | null, } | { "kind": "profile", selection: MaterialProfileSelection, };
 

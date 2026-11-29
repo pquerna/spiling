@@ -284,20 +284,33 @@ pub fn create_default_intent(
 }
 
 /// The one-step defaults: the material choice resolved against the captured
-/// printer, then [`create_default_intent`]. `filament` returns the project's
-/// captured filament revision for a reference.
+/// printer, then [`create_default_intent`], and when requested an optional
+/// Bambu AMS support-interface material placed clear of `occupied_xy`.
+/// `filament` returns the project's captured filament revision for a reference.
 pub fn create_requested_intent(
     hardware: std::sync::Arc<spiling_contracts::hardware::ProjectHardwareCapture>,
     request: &DefaultIntentRequest,
-    filament: impl FnOnce(
+    filament: impl Fn(
         &spiling_contracts::library::FilamentRef,
-    )
-        -> Result<spiling_contracts::library::FilamentDefinition, ManufacturingError>,
+    ) -> Result<spiling_contracts::library::FilamentDefinition, ManufacturingError>,
+) -> Result<ManufacturingIntent, ManufacturingError> {
+    create_requested_intent_for_plate(hardware, request, &[], filament)
+}
+
+/// Plate-aware variant of [`create_requested_intent`]: places any Bambu AMS
+/// prime tower clear of already-placed `occupied_xy` part footprints.
+pub fn create_requested_intent_for_plate(
+    hardware: std::sync::Arc<spiling_contracts::hardware::ProjectHardwareCapture>,
+    request: &DefaultIntentRequest,
+    occupied_xy: &[([f64; 2], [f64; 2])],
+    filament: impl Fn(
+        &spiling_contracts::library::FilamentRef,
+    ) -> Result<spiling_contracts::library::FilamentDefinition, ManufacturingError>,
 ) -> Result<ManufacturingIntent, ManufacturingError> {
     request.validate()?;
-    let selection = match &request.material {
+    let resolve_choice = |choice: &DefaultMaterialChoice| match choice {
         DefaultMaterialChoice::Generic { polymer_family } => {
-            generic_selection(&hardware.setup, polymer_family)?
+            generic_selection(&hardware.setup, polymer_family)
         }
         DefaultMaterialChoice::ProjectFilament {
             reference,
@@ -306,10 +319,22 @@ pub fn create_requested_intent(
             &hardware.setup,
             &filament(reference)?,
             profile_id.as_deref(),
-        )?,
-        DefaultMaterialChoice::Profile { selection } => (**selection).clone(),
+        ),
+        DefaultMaterialChoice::Profile { selection } => Ok((**selection).clone()),
     };
-    create_default_intent(hardware, selection, request.quality, request.supports)
+    let selection = resolve_choice(&request.material)?;
+    let intent = create_default_intent(
+        hardware.clone(),
+        selection,
+        request.quality,
+        request.supports,
+    )?;
+    if let Some(interface_choice) = &request.support_interface_material {
+        let interface_selection = resolve_choice(interface_choice)?;
+        configure_bambu_ams_support_interface(&intent, interface_selection, occupied_xy)
+    } else {
+        Ok(intent)
+    }
 }
 
 /// The profile of a captured filament for a setup's nozzle (exactly one, or
@@ -781,6 +806,7 @@ mod creation_tests {
                             },
                             quality,
                             supports,
+                            support_interface_material: None,
                         };
                         let result = create_requested_intent(hardware.clone(), &request, |_| {
                             unreachable!("generic choices need no project filament")
@@ -868,5 +894,49 @@ mod creation_tests {
         filament.profiles.retain(|p| p.nozzle_diameter_mm != 0.4);
         let error = filament_selection(setup, &filament, None).unwrap_err();
         assert!(error.message.contains("0.4 mm nozzle"), "{}", error.message);
+    }
+
+    #[test]
+    fn requested_intent_wires_bambu_ams_support_interface_clear_of_plate_parts_and_refuses_non_bambu()
+     {
+        let catalog = builtin_catalog().unwrap();
+        let a1 = catalog.find_setup("bambulab.a1.04").unwrap();
+        let a1_hw = Arc::new(catalog.stock_capture(a1).unwrap());
+        let request = DefaultIntentRequest {
+            material: DefaultMaterialChoice::Generic {
+                polymer_family: "pla".into(),
+            },
+            quality: QualityPreset::Draft,
+            supports: SupportChoice::Automatic,
+            support_interface_material: Some(DefaultMaterialChoice::Generic {
+                polymer_family: "petg".into(),
+            }),
+        };
+        // Occupy the rear-left corner so placement must pick another free corner.
+        let occupied = [([0.0, 200.0], [60.0, 256.0])];
+        let intent = create_requested_intent_for_plate(a1_hw, &request, &occupied, |_| {
+            unreachable!("generic choices need no project filament")
+        })
+        .unwrap();
+        intent.validate().unwrap();
+        let JobWorkflow::CompleteMarlin { job } = &intent.printer.workflow else {
+            panic!("complete job");
+        };
+        let ams = job.bambu_ams().expect("AMS attached");
+        assert_eq!(ams.slots.len(), 2);
+        assert_eq!(ams.support_interface_slot, Some(1));
+        assert_eq!(ams.flush_volume_mm3(0, 1), 500.0);
+        let tower = ams.prime_tower.expect("prime tower placed");
+        assert!(
+            tower.min_xy_mm()[0] > 60.0,
+            "tower must avoid occupied rear-left corner: {tower:?}"
+        );
+
+        // Non-Bambu setups refuse AMS support-interface material explicitly.
+        let mk4s = catalog.find_setup("prusa.mk4s.04").unwrap();
+        let mk4s_hw = Arc::new(catalog.stock_capture(mk4s).unwrap());
+        let err = create_requested_intent_for_plate(mk4s_hw, &request, &[], |_| unreachable!())
+            .unwrap_err();
+        assert_eq!(err.code, ManufacturingErrorCode::UnsupportedCapability);
     }
 }

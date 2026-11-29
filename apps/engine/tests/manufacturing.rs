@@ -3198,6 +3198,7 @@ async fn one_step_defaults_need_a_printer_then_create_record_and_compile() {
         },
         quality: QualityPreset::Draft,
         supports,
+        support_interface_material: None,
     };
     let before = status(&mut client).await.0;
     let error = client
@@ -3424,5 +3425,120 @@ async fn place_on_bed_moves_the_whole_scene_as_one_undo_step() {
         "{undone:?}"
     );
     assert_eq!(scene_occurrences(&mut client).await, before);
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn create_default_intent_wires_bambu_ams_support_interface_and_respects_plate_parts() {
+    let mut client = spawn().await;
+    let work = Workspace::new();
+    let source = work.source("box-mm.step");
+    let initial = scene(&mut client).await;
+    // Place the part in the rear-left corner so the engine must route the prime tower elsewhere.
+    let GeometryResponse::OperationAccepted { operation } = client
+        .geometry(GeometryCommand::ImportPart {
+            display: spiling_contracts::geometry::SourceDisplayDemand::Preview,
+            session_id: initial.session_id,
+            base_revision: initial.revision,
+            source: native(&source),
+            options: spiling_contracts::geometry::ModelImportOptions::default(),
+            initial_pose: RigidPoseMm {
+                translation_mm: [10.0, 220.0, 0.0],
+                rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            },
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("import")
+    };
+    assert_eq!(
+        wait(&mut client, operation.name).await.status,
+        JobStatus::Completed
+    );
+
+    let catalog = spiling_contracts::hardware::builtin_catalog().unwrap();
+    let before = status(&mut client).await.0;
+    let req = DefaultIntentRequest {
+        material: DefaultMaterialChoice::Generic {
+            polymer_family: "PLA".into(),
+        },
+        quality: QualityPreset::Draft,
+        supports: SupportChoice::Automatic,
+        support_interface_material: Some(DefaultMaterialChoice::Generic {
+            polymer_family: "PETG".into(),
+        }),
+    };
+
+    // Non-Bambu hardware refuses AMS support-interface material cleanly.
+    let mk4s = catalog
+        .stock_capture(catalog.find_setup("prusa.mk4s.04").unwrap())
+        .unwrap();
+    client
+        .project(ProjectCommand::SetHardware {
+            layout_id: before.layout_id.clone(),
+            session_id: client.hello().session_id.clone(),
+            base_revision: before.revision,
+            capture: Some(std::sync::Arc::new(mk4s)),
+        })
+        .await
+        .unwrap();
+    let rev = status(&mut client).await.0.revision;
+    let err = client
+        .manufacturing(ManufacturingCommand::CreateDefaultIntent {
+            layout_id: before.layout_id.clone(),
+            session_id: client.hello().session_id.clone(),
+            base_revision: rev,
+            request: req.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ClientError::Manufacturing(e) if e.code == ManufacturingErrorCode::UnsupportedCapability),
+        "{err:?}"
+    );
+
+    // Bambu A1 attaches 2-slot AMS and places the prime tower clear of the rear-left part.
+    let a1 = catalog
+        .stock_capture(catalog.find_setup("bambulab.a1.04").unwrap())
+        .unwrap();
+    let rev = status(&mut client).await.0.revision;
+    client
+        .project(ProjectCommand::SetHardware {
+            layout_id: before.layout_id.clone(),
+            session_id: client.hello().session_id.clone(),
+            base_revision: rev,
+            capture: Some(std::sync::Arc::new(a1)),
+        })
+        .await
+        .unwrap();
+    let rev = status(&mut client).await.0.revision;
+    let ManufacturingResponse::Status {
+        intent: Some(intent),
+        ..
+    } = client
+        .manufacturing(ManufacturingCommand::CreateDefaultIntent {
+            layout_id: before.layout_id.clone(),
+            session_id: client.hello().session_id.clone(),
+            base_revision: rev,
+            request: req,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected default intent status");
+    };
+    let JobWorkflow::CompleteMarlin { job } = &intent.printer.workflow else {
+        panic!("expected complete Bambu job");
+    };
+    let ams = job.bambu_ams().expect("AMS attached by engine");
+    assert_eq!(ams.slots.len(), 2);
+    assert_eq!(ams.support_interface_slot, Some(1));
+    assert_eq!(ams.flush_volume_mm3(0, 1), 500.0);
+    let tower = ams.prime_tower.expect("prime tower placed by engine");
+    assert!(
+        tower.min_xy_mm()[0] > 20.0,
+        "engine must place prime tower clear of rear-left part: {tower:?}"
+    );
     client.shutdown().await.unwrap();
 }

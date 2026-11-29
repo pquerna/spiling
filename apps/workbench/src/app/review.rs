@@ -116,6 +116,36 @@ pub(super) fn details(ui: &mut egui::Ui, review: &crate::manufacture::Review) {
         ui.label(format!("{} retractions · {:.4} mm withdrawn, distinct from deposition",report.retraction_count,report.retracted_filament_mm));
         ui.label(format!("{} lifecycle motions · {:.4} mm prime / route waste filament",report.lifecycle_motion_count,report.priming_filament_length_mm));
         if let Some(routing)=&report.routing {ui.label(format!("{} decoded tool selections",routing.selection_count));for tool in &routing.tools {ui.label(format!("Tool {} · {}: {} model strokes, {:.4} mm³ / {:.4} mm filament; {} waste strokes, {:.4} mm³ / {:.4} mm filament; final feeder debt {:.8} mm",tool.tool,tool.material_id,tool.model_deposition_segments,tool.model_volume_mm3,tool.model_filament_length_mm,tool.waste_deposition_segments,tool.waste_volume_mm3,tool.waste_filament_length_mm,tool.outstanding_retraction_mm));}}
+        if let Some(ams) = &report.ams {
+            ui.label(format!(
+                "Bambu AMS: {} switches · {:.2} mm chute flush · {} prime-tower layers ({:.2} mm)",
+                ams.change_count,
+                ams.total_flush_filament_length_mm,
+                ams.tower_layers,
+                ams.total_tower_filament_length_mm
+            ));
+            let ams_cfg = match &review.bundle.provenance.intent.printer.workflow {
+                JobWorkflow::CompleteMarlin { job } => job.bambu_ams(),
+                _ => None,
+            };
+            for slot in &ams.slots {
+                if slot.slot != 0 && slot.total_filament_length_mm() <= 0.0 {
+                    continue;
+                }
+                let family = ams_cfg
+                    .and_then(|c| c.slots.get(usize::from(slot.slot)))
+                    .map_or("filament", |s| s.polymer_family.as_str());
+                ui.label(format!(
+                    "AMS slot {} ({family}): {:.2} mm total (object {:.2}, support {:.2}, flush {:.2}, tower {:.2})",
+                    usize::from(slot.slot) + 1,
+                    slot.total_filament_length_mm(),
+                    slot.model_filament_length_mm,
+                    slot.support_filament_length_mm,
+                    slot.flush_filament_length_mm,
+                    slot.tower_filament_length_mm
+                ));
+            }
+        }
         ui.weak(format!("Maximum position deviation {:.9} mm; extrusion deviation {:.9} mm",report.max_position_error_mm,report.max_extrusion_error_mm));
     });
     ui.collapsing("Native geometry evidence",|ui|{

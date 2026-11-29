@@ -4624,6 +4624,11 @@ fn default_intent_requests_round_trip_every_material_source_and_refuse_unknowns(
                 material,
                 quality,
                 supports,
+                support_interface_material: (supports == SupportChoice::Automatic).then(|| {
+                    DefaultMaterialChoice::Generic {
+                        polymer_family: "petg".into(),
+                    }
+                }),
             },
         };
         let wire = crate::rpc::ManufacturingRequest::try_from(command.clone()).unwrap();
@@ -4649,6 +4654,7 @@ fn default_intent_requests_round_trip_every_material_source_and_refuse_unknowns(
             },
             quality: QualityPreset::Standard,
             supports: SupportChoice::Off,
+            support_interface_material: None,
         },
     };
     assert!(crate::rpc::ManufacturingRequest::try_from(unknown).is_err());

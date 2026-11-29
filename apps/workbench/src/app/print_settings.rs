@@ -34,6 +34,8 @@ pub(super) struct Remembered {
     pub material: MaterialKey,
     pub quality: QualityPreset,
     pub supports: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support_interface: Option<MaterialKey>,
 }
 
 #[derive(Default)]
@@ -43,6 +45,7 @@ pub(super) struct PrintSettingsUi {
     material: Option<MaterialKey>,
     quality: Option<QualityPreset>,
     supports: Option<bool>,
+    support_interface: Option<MaterialKey>,
     hardware_requested: bool,
     filaments_requested: Option<(ProjectId, ProjectRevision)>,
     /// The form differs from the plate's settings (or none exist yet).
@@ -59,17 +62,20 @@ pub(super) fn machine_plate(
     hardware.default_plate_face(machine)
 }
 
+pub(super) struct SeededSettings {
+    pub printer: Option<PrinterKey>,
+    pub material: Option<MaterialKey>,
+    pub quality: Option<QualityPreset>,
+    pub supports: bool,
+    pub support_interface: Option<MaterialKey>,
+}
+
 /// The choice a current intent was created from, where it names one.
 pub(super) fn seed_from_intent(
     intent: &ManufacturingIntent,
     catalog: Option<&HardwareCatalog>,
     filaments: &[LibraryFilamentSummary],
-) -> (
-    Option<PrinterKey>,
-    Option<MaterialKey>,
-    Option<QualityPreset>,
-    bool,
-) {
+) -> SeededSettings {
     let printer = intent.hardware.as_ref().and_then(|h| {
         catalog
             .and_then(|c| {
@@ -91,12 +97,24 @@ pub(super) fn seed_from_intent(
                 family: m.polymer_family.clone(),
             })
     });
-    (
+    let support_interface = match &intent.printer.workflow {
+        JobWorkflow::CompleteMarlin { job } => job.bambu_ams().and_then(|ams| {
+            let slot_idx = ams.support_interface_slot?;
+            let slot = ams.slots.get(usize::from(slot_idx))?;
+            let family = generic_polymer_family(&slot.polymer_family)
+                .map(str::to_owned)
+                .unwrap_or_else(|| slot.polymer_family.clone());
+            Some(MaterialKey::Generic { family })
+        }),
+        _ => None,
+    };
+    SeededSettings {
         printer,
         material,
-        QualityPreset::from_recipe_id(&intent.recipe.id),
-        !matches!(intent.recipe.supports, SupportPolicy::Disabled),
-    )
+        quality: QualityPreset::from_recipe_id(&intent.recipe.id),
+        supports: !matches!(intent.recipe.supports, SupportPolicy::Disabled),
+        support_interface,
+    }
 }
 
 fn setup_label(setup: &HardwareSetupDefinition) -> String {
@@ -163,17 +181,21 @@ impl Workbench {
             let s = &mut self.print_settings;
             s.seeded = Some(key);
             if let Some(intent) = &intent {
-                let (printer, material, quality, supports) =
+                let seeded =
                     seed_from_intent(intent, library.hardware.catalog.as_ref(), &library.project);
-                s.printer = printer.or(s.printer.take());
-                s.material = material.or(s.material.take());
-                s.quality = quality.or(s.quality);
-                s.supports = Some(supports);
+                s.printer = seeded.printer.or(s.printer.take());
+                s.material = seeded.material.or(s.material.take());
+                s.quality = seeded.quality.or(s.quality);
+                s.supports = Some(seeded.supports);
+                s.support_interface = seeded.support_interface;
             } else if let Some(r) = &self.prefs.new_job {
                 s.printer.get_or_insert(r.printer.clone());
                 s.material.get_or_insert(r.material.clone());
                 s.quality.get_or_insert(r.quality);
                 s.supports.get_or_insert(r.supports);
+                if s.support_interface.is_none() {
+                    s.support_interface = r.support_interface.clone();
+                }
             }
         }
         // Printer.
@@ -335,6 +357,7 @@ impl Workbench {
                 if !capable {
                     *supports = false;
                 }
+                let supports_enabled = *supports;
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(capable, |ui| {
                         ui.selectable_value(supports, true, "Auto")
@@ -343,8 +366,102 @@ impl Workbench {
                     ui.selectable_value(supports, false, "Off");
                 });
                 ui.end_row();
+                let ams_capable = self.print_settings_printer().is_some_and(|s| {
+                    s.printer.capabilities.output_dialect == OutputDialect::BambuLabGcode3mfV1
+                });
+                if ams_capable && supports_enabled {
+                    let body_family: Option<String> = match &self.print_settings.material {
+                        Some(MaterialKey::Generic { family }) => Some(family.clone()),
+                        Some(MaterialKey::Filament { id }) => filaments
+                            .iter()
+                            .find(|f| &f.entry.current.id.0 == id)
+                            .and_then(|f| f.material.as_ref())
+                            .map(|m| m.polymer_family.clone()),
+                        None => None,
+                    };
+                    let interface_text = match &self.print_settings.support_interface {
+                        None => "Same as body".to_string(),
+                        Some(MaterialKey::Generic { family }) => {
+                            if body_family
+                                .as_deref()
+                                .is_some_and(|bf| BambuAms::is_dissimilar_release_pair(bf, family))
+                            {
+                                format!("Generic {family} · release")
+                            } else {
+                                format!("Generic {family}")
+                            }
+                        }
+                        Some(MaterialKey::Filament { id }) => filaments
+                            .iter()
+                            .find(|f| &f.entry.current.id.0 == id)
+                            .map_or_else(
+                                || "Filament not in this project".into(),
+                                |f| f.name.clone(),
+                            ),
+                    };
+                    ui.label(egui::RichText::new("Interface").color(tokens.muted));
+                    egui::ComboBox::from_id_salt("support-interface")
+                        .height(360.0)
+                        .width(ui.available_width().min(260.0))
+                        .selected_text(interface_text)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.print_settings.support_interface,
+                                None,
+                                "Same as body",
+                            );
+                            ui.separator();
+                            for family in GENERIC_FAMILIES {
+                                let label = if body_family.as_deref().is_some_and(|bf| {
+                                    BambuAms::is_dissimilar_release_pair(bf, family)
+                                }) {
+                                    format!("Generic {family} · release")
+                                } else {
+                                    format!("Generic {family}")
+                                };
+                                ui.selectable_value(
+                                    &mut self.print_settings.support_interface,
+                                    Some(MaterialKey::Generic {
+                                        family: family.into(),
+                                    }),
+                                    label,
+                                );
+                            }
+                            if !filaments.is_empty() {
+                                ui.separator();
+                                ui.weak("This project");
+                            }
+                            for f in &filaments {
+                                ui.selectable_value(
+                                    &mut self.print_settings.support_interface,
+                                    Some(MaterialKey::Filament {
+                                        id: f.entry.current.id.0.clone(),
+                                    }),
+                                    f.name.clone(),
+                                );
+                            }
+                        });
+                    ui.end_row();
+                    if self.print_settings.support_interface.is_some() {
+                        ui.label("");
+                        ui.label(
+                            egui::RichText::new("Bambu AMS · 2 slots + prime tower")
+                                .small()
+                                .color(tokens.muted),
+                        );
+                        ui.end_row();
+                    }
+                }
             });
         let setup = self.print_settings_printer().cloned();
+        let ams_capable = setup.as_ref().is_some_and(|s| {
+            s.printer.capabilities.output_dialect == OutputDialect::BambuLabGcode3mfV1
+        });
+        let effective_interface = if ams_capable && self.print_settings.supports.unwrap_or(true) {
+            self.print_settings.support_interface.clone()
+        } else {
+            None
+        };
         if setup.is_some()
             && let (Some(PrinterKey::Machine { id }), Some(p)) =
                 (&self.print_settings.printer, &personal)
@@ -352,19 +469,25 @@ impl Workbench {
         {
             problem = Some(reason);
         }
-        let material = match &self.print_settings.material {
-            Some(MaterialKey::Generic { family }) => Some(DefaultMaterialChoice::Generic {
+        let resolve_material_key = |key: &MaterialKey| match key {
+            MaterialKey::Generic { family } => Some(DefaultMaterialChoice::Generic {
                 polymer_family: family.clone(),
             }),
-            Some(MaterialKey::Filament { id }) => filaments
+            MaterialKey::Filament { id } => filaments
                 .iter()
                 .find(|f| &f.entry.current.id.0 == id)
                 .map(|f| DefaultMaterialChoice::ProjectFilament {
                     reference: f.entry.current.clone(),
                     profile_id: None,
                 }),
-            None => None,
         };
+        let material = self
+            .print_settings
+            .material
+            .as_ref()
+            .and_then(resolve_material_key);
+        let support_interface_material =
+            effective_interface.as_ref().and_then(resolve_material_key);
         let printer = match &self.print_settings.printer {
             Some(PrinterKey::Shipped { id }) => Some(DefaultPrinter::Shipped(id.clone())),
             Some(PrinterKey::Machine { id }) => personal.as_ref().and_then(|p| {
@@ -393,17 +516,18 @@ impl Workbench {
         // Settings created from this exact choice need no new request; the
         // pane's Slice action then slices them.
         let unchanged = intent.as_ref().is_some_and(|intent| {
-            let (p, m, q, sup) =
+            let seeded =
                 seed_from_intent(intent, library.hardware.catalog.as_ref(), &library.project);
             let chosen_printer = match &self.print_settings.printer {
                 Some(PrinterKey::Machine { .. }) => None,
                 other => other.clone(),
             };
-            p.is_some()
-                && p == chosen_printer
-                && m == self.print_settings.material
-                && q == self.print_settings.quality
-                && Some(sup) == self.print_settings.supports
+            seeded.printer.is_some()
+                && seeded.printer == chosen_printer
+                && seeded.material == self.print_settings.material
+                && seeded.quality == self.print_settings.quality
+                && Some(seeded.supports) == self.print_settings.supports
+                && seeded.support_interface == effective_interface
         });
         self.print_settings.changed = !unchanged;
         ui.add_space(8.0);
@@ -426,6 +550,7 @@ impl Workbench {
                     } else {
                         SupportChoice::Off
                     },
+                    support_interface_material,
                 };
                 self.prefs.new_job = Some(Remembered {
                     printer: self.print_settings.printer.clone().expect("chosen printer"),
@@ -436,6 +561,7 @@ impl Workbench {
                         .expect("chosen material"),
                     quality: request.quality,
                     supports: request.supports == SupportChoice::Automatic,
+                    support_interface: effective_interface,
                 });
                 self.library.queued =
                     Some(LibraryAction::Hardware(HardwareAction::DefaultSettings {
@@ -491,10 +617,14 @@ impl Workbench {
             .map_or_else(|| "Unavailable".into(), duration);
         ui.weak("Estimated time");
         ui.label(egui::RichText::new(time).size(24.0).strong());
+        let ams_extra = report.ams.as_ref().map_or(0.0, |ams| {
+            ams.total_flush_filament_length_mm + ams.total_tower_filament_length_mm
+        });
         let filament = report.filament_length_mm
             + report.support_filament_length_mm
             + report.priming_filament_length_mm
-            + report.adhesion_filament_length_mm;
+            + report.adhesion_filament_length_mm
+            + ams_extra;
         let goal = &report.layer_height;
         let layers = if goal.realized_max_mm - goal.realized_min_mm > 0.0005 {
             format!(
@@ -523,6 +653,17 @@ impl Workbench {
                         format!("{:.2} m", report.support_filament_length_mm / 1000.0),
                     );
                 }
+                if let Some(ams) = &report.ams {
+                    row(
+                        ui,
+                        "AMS",
+                        format!(
+                            "{} changes · {:.2} m flush/tower",
+                            ams.change_count,
+                            ams_extra / 1000.0
+                        ),
+                    );
+                }
                 row(ui, "Layers", layers);
                 if let Some(size) = size {
                     row(
@@ -544,21 +685,41 @@ impl Workbench {
         } else if report.job_time.is_none() {
             ui::property(ui, "Estimated time", "Not estimated", tokens);
         }
+        let ams_extra = report.ams.as_ref().map_or(0.0, |ams| {
+            ams.total_flush_filament_length_mm + ams.total_tower_filament_length_mm
+        });
         let total = report.filament_length_mm
             + report.support_filament_length_mm
-            + report.priming_filament_length_mm;
+            + report.priming_filament_length_mm
+            + ams_extra;
         ui::property(
             ui,
             "Filament",
             format!(
-                "{:.2} m ({:.2} m part, {:.2} m support, {:.2} m priming)",
+                "{:.2} m ({:.2} m part, {:.2} m support, {:.2} m priming{})",
                 total / 1000.0,
                 report.filament_length_mm / 1000.0,
                 report.support_filament_length_mm / 1000.0,
-                report.priming_filament_length_mm / 1000.0
+                report.priming_filament_length_mm / 1000.0,
+                if ams_extra > 0.0 {
+                    format!(", {:.2} m AMS flush/tower", ams_extra / 1000.0)
+                } else {
+                    String::new()
+                }
             ),
             tokens,
         );
+        if let Some(ams) = &report.ams {
+            ui::property(
+                ui,
+                "Bambu AMS",
+                format!(
+                    "{} mid-print switches · {} tower layers",
+                    ams.change_count, ams.tower_layers
+                ),
+                tokens,
+            );
+        }
         if report.flow_limited_segments > 0 {
             ui.label(format!(
                 "Slowed to the volumetric flow limit on {} segments",
@@ -640,31 +801,88 @@ mod tests {
         let setup = catalog.find_setup("mk4s").unwrap();
         let hardware = std::sync::Arc::new(catalog.stock_capture(setup).unwrap());
         let intent = spiling_manufacturing_free_intent(hardware);
-        let (printer, material, quality, supports) = seed_from_intent(&intent, Some(&catalog), &[]);
+        let seeded = seed_from_intent(&intent, Some(&catalog), &[]);
         assert_eq!(
-            printer,
+            seeded.printer,
             Some(PrinterKey::Shipped {
                 id: "prusa.mk4s.04".into()
             })
         );
         assert_eq!(
-            material,
+            seeded.material,
             Some(MaterialKey::Generic {
                 family: "PLA".into()
             })
         );
-        assert_eq!(quality, Some(QualityPreset::Fine));
-        assert!(!supports);
+        assert_eq!(seeded.quality, Some(QualityPreset::Fine));
+        assert!(!seeded.supports);
+        assert_eq!(seeded.support_interface, None);
         let remembered = Remembered {
-            printer: printer.unwrap(),
-            material: material.unwrap(),
+            printer: seeded.printer.unwrap(),
+            material: seeded.material.unwrap(),
             quality: QualityPreset::Fine,
-            supports,
+            supports: seeded.supports,
+            support_interface: Some(MaterialKey::Generic {
+                family: "PETG".into(),
+            }),
         };
         let json = serde_json::to_string(&remembered).unwrap();
         assert_eq!(
             serde_json::from_str::<Remembered>(&json).unwrap(),
             remembered
+        );
+        // Existing prefs without support_interface remain readable.
+        let legacy = r#"{"printer":{"kind":"shipped","id":"bambulab.a1.04"},"material":{"kind":"generic","family":"PLA"},"quality":"standard","supports":true}"#;
+        assert_eq!(
+            serde_json::from_str::<Remembered>(legacy)
+                .unwrap()
+                .support_interface,
+            None
+        );
+
+        // A Bambu AMS intent seeds its support-interface material slot.
+        let a1 = catalog.find_setup("bambulab.a1.04").unwrap();
+        let mut ams_intent = spiling_manufacturing_free_intent(std::sync::Arc::new(
+            catalog.stock_capture(a1).unwrap(),
+        ));
+        ams_intent.printer = a1.printer.clone();
+        if let JobWorkflow::CompleteMarlin { job } = &mut ams_intent.printer.workflow {
+            let slots = vec![
+                AmsSlot {
+                    polymer_family: "PLA".into(),
+                    display_srgb: None,
+                    filament_diameter_mm: 1.75,
+                    nozzle_temperature_c: job.nozzle_temperature_c,
+                    first_layer_nozzle_temperature_c: job.first_layer_nozzle_temperature_c,
+                    flush_temperature_c: job.nozzle_temperature_c,
+                    flush_volumetric_speed_mm3_s: 12.0,
+                },
+                AmsSlot {
+                    polymer_family: "PETG".into(),
+                    display_srgb: None,
+                    filament_diameter_mm: 1.75,
+                    nozzle_temperature_c: 245.0,
+                    first_layer_nozzle_temperature_c: 245.0,
+                    flush_temperature_c: 245.0,
+                    flush_volumetric_speed_mm3_s: 10.0,
+                },
+            ];
+            let flush = BambuAms::default_flush_matrix(&slots);
+            job.enable_bambu_ams(BambuAms {
+                slots,
+                support_slot: None,
+                support_interface_slot: Some(1),
+                flush_volumes_mm3: flush,
+                prime_tower: None,
+            })
+            .unwrap();
+        }
+        let seeded_ams = seed_from_intent(&ams_intent, Some(&catalog), &[]);
+        assert_eq!(
+            seeded_ams.support_interface,
+            Some(MaterialKey::Generic {
+                family: "PETG".into()
+            })
         );
     }
     /// A defaults-shaped intent without depending on the manufacturing crate:

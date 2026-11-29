@@ -427,6 +427,20 @@ fn prepare_single(
                 job.prime_start_mm[a].max(job.prime_end_mm[a]) + intent.recipe.bead_width_mm
             }),
         });
+        if let Some(tower) = job.bambu_ams().and_then(|ams| ams.prime_tower) {
+            let min = tower.min_xy_mm();
+            let max = tower.max_xy_mm();
+            obstacles.push(Rect {
+                min: [
+                    min[0] - intent.recipe.bead_width_mm,
+                    min[1] - intent.recipe.bead_width_mm,
+                ],
+                max: [
+                    max[0] + intent.recipe.bead_width_mm,
+                    max[1] + intent.recipe.bead_width_mm,
+                ],
+            });
+        }
     }
     let mut footprints = vec![];
     let mut placements = vec![];

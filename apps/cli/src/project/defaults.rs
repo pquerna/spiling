@@ -182,8 +182,16 @@ pub(super) async fn create(
     material: &str,
     quality: QualityPreset,
     supports: SupportChoice,
+    support_interface: Option<&str>,
 ) -> Result<serde_json::Value, Error> {
     let (choice, material_report) = material_choice(client, material).await?;
+    let (interface_choice, interface_report) = match support_interface {
+        Some(name) => {
+            let (c, r) = material_choice(client, name).await?;
+            (Some(c), Some(r))
+        }
+        None => (None, None),
+    };
     let base_revision = info(client).await?.revision;
     let response = client
         .manufacturing(ManufacturingCommand::CreateDefaultIntent {
@@ -194,6 +202,7 @@ pub(super) async fn create(
                 material: choice,
                 quality,
                 supports,
+                support_interface_material: interface_choice,
             },
         })
         .await?;
@@ -207,6 +216,7 @@ pub(super) async fn create(
     Ok(serde_json::json!({
         "step": "defaults",
         "material": material_report,
+        "support_interface_material": interface_report,
         "quality": quality,
         "supports": supports,
         "created": summary(&intent),
@@ -216,6 +226,10 @@ pub(super) async fn create(
 /// What the created intent holds: every value the defaults chose.
 pub(super) fn summary(intent: &ManufacturingIntent) -> serde_json::Value {
     let selection = intent.material_profile.as_ref().map(|p| &p.selection);
+    let bambu_ams = match &intent.printer.workflow {
+        JobWorkflow::CompleteMarlin { job } => job.bambu_ams(),
+        _ => None,
+    };
     serde_json::json!({
         "printer": intent.hardware.as_ref().map(|h| &h.setup.id),
         "printer_label": intent.printer.name,
@@ -233,6 +247,7 @@ pub(super) fn summary(intent: &ManufacturingIntent) -> serde_json::Value {
         "infill_fraction": intent.recipe.infill_fraction,
         "sparse_infill": intent.recipe.sparse_infill,
         "supports": intent.recipe.supports,
+        "bambu_ams": bambu_ams,
         "role_speeds_mm_s": intent.recipe.role_speeds,
         "max_volumetric_flow_mm3_s": intent.effective_max_volumetric_flow_mm3_s(),
     })

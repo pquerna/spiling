@@ -201,6 +201,45 @@ impl TryFrom<rpc::ManufacturingRequest> for ManufacturingCommand {
         }
     }
 }
+fn default_material_choice_to_rpc(
+    choice: DefaultMaterialChoice,
+) -> Result<rpc::DefaultMaterialChoiceMessage, String> {
+    use rpc::default_material_choice_message::Choice;
+    Ok(rpc::DefaultMaterialChoiceMessage {
+        choice: Some(match choice {
+            DefaultMaterialChoice::Generic { polymer_family } => {
+                Choice::GenericFamily(polymer_family)
+            }
+            DefaultMaterialChoice::ProjectFilament {
+                reference,
+                profile_id,
+            } => Choice::ProjectFilament(rpc::DefaultProjectFilament {
+                reference: Some(reference.try_into()?),
+                profile_id,
+            }),
+            DefaultMaterialChoice::Profile { selection } => {
+                Choice::Profile((*selection).try_into()?)
+            }
+        }),
+    })
+}
+fn default_material_choice_from_rpc(
+    message: rpc::DefaultMaterialChoiceMessage,
+) -> Result<DefaultMaterialChoice, String> {
+    use rpc::default_material_choice_message::Choice;
+    match required(message.choice, "default material choice")? {
+        Choice::GenericFamily(polymer_family) => {
+            Ok(DefaultMaterialChoice::Generic { polymer_family })
+        }
+        Choice::ProjectFilament(f) => Ok(DefaultMaterialChoice::ProjectFilament {
+            reference: required(f.reference, "project filament reference")?.try_into()?,
+            profile_id: f.profile_id,
+        }),
+        Choice::Profile(selection) => Ok(DefaultMaterialChoice::Profile {
+            selection: Box::new(selection.try_into()?),
+        }),
+    }
+}
 fn default_intent_to_rpc(
     base_revision: ProjectRevision,
     request: DefaultIntentRequest,
@@ -232,6 +271,11 @@ fn default_intent_to_rpc(
                 Material::Profile((*selection).try_into()?)
             }
         }),
+        support_interface_material: request
+            .support_interface_material
+            .map(default_material_choice_to_rpc)
+            .transpose()?
+            .map(Box::new),
     })
 }
 fn default_intent_from_rpc(
@@ -266,6 +310,10 @@ fn default_intent_from_rpc(
                 selection: Box::new(selection.try_into()?),
             },
         },
+        support_interface_material: request
+            .support_interface_material
+            .map(|m| default_material_choice_from_rpc(*m))
+            .transpose()?,
     };
     request.validate().map_err(|e| e.message)?;
     Ok(request)

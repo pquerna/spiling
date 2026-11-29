@@ -276,6 +276,29 @@ impl BambuAms {
         }
     }
 
+    /// Whether two polymer families form a known non-bonding dissimilar release
+    /// pair (`PLA` ↔ `PETG`), admitting zero-Z-gap direct interface contact for
+    /// flat supported undersides.
+    pub fn is_dissimilar_release_pair(body_family: &str, interface_family: &str) -> bool {
+        let (Some(a), Some(b)) = (
+            generic_polymer_family(body_family),
+            generic_polymer_family(interface_family),
+        ) else {
+            return false;
+        };
+        matches!((a, b), ("PLA", "PETG") | ("PETG", "PLA"))
+    }
+
+    /// Recommended generic dissimilar release interface family for a body
+    /// polymer, if one exists (`PLA` → `PETG`, `PETG` → `PLA`).
+    pub fn recommended_release_interface_family(body_family: &str) -> Option<&'static str> {
+        match generic_polymer_family(body_family)? {
+            "PLA" => Some("PETG"),
+            "PETG" => Some("PLA"),
+            _ => None,
+        }
+    }
+
     /// Build a default row-major `N × N` flush volume matrix from slot polymers.
     pub fn default_flush_matrix(slots: &[AmsSlot]) -> Vec<f64> {
         let n = slots.len();

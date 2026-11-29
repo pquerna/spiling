@@ -5049,6 +5049,7 @@ fn one_step_settings_select_a_shipped_printer_and_create_an_editable_intent() {
                 },
                 quality,
                 supports,
+                support_interface_material: None,
             },
         })
     };
@@ -5180,6 +5181,7 @@ fn one_step_settings_place_off_bed_parts_on_the_chosen_printer() {
                 },
                 quality: QualityPreset::Standard,
                 supports: SupportChoice::Off,
+                support_interface_material: None,
             },
         }),
     );
