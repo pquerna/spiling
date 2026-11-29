@@ -592,18 +592,23 @@ impl Workbench {
         ui::pane_header(
             ui,
             "Connections",
-            "Private configuration · no machine communication",
+            "Private LAN routes · opt-in delivery only",
         );
         ui.vertical(|ui| {
-            ui.weak("Routes stay on this installation. Selecting a route never sends a program.");
+            ui.weak("Routes stay on this installation. Selecting or saving a route never communicates with a printer until you click Send in Review.");
             for route in p.hardware.routes.iter().filter(|r| r.machine_id == machine) {
                 ui.push_id(&route.id, |ui| {
                     ui.label(format!("{} · {}", connection_label(route.family), route.endpoint));
                     ui.weak(format!("Expected identity: {}", route.expected_identity));
                     if route.family == ConnectionFamily::File {
-                        ui.label("Use Export in Prepare to save the freshly verified program and reports. This records a local save only.");
+                        ui.label("Use Export in Review to save the freshly verified program and reports locally.");
+                    } else if matches!(
+                        route.family,
+                        ConnectionFamily::Moonraker | ConnectionFamily::BambuDeveloperLan
+                    ) {
+                        ui.weak("Available in Review → Send to LAN printer. Saved credentials stay in the local credential store.");
                     } else {
-                        ui.label("Configuration only: this protocol has no supported probe, upload or start implementation in this build.");
+                        ui.label("Configuration only: this protocol has no supported upload or start implementation in this build.");
                     }
                     if let Some(c) = &route.credential {
                         ui.label(match c.backend {
@@ -662,9 +667,28 @@ impl Workbench {
                 });
             let family = families[self.library.hardware.route_family];
             if family != ConnectionFamily::File {
-                ui.label("Save a future connection configuration. This build cannot communicate using this protocol.");
+                if matches!(
+                    family,
+                    ConnectionFamily::Moonraker | ConnectionFamily::BambuDeveloperLan
+                ) {
+                    ui.weak(if family == ConnectionFamily::Moonraker {
+                        "Endpoint example: 192.168.1.50:7125 or https://voron.local (add an API key below after saving if required)."
+                    } else {
+                        "Endpoint example: 192.168.1.60 or 192.168.1.60:990. Put the printer serial number in Expected device identity and save the LAN access code as the credential."
+                    });
+                } else {
+                    ui.label("Save a future connection configuration. This build cannot communicate using this protocol.");
+                }
                 field(ui, "Endpoint (without credentials)", &mut self.library.hardware.endpoint);
-                field(ui, "Expected device identity", &mut self.library.hardware.identity);
+                field(
+                    ui,
+                    if family == ConnectionFamily::BambuDeveloperLan {
+                        "Printer serial number"
+                    } else {
+                        "Expected device identity"
+                    },
+                    &mut self.library.hardware.identity,
+                );
             }
             if self.library.hardware.credential_route.is_none() && ui::primary(ui, "Save connection", (!ready).then_some("Wait for the current operation")) {
                 let mut h = p.hardware.clone();
@@ -958,8 +982,8 @@ fn connection_label(family: ConnectionFamily) -> &'static str {
     match family {
         ConnectionFamily::File => "File / media export",
         ConnectionFamily::BambuConnect => "Bambu Connect (not supported)",
-        ConnectionFamily::BambuDeveloperLan => "Bambu developer LAN (not supported)",
-        ConnectionFamily::Moonraker => "Moonraker (not supported)",
+        ConnectionFamily::BambuDeveloperLan => "Bambu developer LAN",
+        ConnectionFamily::Moonraker => "Klipper / Moonraker",
         ConnectionFamily::OctoPrint => "OctoPrint (not supported)",
         ConnectionFamily::PrusaLink => "PrusaLink (not supported)",
         ConnectionFamily::DevelopmentSimulator => "Development simulator (not production)",

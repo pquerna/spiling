@@ -559,29 +559,32 @@ impl Actor {
                     Err(error) => self.problem(error.to_string()),
                 }
             }
-            Action::Export(path) => {
-                let Some(review) = self
-                    .state
-                    .manufacturing
-                    .review
-                    .clone()
-                    .filter(|r| self.capture_current(&r.capture))
-                else {
-                    self.problem(
-                        "Freshly verify and retrieve the current actual output before export",
-                    );
-                    return;
-                };
-                let Some(client) = &self.client else {
-                    return;
-                };
-                self.export_task = Some(tokio::spawn(manufacture::stage_export(
-                    client.rpc(),
-                    review,
-                    path,
-                )));
-            }
+            Action::Export(path) => self.start_export(path, false),
+            Action::ExportProgram(path) => self.start_export(path, true),
             _ => unreachable!(),
         }
+    }
+    fn start_export(&mut self, path: NativePath, single_file: bool) {
+        let Some(review) = self
+            .state
+            .manufacturing
+            .review
+            .clone()
+            .filter(|r| self.capture_current(&r.capture))
+        else {
+            self.problem("Freshly verify and retrieve the current actual output before export");
+            return;
+        };
+        let Some(client) = &self.client else {
+            return;
+        };
+        let rpc = client.rpc();
+        self.export_task = Some(tokio::spawn(async move {
+            if single_file {
+                manufacture::stage_export_program(rpc, review, path).await
+            } else {
+                manufacture::stage_export(rpc, review, path).await
+            }
+        }));
     }
 }

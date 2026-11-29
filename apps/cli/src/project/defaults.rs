@@ -357,7 +357,7 @@ pub(super) async fn list_materials(
         "step": "list_materials",
         "generic": families,
         "project_filaments": filaments,
-        "usage": "--material FAMILY (pla, petg, abs, asa, tpu; PLA+ and similar name their family) or a project filament name/id (capture one with --library-use FILAMENT_UUID)",
+        "usage": "--material FAMILY (pla, petg, abs, asa, tpu, pa, pa_cf, pc, pva, hips, petg_cf; PLA+ and similar name their family) or a project filament name/id (capture one with --library-use FILAMENT_UUID)",
     }))
 }
 

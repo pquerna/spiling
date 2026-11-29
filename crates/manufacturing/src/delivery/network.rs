@@ -225,8 +225,12 @@ pub fn prepare_moonraker_submission(
     );
     body.extend_from_slice(gcode_bytes);
     push(&mut body, &format!("\r\n--{boundary}--\r\n"));
+    let scheme = if target.use_tls { "https" } else { "http" };
     Ok(MoonrakerSubmission {
-        upload_url: format!("http://{}:{}/server/files/upload", target.host, target.port),
+        upload_url: format!(
+            "{scheme}://{}:{}/server/files/upload",
+            target.host, target.port
+        ),
         content_type: format!("multipart/form-data; boundary={boundary}"),
         body,
         filename,
@@ -236,59 +240,13 @@ pub fn prepare_moonraker_submission(
     })
 }
 
-/// Execute a prepared Klipper / Moonraker HTTP/1.1 multipart upload over the LAN.
-/// Distinguishes clean pre-write failures (`Refused`), HTTP status codes
-/// (`Confirmed` for 2xx, `Refused` for non-2xx), and post-write timeout/EOF
-/// (`Uncertain`, never auto-replayed).
-pub fn execute_moonraker_submission(
-    target: &MoonrakerTarget,
-    sub: &MoonrakerSubmission,
-    timeout: Duration,
+fn send_moonraker_http<S: Read + Write>(
+    mut stream: S,
+    headers: &str,
+    body: &[u8],
+    start_print: bool,
+    make_receipt: &impl Fn(SubmissionOutcome, bool, String) -> SubmissionReceipt,
 ) -> SubmissionReceipt {
-    let make_receipt =
-        |outcome: SubmissionOutcome, print_started: bool, status: String| SubmissionReceipt {
-            protocol: LanDeliveryProtocol::KlipperMoonrakerHttp,
-            outcome,
-            endpoint: sub.upload_url.clone(),
-            filename: sub.filename.clone(),
-            artifact_sha256: sub.payload_sha256.clone(),
-            artifact_md5: sub.payload_md5.clone(),
-            payload_bytes: sub.payload_bytes as u64,
-            submitted_at_unix_s: now_unix_s(),
-            print_started,
-            replay_on_restart: false,
-            transport_status: status,
-        };
-
-    let addr = match resolve_lan_addr(&target.host, target.port) {
-        Ok(addr) => addr,
-        Err(err) => return make_receipt(SubmissionOutcome::Refused, false, err.message),
-    };
-    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
-        Ok(s) => s,
-        Err(err) => {
-            return make_receipt(
-                SubmissionOutcome::Refused,
-                false,
-                format!("Moonraker connection failed: {err}"),
-            );
-        }
-    };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-
-    let headers = format!(
-        "POST /server/files/upload HTTP/1.1\r\n\
-         Host: {}:{}\r\n\
-         User-Agent: Spiling/0.1\r\n\
-         Content-Type: {}\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
-        target.host,
-        target.port,
-        sub.content_type,
-        sub.body.len()
-    );
     if let Err(err) = stream.write_all(headers.as_bytes()) {
         return make_receipt(
             SubmissionOutcome::Refused,
@@ -296,7 +254,7 @@ pub fn execute_moonraker_submission(
             format!("Moonraker header write failed: {err}"),
         );
     }
-    if let Err(err) = stream.write_all(&sub.body).and_then(|()| stream.flush()) {
+    if let Err(err) = stream.write_all(body).and_then(|()| stream.flush()) {
         return make_receipt(
             SubmissionOutcome::Uncertain,
             false,
@@ -319,11 +277,9 @@ pub fn execute_moonraker_submission(
                 .nth(1)
                 .and_then(|s| s.parse::<u16>().ok());
             match code {
-                Some(200..=299) => make_receipt(
-                    SubmissionOutcome::Confirmed,
-                    target.start_print,
-                    trimmed.into(),
-                ),
+                Some(200..=299) => {
+                    make_receipt(SubmissionOutcome::Confirmed, start_print, trimmed.into())
+                }
                 Some(_) => make_receipt(SubmissionOutcome::Refused, false, trimmed.into()),
                 None => make_receipt(
                     SubmissionOutcome::Uncertain,
@@ -337,6 +293,112 @@ pub fn execute_moonraker_submission(
             false,
             format!("Timed out waiting for Moonraker acknowledgement after upload: {err}"),
         ),
+    }
+}
+
+/// Execute a prepared Klipper / Moonraker HTTP/1.1 (or HTTPS) multipart upload over the LAN.
+/// Distinguishes clean pre-write failures (`Refused`), HTTP status codes
+/// (`Confirmed` for 2xx, `Refused` for non-2xx), and post-write timeout/EOF
+/// (`Uncertain`, never auto-replayed).
+pub fn execute_moonraker_submission(
+    target: &MoonrakerTarget,
+    sub: &MoonrakerSubmission,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> SubmissionReceipt {
+    let make_receipt =
+        |outcome: SubmissionOutcome, print_started: bool, status: String| SubmissionReceipt {
+            protocol: LanDeliveryProtocol::KlipperMoonrakerHttp,
+            outcome,
+            endpoint: sub.upload_url.clone(),
+            filename: sub.filename.clone(),
+            artifact_sha256: sub.payload_sha256.clone(),
+            artifact_md5: sub.payload_md5.clone(),
+            payload_bytes: sub.payload_bytes as u64,
+            submitted_at_unix_s: now_unix_s(),
+            print_started,
+            replay_on_restart: false,
+            transport_status: status,
+        };
+
+    let api_key = api_key.filter(|k| !k.is_empty());
+    if let Some(key) = api_key
+        && (key.trim().is_empty() || key.len() > 256 || key.chars().any(char::is_control))
+    {
+        return make_receipt(
+            SubmissionOutcome::Refused,
+            false,
+            "Moonraker API key contains invalid control characters or exceeds 256 bytes".into(),
+        );
+    }
+
+    let addr = match resolve_lan_addr(&target.host, target.port) {
+        Ok(addr) => addr,
+        Err(err) => return make_receipt(SubmissionOutcome::Refused, false, err.message),
+    };
+
+    let mut headers = format!(
+        "POST /server/files/upload HTTP/1.1\r\n\
+         Host: {}:{}\r\n\
+         User-Agent: Spiling/0.1\r\n\
+         Content-Type: {}\r\n\
+         Content-Length: {}\r\n",
+        target.host,
+        target.port,
+        sub.content_type,
+        sub.body.len()
+    );
+    if let Some(key) = api_key {
+        headers.push_str(&format!("X-Api-Key: {key}\r\n"));
+    }
+    headers.push_str("Connection: close\r\n\r\n");
+
+    if target.use_tls {
+        let tls_cfg = match lan_tls_config(None) {
+            Ok(c) => c,
+            Err(err) => return make_receipt(SubmissionOutcome::Refused, false, err),
+        };
+        let server_name = match tls_server_name(&target.host, addr.ip()) {
+            Ok(s) => s,
+            Err(err) => return make_receipt(SubmissionOutcome::Refused, false, err),
+        };
+        let stream = match open_tls_stream(addr, server_name, tls_cfg, timeout) {
+            Ok(s) => s,
+            Err(err) => {
+                return make_receipt(
+                    SubmissionOutcome::Refused,
+                    false,
+                    format!("Moonraker HTTPS connection failed: {err}"),
+                );
+            }
+        };
+        send_moonraker_http(
+            stream,
+            &headers,
+            &sub.body,
+            target.start_print,
+            &make_receipt,
+        )
+    } else {
+        let stream = match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(s) => s,
+            Err(err) => {
+                return make_receipt(
+                    SubmissionOutcome::Refused,
+                    false,
+                    format!("Moonraker connection failed: {err}"),
+                );
+            }
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        send_moonraker_http(
+            stream,
+            &headers,
+            &sub.body,
+            target.start_print,
+            &make_receipt,
+        )
     }
 }
 
@@ -991,6 +1053,7 @@ mod tests {
             host: "voron.local".into(),
             port: 7125,
             start_print: true,
+            use_tls: false,
         };
         let msub =
             prepare_moonraker_submission(&moon, &report, "bracket.gcode", b"G28\nG1 X10 E1\n")
@@ -1043,15 +1106,67 @@ mod tests {
             host: "127.0.0.1".into(),
             port,
             start_print: true,
+            use_tls: false,
         };
         let sub = prepare_moonraker_submission(&target, &report, "part.gcode", gcode).unwrap();
-        let receipt = execute_moonraker_submission(&target, &sub, Duration::from_secs(5));
+        let receipt = execute_moonraker_submission(
+            &target,
+            &sub,
+            Some("secret-moonraker-key"),
+            Duration::from_secs(5),
+        );
         let received = server.join().unwrap();
         assert_eq!(receipt.outcome, SubmissionOutcome::Confirmed);
         assert!(receipt.print_started);
         assert!(!receipt.replay_on_restart);
         assert!(received.starts_with("POST /server/files/upload HTTP/1.1"));
+        assert!(received.contains("X-Api-Key: secret-moonraker-key\r\n"));
         assert!(received.contains("G1 X10 Y10 E0.5"));
+
+        // 1b. Rejects control characters in X-Api-Key before connecting.
+        let bad_key = execute_moonraker_submission(
+            &target,
+            &sub,
+            Some("bad\r\nX-Injected: 1"),
+            Duration::from_secs(5),
+        );
+        assert_eq!(bad_key.outcome, SubmissionOutcome::Refused);
+
+        // 1c. Confirmed HTTPS over LAN TLS with X-Api-Key.
+        let (server_cfg, _) = test_server_tls_config();
+        let tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls_port = tls_listener.local_addr().unwrap().port();
+        let tls_server = thread::spawn(move || {
+            let (sock, _) = tls_listener.accept().unwrap();
+            let conn = ServerConnection::new(server_cfg).unwrap();
+            let mut tls = StreamOwned::new(conn, sock);
+            let mut buf = vec![0u8; 4096];
+            let n = tls.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            tls.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+            tls.flush().unwrap();
+            req
+        });
+        let tls_target = MoonrakerTarget {
+            host: "127.0.0.1".into(),
+            port: tls_port,
+            start_print: false,
+            use_tls: true,
+        };
+        let tls_sub =
+            prepare_moonraker_submission(&tls_target, &report, "part.gcode", gcode).unwrap();
+        assert!(tls_sub.upload_url.starts_with("https://"));
+        let tls_receipt = execute_moonraker_submission(
+            &tls_target,
+            &tls_sub,
+            Some("tls-key-42"),
+            Duration::from_secs(5),
+        );
+        let tls_received = tls_server.join().unwrap();
+        assert_eq!(tls_receipt.outcome, SubmissionOutcome::Confirmed);
+        assert!(!tls_receipt.print_started);
+        assert!(tls_received.contains("X-Api-Key: tls-key-42\r\n"));
 
         // 2. Refused 401 Unauthorized.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1067,9 +1182,10 @@ mod tests {
             host: "127.0.0.1".into(),
             port,
             start_print: true,
+            use_tls: false,
         };
         let sub = prepare_moonraker_submission(&target, &report, "part.gcode", gcode).unwrap();
-        let receipt = execute_moonraker_submission(&target, &sub, Duration::from_secs(5));
+        let receipt = execute_moonraker_submission(&target, &sub, None, Duration::from_secs(5));
         server.join().unwrap();
         assert_eq!(receipt.outcome, SubmissionOutcome::Refused);
         assert!(!receipt.print_started);
@@ -1087,9 +1203,10 @@ mod tests {
             host: "127.0.0.1".into(),
             port,
             start_print: true,
+            use_tls: false,
         };
         let sub = prepare_moonraker_submission(&target, &report, "part.gcode", gcode).unwrap();
-        let receipt = execute_moonraker_submission(&target, &sub, Duration::from_secs(5));
+        let receipt = execute_moonraker_submission(&target, &sub, None, Duration::from_secs(5));
         server.join().unwrap();
         assert_eq!(receipt.outcome, SubmissionOutcome::Uncertain);
         assert!(!receipt.replay_on_restart);

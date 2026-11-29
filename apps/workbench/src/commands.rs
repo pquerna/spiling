@@ -74,6 +74,7 @@ pub enum Action {
     Preflight,
     Compile,
     Verify,
+    ExportProgram,
     Export,
     Undo,
     Redo,
@@ -171,6 +172,7 @@ impl Action {
         Self::Preflight,
         Self::Compile,
         Self::Verify,
+        Self::ExportProgram,
         Self::Export,
         Self::Cancel,
         Self::Resume,
@@ -215,7 +217,8 @@ impl Action {
             Self::Preflight => "Check setup",
             Self::Compile => "Compile program",
             Self::Verify => "Verify program",
-            Self::Export => "Export plate…",
+            Self::ExportProgram => "Export G-code…",
+            Self::Export => "Export bundle…",
             Self::Undo => "Undo",
             Self::Redo => "Redo",
             Self::Restart => "Restart engine",
@@ -322,7 +325,7 @@ impl Action {
             // cannot make; the client adds no preflight gate (same as the CLI).
             Self::Compile if m.intent.is_none() => Some("Apply print settings first"),
             Self::Verify if m.artifact.is_none() => Some("Compile a manufacturing artifact first"),
-            Self::Export
+            Self::Export | Self::ExportProgram
                 if m.export_busy
                     || !state.hello.as_ref().is_some_and(|h| {
                         m.current_capture(project, &h.session_id)

@@ -193,6 +193,7 @@ impl LibraryUi {
         }
         definition.name = self.name.trim().into();
         definition.color_name = optional(&self.color_name);
+        definition.derive_generic_profiles_if_missing()?;
         // Editing a label must preserve exact source coordinates and provenance.
         let unchanged_color = self
             .proposed_definition
@@ -1328,7 +1329,23 @@ impl Workbench {
             ui::text(ui, "Name", &mut self.library.name);
             ui::text(ui, "Brand", &mut self.library.declaration.brand);
             ui::text(ui, "Material label", &mut self.library.declaration.material);
-            ui::text(ui, "Diameter (mm)", &mut self.library.declaration.diameter);
+            ui.horizontal(|ui| {
+                ui::text(ui, "Diameter (mm)", &mut self.library.declaration.diameter);
+                if ui.small_button("1.75").clicked() {
+                    self.library.declaration.diameter = "1.75".into();
+                }
+                if ui.small_button("2.85").clicked() {
+                    self.library.declaration.diameter = "2.85".into();
+                }
+            });
+            if self.library.declaration.diameter.trim().is_empty()
+                && spiling_contracts::manufacturing::generic_polymer_family(
+                    self.library.declaration.material.trim(),
+                )
+                .is_some()
+            {
+                ui.weak("Set diameter (e.g. 1.75 mm) to generate generic nozzle profiles automatically when saved.");
+            }
             ui::text(ui, "Supplier color name", &mut self.library.color_name);
             ui::text(ui, "Hex (optional)", &mut self.library.hex);
         });

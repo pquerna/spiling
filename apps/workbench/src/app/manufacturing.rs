@@ -46,13 +46,71 @@ struct BeadStatistics {
 }
 #[derive(Default)]
 struct LanDeliveryForm {
-    protocol: u8, // 0 = Moonraker HTTP, 1 = Bambu LAN FTPS + MQTT
+    initialized: bool,
+    selected_route_id: Option<String>,
+    protocol: u8, // 0 = Moonraker HTTP(S), 1 = Bambu LAN FTPS + MQTT
     host: String,
     port: String,
+    use_tls: bool,
+    api_key: String,
     serial: String,
     access_code: String,
     filename: String,
     start_print: bool,
+}
+
+fn parse_lan_endpoint(endpoint: &str, default_port: u16) -> (String, u16, bool) {
+    let trimmed = endpoint.trim();
+    let (use_tls, rest, fallback_port) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r, 443)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r, default_port)
+    } else if let Some(r) = trimmed.strip_prefix("ftps://") {
+        (true, r, default_port)
+    } else {
+        (false, trimmed, default_port)
+    };
+    let authority = rest.split('/').next().unwrap_or(rest).trim();
+    if let Some((h, p)) = authority.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>()
+        && !h.is_empty()
+    {
+        return (h.to_owned(), port, use_tls);
+    }
+    (authority.to_owned(), fallback_port, use_tls)
+}
+
+impl LanDeliveryForm {
+    fn apply_saved_route(&mut self, route: &spiling_contracts::hardware::EndpointRoute) {
+        use spiling_contracts::hardware::ConnectionFamily;
+        self.selected_route_id = Some(route.id.clone());
+        self.api_key.clear();
+        self.access_code.clear();
+        match route.family {
+            ConnectionFamily::Moonraker => {
+                let (host, port, use_tls) = parse_lan_endpoint(&route.endpoint, 7125);
+                self.protocol = 0;
+                self.host = host;
+                self.port = port.to_string();
+                self.use_tls = use_tls;
+                if self.filename.is_empty() || self.filename.ends_with(".gcode.3mf") {
+                    self.filename = "spiling-plate.gcode".into();
+                }
+            }
+            ConnectionFamily::BambuDeveloperLan => {
+                let (host, port, _) = parse_lan_endpoint(&route.endpoint, 990);
+                self.protocol = 1;
+                self.host = host;
+                self.port = port.to_string();
+                self.use_tls = false;
+                self.serial = route.expected_identity.clone();
+                if self.filename.is_empty() || !self.filename.ends_with(".gcode.3mf") {
+                    self.filename = "spiling-plate.gcode.3mf".into();
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Default)]
@@ -248,7 +306,19 @@ impl Workbench {
             if self.slicing() {
                 ui.weak("Slicing…");
             } else if self.manufacturing_verified() {
-                self.primary_button(ui, Action::Export);
+                let single_label = if m
+                    .review
+                    .as_ref()
+                    .is_some_and(|r| r.capture.package.is_some())
+                {
+                    "Export .gcode.3mf…"
+                } else {
+                    "Export G-code…"
+                };
+                if ui::primary(ui, single_label, self.disabled(Action::ExportProgram)) {
+                    self.queued = Some(Action::ExportProgram);
+                }
+                self.button(ui, Action::Export);
                 ui::verified(ui);
             } else if m.loading {
                 ui.weak("Loading output…");
@@ -477,6 +547,7 @@ impl Workbench {
         ui: &mut egui::Ui,
         project: &spiling_contracts::project::ProjectInfo,
     ) {
+        use spiling_contracts::hardware::ConnectionFamily;
         use spiling_contracts::manufacturing::{
             BambuLanTarget, MoonrakerTarget, SubmissionOutcome,
         };
@@ -484,20 +555,120 @@ impl Workbench {
         let Some(hello) = self.state.hello.clone() else {
             return;
         };
+        let saved_routes: Vec<(String, spiling_contracts::hardware::EndpointRoute)> = self
+            .state
+            .library
+            .hardware
+            .personal
+            .as_ref()
+            .map(|p| {
+                p.hardware
+                    .routes
+                    .iter()
+                    .filter(|r| {
+                        matches!(
+                            r.family,
+                            ConnectionFamily::Moonraker | ConnectionFamily::BambuDeveloperLan
+                        )
+                    })
+                    .map(|r| {
+                        let machine_name = p
+                            .hardware
+                            .machines
+                            .iter()
+                            .find(|m| m.id == r.machine_id)
+                            .map(|m| m.nickname.as_str())
+                            .unwrap_or("Saved printer");
+                        let proto = match r.family {
+                            ConnectionFamily::Moonraker => "Moonraker",
+                            ConnectionFamily::BambuDeveloperLan => "Bambu LAN",
+                            _ => "LAN",
+                        };
+                        (
+                            format!("{machine_name} · {proto} ({})", r.endpoint),
+                            r.clone(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let active_machine_id = self
+            .state
+            .library
+            .hardware
+            .local_selection
+            .as_ref()
+            .map(|s| s.machine_id.as_str());
+
         ui.add_space(6.0);
         egui::CollapsingHeader::new("Send to LAN printer")
             .id_salt("review-lan-delivery")
             .show(ui, |ui| {
                 ui.weak(
-                    "Opt-in private LAN delivery only. Credentials are never saved; transfers never replay on restart.",
+                    "Opt-in private LAN delivery only. Transfers never replay automatically on restart.",
                 );
                 let f = &mut self.manufacturing.lan_form;
+                if !f.initialized {
+                    f.initialized = true;
+                    if let Some((_, route)) = saved_routes
+                        .iter()
+                        .find(|(_, r)| active_machine_id == Some(r.machine_id.as_str()))
+                        .or_else(|| saved_routes.first())
+                    {
+                        f.apply_saved_route(route);
+                    }
+                }
+                if !saved_routes.is_empty() {
+                    let current_label = f
+                        .selected_route_id
+                        .as_deref()
+                        .and_then(|id| {
+                            saved_routes
+                                .iter()
+                                .find(|(_, r)| r.id == id)
+                                .map(|(label, _)| label.as_str())
+                        })
+                        .unwrap_or("Custom (manual)");
+                    ui.horizontal(|ui| {
+                        ui.label("Connection");
+                        egui::ComboBox::from_id_salt("lan-delivery-saved-route")
+                            .selected_text(current_label)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        f.selected_route_id.is_none(),
+                                        "Custom (manual)",
+                                    )
+                                    .clicked()
+                                {
+                                    f.selected_route_id = None;
+                                }
+                                for (label, route) in &saved_routes {
+                                    if ui
+                                        .selectable_label(
+                                            f.selected_route_id.as_deref()
+                                                == Some(route.id.as_str()),
+                                            label,
+                                        )
+                                        .clicked()
+                                    {
+                                        f.apply_saved_route(route);
+                                    }
+                                }
+                            });
+                    });
+                }
+                let selected_has_credential = f.selected_route_id.as_deref().is_some_and(|id| {
+                    saved_routes
+                        .iter()
+                        .any(|(_, r)| r.id == id && r.credential.is_some())
+                });
                 if f.host.is_empty() {
                     f.host = "192.168.1.100".into();
                 }
                 if f.port.is_empty() {
                     f.port = if f.protocol == 0 {
-                        "7125".into()
+                        if f.use_tls { "443".into() } else { "7125".into() }
                     } else {
                         "990".into()
                     };
@@ -512,17 +683,22 @@ impl Workbench {
                 let prev_proto = f.protocol;
                 egui::ComboBox::from_id_salt("lan-delivery-protocol")
                     .selected_text(if f.protocol == 0 {
-                        "Klipper / Moonraker (HTTP)"
+                        "Klipper / Moonraker (HTTP/HTTPS)"
                     } else {
                         "Bambu Lab LAN (FTPS + MQTTS)"
                     })
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut f.protocol, 0, "Klipper / Moonraker (HTTP)");
+                        ui.selectable_value(
+                            &mut f.protocol,
+                            0,
+                            "Klipper / Moonraker (HTTP/HTTPS)",
+                        );
                         ui.selectable_value(&mut f.protocol, 1, "Bambu Lab LAN (FTPS + MQTTS)");
                     });
                 if f.protocol != prev_proto {
+                    f.selected_route_id = None;
                     f.port = if f.protocol == 0 {
-                        "7125".into()
+                        if f.use_tls { "443".into() } else { "7125".into() }
                     } else {
                         "990".into()
                     };
@@ -540,14 +716,44 @@ impl Workbench {
                     ui.label(if f.protocol == 0 { "Port" } else { "FTPS port" });
                     ui.text_edit_singleline(&mut f.port);
                 });
-                if f.protocol == 1 {
+                if f.protocol == 0 {
+                    let prev_tls = f.use_tls;
+                    ui.checkbox(&mut f.use_tls, "Use HTTPS (TLS)");
+                    if f.use_tls != prev_tls {
+                        if f.use_tls && f.port.trim() == "7125" {
+                            f.port = "443".into();
+                        } else if !f.use_tls && f.port.trim() == "443" {
+                            f.port = "7125".into();
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("API key");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut f.api_key)
+                                .password(true)
+                                .hint_text(if selected_has_credential {
+                                    "Using saved My Hardware key (leave blank)"
+                                } else {
+                                    "Optional (X-Api-Key)"
+                                }),
+                        );
+                    });
+                } else {
                     ui.horizontal(|ui| {
                         ui.label("Serial");
                         ui.text_edit_singleline(&mut f.serial);
                     });
                     ui.horizontal(|ui| {
                         ui.label("Access code");
-                        ui.add(egui::TextEdit::singleline(&mut f.access_code).password(true));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut f.access_code)
+                                .password(true)
+                                .hint_text(if selected_has_credential {
+                                    "Using saved My Hardware code (leave blank)"
+                                } else {
+                                    "8-character LAN access code"
+                                }),
+                        );
                     });
                 }
                 ui.horizontal(|ui| {
@@ -563,15 +769,22 @@ impl Workbench {
                     let port: Result<u16, _> = f.port.trim().parse();
                     match port {
                         Err(_) => {
-                            self.local_problem = Some("Port must be a valid integer (1..=65535)".into());
+                            self.local_problem =
+                                Some("Port must be a valid integer (1..=65535)".into());
                         }
                         Ok(port) => {
                             let target = if f.protocol == 0 {
-                                PrinterDeliveryTarget::Moonraker(MoonrakerTarget {
-                                    host: f.host.trim().to_owned(),
-                                    port,
-                                    start_print: f.start_print,
-                                })
+                                let api_key = (!f.api_key.trim().is_empty())
+                                    .then(|| f.api_key.clone());
+                                PrinterDeliveryTarget::Moonraker {
+                                    target: MoonrakerTarget {
+                                        host: f.host.trim().to_owned(),
+                                        port,
+                                        start_print: f.start_print,
+                                        use_tls: f.use_tls,
+                                    },
+                                    api_key,
+                                }
                             } else {
                                 PrinterDeliveryTarget::BambuLan {
                                     target: BambuLanTarget {
@@ -589,14 +802,20 @@ impl Workbench {
                                     access_code: f.access_code.clone(),
                                 }
                             };
-                            self.queued_send = Some(SendToPrinterCommand {
-                                session_id: hello.session_id.clone(),
-                                layout_id: project.layout_id.clone(),
-                                base_revision: project.revision,
-                                filename: f.filename.trim().to_owned(),
-                                timeout_seconds: 30,
-                                target,
-                            });
+                            let route_id = selected_has_credential
+                                .then(|| f.selected_route_id.clone())
+                                .flatten();
+                            self.queued_send = Some((
+                                SendToPrinterCommand {
+                                    session_id: hello.session_id.clone(),
+                                    layout_id: project.layout_id.clone(),
+                                    base_revision: project.revision,
+                                    filename: f.filename.trim().to_owned(),
+                                    timeout_seconds: 30,
+                                    target,
+                                },
+                                route_id,
+                            ));
                         }
                     }
                 }

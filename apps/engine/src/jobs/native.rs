@@ -201,6 +201,7 @@ impl Jobs {
                 if previous != digest { return Err(Status::already_exists("request_id already used with different parameters")); }
                 return Ok((Operation::decode(bytes.as_slice()).map_err(internal)?,false));
             }
+            s.evict_completed_if_needed(1, 0)?;
             let rows = {
                 let mut stmt = s.db.prepare("SELECT operation FROM operations").map_err(internal)?;
                 stmt.query_map([], |r| r.get::<_,Vec<u8>>(0)).map_err(internal)?.collect::<Result<Vec<_>,_>>().map_err(internal)?

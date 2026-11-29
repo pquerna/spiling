@@ -755,13 +755,20 @@ impl EngineRpc {
         &self,
         command: native::SendToPrinterCommand,
     ) -> Result<spiling_contracts::manufacturing::SubmissionReceipt, ClientError> {
+        let rpc_timeout = std::time::Duration::from_secs(
+            u64::from(if command.timeout_seconds == 0 {
+                30
+            } else {
+                command.timeout_seconds.clamp(1, 120)
+            }) + 60,
+        );
         let request: rpc::SendToPrinterRequest =
             command.try_into().map_err(ClientError::InvalidRequest)?;
         let mut client = rpc::manufacturing_client::ManufacturingClient::new(self.channel.clone())
             .max_decoding_message_size(MAX_CONTROL_BYTES as usize)
             .max_encoding_message_size(MAX_CONTROL_BYTES as usize);
         let reply = client
-            .send_to_printer(self.request(bounded(request)?))
+            .send_to_printer(self.request_with_timeout(bounded(request)?, rpc_timeout))
             .await
             .map_err(rpc_error)?
             .into_inner();

@@ -127,11 +127,10 @@ impl operations_server::Operations for Service {
     }
     async fn delete_operation(
         &self,
-        _: Request<DeleteOperationRequest>,
+        req: Request<DeleteOperationRequest>,
     ) -> Result<Response<()>, Status> {
-        Err(Status::unimplemented(
-            "retained operations cannot yet be deleted",
-        ))
+        self.jobs.delete(req.into_inner().name).await?;
+        Ok(Response::new(()))
     }
     async fn cancel_operation(
         &self,
@@ -998,10 +997,18 @@ impl manufacturing_server::Manufacturing for Service {
             )
             .await?;
         let timeout = Duration::from_secs(u64::from(cmd.timeout_seconds));
+        struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_guard = CancelOnDrop(cancel.clone());
+        let cancel_blocking = cancel.clone();
         let receipt = tokio::task::spawn_blocking(move || -> Result<_, spiling_contracts::manufacturing::ManufacturingError> {
             use spiling_contracts::native::PrinterDeliveryTarget;
             use spiling_manufacturing::delivery::network::*;
-            let cancel = std::sync::atomic::AtomicBool::new(false);
             let working_set = resources::manufacturing_working_set()?;
             let receipt = spiling_manufacturing::working_set::scope(working_set, || -> Result<_, spiling_contracts::manufacturing::ManufacturingError> {
                 let bundle = asset.decode()?;
@@ -1011,7 +1018,7 @@ impl manufacturing_server::Manufacturing for Service {
                     &result,
                     &asset.record.hash,
                     spiling_contracts::manufacturing::VerificationOutput::ReportOnly,
-                    &cancel,
+                    &cancel_blocking,
                 )?;
                 if !inspection.report.verified {
                     return Err(spiling_contracts::manufacturing::ManufacturingError::new(
@@ -1019,8 +1026,14 @@ impl manufacturing_server::Manufacturing for Service {
                         "cannot deliver an unverified manufacturing artifact to a printer",
                     ));
                 }
+                if cancel_blocking.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(spiling_contracts::manufacturing::ManufacturingError::new(
+                        spiling_contracts::manufacturing::ManufacturingErrorCode::Cancelled,
+                        "LAN printer delivery cancelled before transmission",
+                    ));
+                }
                 let receipt = match cmd.target {
-                    PrinterDeliveryTarget::Moonraker(target) => {
+                    PrinterDeliveryTarget::Moonraker { target, api_key } => {
                         let program_bytes = asset.program.to_vec().map_err(|error| {
                             spiling_contracts::manufacturing::ManufacturingError::new(
                                 spiling_contracts::manufacturing::ManufacturingErrorCode::Io,
@@ -1033,7 +1046,13 @@ impl manufacturing_server::Manufacturing for Service {
                             &cmd.filename,
                             &program_bytes,
                         )?;
-                        execute_moonraker_submission(&target, &sub, timeout)
+                        if cancel_blocking.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Err(spiling_contracts::manufacturing::ManufacturingError::new(
+                                spiling_contracts::manufacturing::ManufacturingErrorCode::Cancelled,
+                                "LAN printer delivery cancelled before transmission",
+                            ));
+                        }
+                        execute_moonraker_submission(&target, &sub, api_key.as_deref(), timeout)
                     }
                     PrinterDeliveryTarget::BambuLan {
                         target,
@@ -1044,7 +1063,7 @@ impl manufacturing_server::Manufacturing for Service {
                             &asset.record.hash,
                             &inspection.report,
                             &[],
-                            &cancel,
+                            &cancel_blocking,
                         )?
                         .ok_or_else(|| {
                             spiling_contracts::manufacturing::ManufacturingError::new(
@@ -1065,6 +1084,12 @@ impl manufacturing_server::Manufacturing for Service {
                             &cmd.filename,
                             &package_bytes,
                         )?;
+                        if cancel_blocking.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Err(spiling_contracts::manufacturing::ManufacturingError::new(
+                                spiling_contracts::manufacturing::ManufacturingErrorCode::Cancelled,
+                                "LAN printer delivery cancelled before transmission",
+                            ));
+                        }
                         execute_bambu_lan_submission(&target, &sub, &package_bytes, &access_code, timeout)
                     }
                 };
@@ -1076,6 +1101,7 @@ impl manufacturing_server::Manufacturing for Service {
         .await
         .map_err(jobs::internal)?
         .map_err(|error| native::domain_tonic(error.into()))?;
+        drop(cancel_guard);
         Ok(Response::new(SendToPrinterReply {
             receipt: Some(receipt.try_into().map_err(jobs::internal)?),
         }))

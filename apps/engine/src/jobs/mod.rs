@@ -15,9 +15,9 @@ use spiling_contracts::{
     google::longrunning::operation::Result as Outcome, google::rpc::Status as RpcStatus, metadata,
     rpc::*, synthetic_triangle,
 };
-use spiling_contracts::{NATIVE_METADATA_TYPE, native_metadata};
+use spiling_contracts::{NATIVE_METADATA_TYPE, NATIVE_RESULT_TYPE, native_metadata};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -84,12 +84,154 @@ fn terminal(
     Ok(())
 }
 
+fn referenced_artifacts(op: &Operation, out: &mut HashSet<String>) {
+    if let Some(meta_any) = &op.metadata {
+        if meta_any.type_url == METADATA_TYPE {
+            if let Ok(meta) = metadata(op) {
+                for a in meta.outputs {
+                    out.insert(a.name);
+                }
+            }
+        } else if meta_any.type_url == NATIVE_METADATA_TYPE
+            && let Ok(meta) = native_metadata(op)
+        {
+            for a in meta.outputs {
+                out.insert(a.name);
+            }
+        }
+    }
+    if let Some(Outcome::Response(any)) = &op.result
+        && any.type_url == NATIVE_RESULT_TYPE
+        && let Ok(res) = NativeOperationResult::decode(any.value.as_slice())
+        && let Some(spiling_contracts::rpc::native_operation_result::Result::Staged(artifact)) =
+            res.result
+    {
+        out.insert(artifact.name);
+    }
+}
+
 pub struct Inner {
     db: Connection,
     watchers: HashMap<String, watch::Sender<Operation>>,
     _lock: File,
 }
 impl Inner {
+    pub(crate) fn delete_operations(&mut self, names: &[String]) -> Result<(), Status> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut candidate_artifacts = HashSet::new();
+        for name in names {
+            if let Ok(op) = self.get(name) {
+                referenced_artifacts(&op, &mut candidate_artifacts);
+            }
+        }
+        let tx = self.db.transaction().map_err(internal)?;
+        for name in names {
+            tx.execute("DELETE FROM native_operations WHERE name=?", [name])
+                .map_err(internal)?;
+            tx.execute("DELETE FROM operations WHERE name=?", [name])
+                .map_err(internal)?;
+        }
+        if !candidate_artifacts.is_empty() {
+            let mut still_referenced = HashSet::new();
+            {
+                let mut stmt = tx
+                    .prepare("SELECT operation FROM operations")
+                    .map_err(internal)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, Vec<u8>>(0))
+                    .map_err(internal)?;
+                for row in rows {
+                    let bytes = row.map_err(internal)?;
+                    if let Ok(op) = Operation::decode(bytes.as_slice()) {
+                        referenced_artifacts(&op, &mut still_referenced);
+                    }
+                }
+            }
+            for artifact in candidate_artifacts {
+                if !still_referenced.contains(&artifact) {
+                    tx.execute("DELETE FROM artifact_types WHERE name=?", [&artifact])
+                        .map_err(internal)?;
+                    tx.execute("DELETE FROM artifacts WHERE name=?", [&artifact])
+                        .map_err(internal)?;
+                }
+            }
+        }
+        tx.commit().map_err(internal)?;
+        for name in names {
+            self.watchers.remove(name);
+        }
+        Ok(())
+    }
+
+    /// Evict oldest completed (`done = true`) operations when the rolling
+    /// retention window (`MAX_OPERATIONS`) or diagnostic storage budget would
+    /// otherwise reject a new admission. Active (`!done`) operations are never
+    /// evicted, preserving the `MAX_PENDING` concurrency bound.
+    pub(crate) fn evict_completed_if_needed(
+        &mut self,
+        needed_slots: usize,
+        needed_diagnostic_bytes: u64,
+    ) -> Result<(), Status> {
+        let rows: Vec<(String, i64, bool, Vec<u8>)> = {
+            let mut stmt = self
+                .db
+                .prepare(
+                    "SELECT o.name, o.reserved_bytes, \
+                     EXISTS(SELECT 1 FROM native_operations n WHERE n.name = o.name), \
+                     o.operation \
+                     FROM operations o ORDER BY o.rowid ASC",
+                )
+                .map_err(internal)?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(internal)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal)?
+        };
+        let mut total = rows.len();
+        let mut diag_reserved: u64 = rows
+            .iter()
+            .filter(|(_, _, is_native, _)| !*is_native)
+            .map(|(_, bytes, _, _)| u64::try_from(*bytes).unwrap_or(0))
+            .sum();
+
+        let mut to_delete = Vec::new();
+        let mut marked = vec![false; rows.len()];
+
+        // First reclaim completed diagnostic reservations if diagnostic storage is tight.
+        if needed_diagnostic_bytes > 0 && diag_reserved + needed_diagnostic_bytes > STORAGE_BUDGET {
+            for (idx, (name, bytes, is_native, op_bytes)) in rows.iter().enumerate() {
+                if diag_reserved + needed_diagnostic_bytes <= STORAGE_BUDGET {
+                    break;
+                }
+                if !*is_native && Operation::decode(op_bytes.as_slice()).is_ok_and(|o| o.done) {
+                    marked[idx] = true;
+                    to_delete.push(name.clone());
+                    total = total.saturating_sub(1);
+                    diag_reserved =
+                        diag_reserved.saturating_sub(u64::try_from(*bytes).unwrap_or(0));
+                }
+            }
+        }
+
+        // Next reclaim oldest completed operations across both classes to stay within MAX_OPERATIONS.
+        if total + needed_slots > MAX_OPERATIONS {
+            for (idx, (name, _, _, op_bytes)) in rows.iter().enumerate() {
+                if total + needed_slots <= MAX_OPERATIONS {
+                    break;
+                }
+                if !marked[idx] && Operation::decode(op_bytes.as_slice()).is_ok_and(|o| o.done) {
+                    marked[idx] = true;
+                    to_delete.push(name.clone());
+                    total = total.saturating_sub(1);
+                }
+            }
+        }
+
+        self.delete_operations(&to_delete)
+    }
+
     pub(crate) fn get(&self, name: &str) -> Result<Operation, Status> {
         let bytes: Option<Vec<u8>> = self
             .db
@@ -263,6 +405,18 @@ impl Jobs {
     pub async fn get(&self, name: String) -> Result<Operation, Status> {
         self.with(move |s| s.get(&name)).await
     }
+    pub async fn delete(&self, name: String) -> Result<(), Status> {
+        self.with(move |s| {
+            let op = s.get(&name)?;
+            if !op.done {
+                return Err(Status::failed_precondition(
+                    "running operation cannot be deleted; cancel it first",
+                ));
+            }
+            s.delete_operations(&[name])
+        })
+        .await
+    }
     pub async fn subscribe(&self, name: String) -> Result<watch::Receiver<Operation>, Status> {
         self.with(move |s| s.subscribe(&name)).await
     }
@@ -315,6 +469,8 @@ impl Jobs {
                         false,
                     ));
                 }
+                let size = u64::from(request.chunk_count) * u64::from(request.chunk_bytes);
+                s.evict_completed_if_needed(1, size)?;
                 let mut stmt =
                     s.db.prepare("SELECT operation FROM operations")
                         .map_err(internal)?;
@@ -340,7 +496,6 @@ impl Jobs {
                         |r| r.get(0),
                     )
                     .map_err(internal)?;
-                let size = u64::from(request.chunk_count) * u64::from(request.chunk_bytes);
                 if reserved as u64 + size > STORAGE_BUDGET {
                     return Err(Status::resource_exhausted(
                         "artifact storage reservation capacity reached",
@@ -638,6 +793,7 @@ fn validate_parent(parent: &str) -> Result<(), Status> {
     }
     Ok(())
 }
+
 fn validate(request: &RunDiagnosticRequest) -> Result<(), Status> {
     validate_parent(&request.parent)?;
     if !(1..=64).contains(&request.chunk_count)
@@ -650,4 +806,72 @@ fn validate(request: &RunDiagnosticRequest) -> Result<(), Status> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rolling_eviction_and_delete_prevent_lifetime_lockout() {
+        let dir = std::env::temp_dir().join(format!("spiling-jobs-evict-{}", Uuid::new_v4()));
+        let jobs = Jobs::open(&dir).unwrap();
+        let mut first_name = String::new();
+        // Run more than MAX_OPERATIONS (128) completed operations; rolling eviction
+        // must keep admitting new work without ever returning ResourceExhausted.
+        for i in 0..(MAX_OPERATIONS + 10) {
+            let op = jobs
+                .start(RunDiagnosticRequest {
+                    parent: "diagnostics/evict".into(),
+                    request_id: String::new(),
+                    input_revision: format!("r{i}"),
+                    chunk_count: 1,
+                    delay_ms: 0,
+                    chunk_bytes: 64,
+                })
+                .await
+                .unwrap();
+            if i == 0 {
+                first_name = op.name.clone();
+            }
+            let mut rx = jobs.subscribe(op.name.clone()).await.unwrap();
+            loop {
+                if rx.borrow().done {
+                    break;
+                }
+                rx.changed().await.unwrap();
+            }
+        }
+        // Oldest operation was evicted to keep total rows <= MAX_OPERATIONS.
+        assert_eq!(
+            jobs.get(first_name).await.unwrap_err().code(),
+            Code::NotFound
+        );
+        let mut total_listed = 0usize;
+        let mut token = String::new();
+        let mut victim = String::new();
+        loop {
+            let page = jobs
+                .list("diagnostics/evict".into(), 50, token)
+                .await
+                .unwrap();
+            if victim.is_empty()
+                && let Some(op) = page.operations.first()
+            {
+                victim = op.name.clone();
+            }
+            total_listed += page.operations.len();
+            if page.next_page_token.is_empty() {
+                break;
+            }
+            token = page.next_page_token;
+        }
+        assert_eq!(total_listed, MAX_OPERATIONS);
+
+        // Explicit delete removes a completed operation and returns NotFound on repeat.
+        jobs.delete(victim.clone()).await.unwrap();
+        assert_eq!(jobs.get(victim).await.unwrap_err().code(), Code::NotFound);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

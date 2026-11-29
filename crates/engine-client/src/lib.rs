@@ -85,6 +85,9 @@ pub struct EngineRpc {
 }
 impl EngineRpc {
     fn request<T>(&self, value: T) -> Request<T> {
+        self.request_with_timeout(value, REQUEST_TIMEOUT)
+    }
+    fn request_with_timeout<T>(&self, value: T, timeout: Duration) -> Request<T> {
         let mut request = Request::new(value);
         request.metadata_mut().insert(
             "authorization",
@@ -92,7 +95,7 @@ impl EngineRpc {
                 .parse()
                 .expect("validated hexadecimal capability"),
         );
-        request.set_timeout(REQUEST_TIMEOUT);
+        request.set_timeout(timeout);
         request
     }
     fn engine(&self) -> engine_client::EngineClient<Channel> {

@@ -922,8 +922,8 @@ pub enum OutputDialect {
     PrusaMarlinSingleExtruderGcodeV1,
     /// Klipper G-code (Marlin-flavoured moves, Klipper extended commands).
     KlipperSingleExtruderGcodeV1,
-    /// Bambu Lab firmware. It takes a `.gcode.3mf` delivery package, which is
-    /// not produced yet: planning works, emission refuses explicitly.
+    /// Bambu Lab firmware: emits Bambu-flavoured G-code and packages a verified
+    /// `.gcode.3mf` delivery archive for SD card or LAN FTPS + MQTTS submission.
     BambuLabGcode3mfV1,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq)]

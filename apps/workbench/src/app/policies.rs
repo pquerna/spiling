@@ -262,9 +262,9 @@ pub(super) fn process_fields(ui: &mut egui::Ui, p: &mut ProcessPolicy) {
         {
             p.retraction = if enabled {
                 RetractionPolicy::Enabled {
-                    distance_mm: 0.0,
-                    speed_mm_s: 0.0,
-                    minimum_travel_mm: 0.0,
+                    distance_mm: 0.8,
+                    speed_mm_s: 35.0,
+                    minimum_travel_mm: 1.0,
                     z_hop_mm: 0.0,
                     wipe_distance_mm: 0.0,
                     z_hop_style: ZHopStyle::Vertical,

@@ -24,7 +24,7 @@ use spiling_contracts::{
 use spiling_engine_client::{ClientError, EngineClient, NativeOperationWatch};
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -202,11 +202,42 @@ impl Config {
         let engine = engine_path()?;
         let dirs = directories::ProjectDirs::from("org", "Spiling", "Spiling")
             .ok_or("Cannot locate application-local storage")?;
-        Ok(Self {
-            engine,
-            store: dirs.data_local_dir().join("engine-operations"),
-        })
+        let base = dirs.data_local_dir().join("engine-operations");
+        let store = select_available_store(&base);
+        Ok(Self { engine, store })
     }
+}
+
+/// Select the primary operation store directory when free, or fall back to a
+/// secondary per-window slot (`window-2`..`window-32`) when another Workbench
+/// instance already holds `owner.lock`.
+fn select_available_store(base: &Path) -> PathBuf {
+    if probe_store_unlocked(base) {
+        return base.to_path_buf();
+    }
+    for slot in 2..=32u32 {
+        let candidate = base.join(format!("window-{slot}"));
+        if probe_store_unlocked(&candidate) {
+            return candidate;
+        }
+    }
+    base.to_path_buf()
+}
+
+fn probe_store_unlocked(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("owner.lock"))
+    else {
+        return false;
+    };
+    file.try_lock().is_ok()
 }
 fn engine_path() -> Result<PathBuf, String> {
     if cfg!(debug_assertions)
@@ -264,6 +295,8 @@ pub enum Picker {
     Material,
     MaterialCatalog,
     Export,
+    ExportProgramGcode,
+    ExportProgram3mf,
     Image,
 }
 impl Picker {
@@ -281,7 +314,9 @@ impl Picker {
             Self::Intent => "Load inert manufacturing intent JSON",
             Self::Material => "Select material and setup profile JSON",
             Self::MaterialCatalog => "Browse material catalog JSON",
-            Self::Export => "Choose a new manufacturing export directory name",
+            Self::Export => "Choose a new manufacturing export bundle folder",
+            Self::ExportProgramGcode => "Export verified G-code (.gcode)",
+            Self::ExportProgram3mf => "Export verified Bambu package (.gcode.3mf)",
         }
     }
 }
@@ -317,6 +352,7 @@ enum Action {
         request: Box<crate::assets::ImageRequest>,
     },
     Export(NativePath),
+    ExportProgram(NativePath),
     Undo,
     Redo,
     Close,
@@ -336,7 +372,8 @@ impl Action {
             Self::LoadIntent(_) => "Load manufacturing intent",
             Self::LoadMaterial(_) => "Load material profile",
             Self::LoadMaterialCatalog(_) => "Load material catalog",
-            Self::Export(_) => "Export verified program",
+            Self::Export(_) => "Export verified bundle",
+            Self::ExportProgram(_) => "Export verified program",
             Self::Undo => "Undo",
             Self::Redo => "Redo",
             Self::Close => "Close Spiling",
@@ -358,7 +395,10 @@ enum Request {
     InspectImportFailure,
     DismissImportFailure,
     Manufacturing(Box<ManufacturingCommand>),
-    SendToPrinter(Box<spiling_contracts::native::SendToPrinterCommand>),
+    SendToPrinter {
+        command: Box<spiling_contracts::native::SendToPrinterCommand>,
+        credential_route_id: Option<String>,
+    },
     Project(Box<ProjectCommand>),
     Command(Command),
     #[cfg(test)]
@@ -435,6 +475,7 @@ impl Host {
             alternative_task: None,
             preserve_current_for_option_edit: false,
             export_task: None,
+            send_task: None,
             import_preview_task: None,
             import_preview_cancel: Arc::new(AtomicBool::new(false)),
             display_task: None,
@@ -473,8 +514,12 @@ impl Host {
     pub fn send_to_printer(
         &self,
         command: spiling_contracts::native::SendToPrinterCommand,
+        credential_route_id: Option<String>,
     ) -> Result<(), String> {
-        self.send(Request::SendToPrinter(Box::new(command)))
+        self.send(Request::SendToPrinter {
+            command: Box::new(command),
+            credential_route_id,
+        })
     }
     pub fn manufacturing(&self, command: ManufacturingCommand) -> Result<(), String> {
         // Validate variable-sized controls before bounded host admission; the engine
@@ -640,6 +685,20 @@ impl Host {
             )
         } else if picker == Picker::Export {
             Box::pin(dialog.set_file_name("Spiling Export").save_file())
+        } else if picker == Picker::ExportProgramGcode {
+            Box::pin(
+                dialog
+                    .add_filter("G-code program", &["gcode", "gco", "g"])
+                    .set_file_name("spiling-plate.gcode")
+                    .save_file(),
+            )
+        } else if picker == Picker::ExportProgram3mf {
+            Box::pin(
+                dialog
+                    .add_filter("Bambu 3MF package", &["3mf"])
+                    .set_file_name("spiling-plate.gcode.3mf")
+                    .save_file(),
+            )
         } else {
             Box::pin(dialog.add_filter("Spiling project", &["spil"]).pick_file())
         };
@@ -713,6 +772,7 @@ fn selected_action(picker: Picker, path: &std::path::Path) -> Result<Action, Str
         Picker::Material => Action::LoadMaterial(path),
         Picker::MaterialCatalog => Action::LoadMaterialCatalog(path),
         Picker::Export => Action::Export(path),
+        Picker::ExportProgramGcode | Picker::ExportProgram3mf => Action::ExportProgram(path),
         Picker::Image => {
             return Err("Height image selection requires captured mapping intent".into());
         }
@@ -781,6 +841,9 @@ struct Actor {
     alternative_task: Option<JoinHandle<Result<Arc<manufacture::Review>, ClientError>>>,
     preserve_current_for_option_edit: bool,
     export_task: Option<JoinHandle<Result<manufacture::StagedExport, String>>>,
+    send_task: Option<
+        JoinHandle<Result<spiling_contracts::manufacturing::SubmissionReceipt, ClientError>>,
+    >,
     section_task: Option<JoinHandle<Result<Arc<Section>, ClientError>>>,
     section_cancel: Arc<AtomicBool>,
     import_preview_task: Option<ImportPreviewTask>,
@@ -812,6 +875,7 @@ impl Actor {
         Arc::make_mut(&mut self.state.manufacturing).alternative_loading =
             self.alternative_task.is_some();
         Arc::make_mut(&mut self.state.manufacturing).export_busy = self.export_task.is_some();
+        self.state.submission_in_flight = self.send_task.is_some();
         self.state.active_operation =
             self.pending.is_some() || self.state.diagnostic.as_ref().is_some_and(|d| !d.done);
         self.state.busy = self.executing
@@ -953,10 +1017,16 @@ impl Actor {
                 result = async {match &mut self.export_task {Some(task)=>task.await,None=>std::future::pending().await}} => {
                     self.export_task=None;
                     match result {
-                        Ok(Ok(mut staged)) if self.capture_current(&staged.capture) => {
+                        Ok(Ok(staged)) if self.capture_current(&staged.capture) => {
                             if let Some(client)=&self.client {
                                 match manufacture::check_current(&client.rpc(),&staged.capture).await {
-                                    Ok(())=>{staged.output.commit();Arc::make_mut(&mut self.state.manufacturing).last_export=Some(staged.label);self.state.message="Exported plan.json, program.gcode, verification.json and provenance.json".into();},
+                                    Ok(())=> match staged.output.commit() {
+                                        Ok(()) => {
+                                            Arc::make_mut(&mut self.state.manufacturing).last_export=Some(staged.label);
+                                            self.state.message=staged.message;
+                                        }
+                                        Err(error) => self.problem(error),
+                                    },
                                     Err(error)=>self.failure(error).await,
                                 }
                             }
@@ -964,6 +1034,20 @@ impl Actor {
                         Ok(Ok(_))=>self.problem("Discarded stale export before commit"),Ok(Err(error))=>self.problem(error),Err(error)=>self.problem(format!("Export worker failed: {error}")),
                     }
                     if let Some(action)=self.deferred.take(){self.admit(action).await;}
+                },
+                result = async {match &mut self.send_task {Some(task)=>task.await,None=>std::future::pending().await}} => {
+                    self.send_task = None;
+                    match result {
+                        Ok(Ok(receipt)) => {
+                            self.state.message = format!(
+                                "LAN delivery {:?}: {}",
+                                receipt.outcome, receipt.transport_status
+                            );
+                            self.state.last_submission = Some(Arc::new(receipt));
+                        }
+                        Ok(Err(error)) => self.failure(error).await,
+                        Err(error) => self.problem(format!("LAN delivery worker failed: {error}")),
+                    }
                 },
                 result = async { match &mut self.display_task { Some(task)=> task.await,None=>std::future::pending().await } } => {
                     self.display_task=None;
@@ -1086,6 +1170,10 @@ impl Actor {
             task.abort();
             let _ = task.await;
         }
+        if let Some(task) = self.send_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
         let manufacturing = Arc::make_mut(&mut self.state.manufacturing);
         manufacturing.alternative = None;
         manufacturing.alternative_review = None;
@@ -1204,6 +1292,10 @@ impl Actor {
             task.abort();
             let _ = task.await;
         }
+        if let Some(task) = self.send_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
         let manufacturing = Arc::make_mut(&mut self.state.manufacturing);
         manufacturing.alternative = None;
         manufacturing.alternative_review = None;
@@ -1233,6 +1325,10 @@ impl Actor {
         self.cancel_display();
         self.clear_review();
         if let Some(task) = self.alternative_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(task) = self.send_task.take() {
             task.abort();
             let _ = task.await;
         }
@@ -1609,25 +1705,79 @@ impl Actor {
                 self.admit(action).await
             }
             Request::Manufacturing(command) => self.manufacturing(*command).await,
-            Request::SendToPrinter(command) => {
+            Request::SendToPrinter {
+                command,
+                credential_route_id,
+            } => {
+                if self.send_task.is_some() {
+                    self.problem("A LAN printer transfer is already in progress");
+                    return;
+                }
                 let Some(rpc) = self.client.as_ref().map(EngineClient::rpc) else {
                     self.problem("Engine is disconnected");
                     return;
                 };
-                self.state.submission_in_flight = true;
-                self.publish();
-                let outcome = rpc.send_to_printer(*command).await;
-                self.state.submission_in_flight = false;
-                match outcome {
-                    Ok(receipt) => {
-                        self.state.message = format!(
-                            "LAN delivery {:?}: {}",
-                            receipt.outcome, receipt.transport_status
-                        );
-                        self.state.last_submission = Some(Arc::new(receipt));
+                let saved_credential = credential_route_id.and_then(|route_id| {
+                    self.state
+                        .library
+                        .hardware
+                        .personal
+                        .as_ref()?
+                        .hardware
+                        .routes
+                        .iter()
+                        .find(|r| r.id == route_id)
+                        .and_then(|r| r.credential.clone())
+                });
+                let mut cmd = *command;
+                self.state.message = format!("Sending {} to LAN printer…", cmd.filename);
+                self.send_task = Some(tokio::spawn(async move {
+                    if let Some(cred_ref) = saved_credential {
+                        let needs_secret = match &cmd.target {
+                            spiling_contracts::native::PrinterDeliveryTarget::Moonraker {
+                                api_key,
+                                ..
+                            } => api_key.as_deref().is_none_or(|k| k.trim().is_empty()),
+                            spiling_contracts::native::PrinterDeliveryTarget::BambuLan {
+                                access_code,
+                                ..
+                            } => access_code.trim().is_empty(),
+                        };
+                        if needs_secret {
+                            let secret = tokio::task::spawn_blocking(move || {
+                                let store =
+                                    spiling_engine_client::hardware::credentials::CredentialStore::user()
+                                        .map_err(|e| {
+                                            ClientError::InvalidRequest(format!(
+                                                "Saved printer credential unavailable: {e}"
+                                            ))
+                                        })?;
+                                store.get(&cred_ref).map_err(|e| {
+                                    ClientError::InvalidRequest(format!(
+                                        "Could not read saved printer credential: {e}"
+                                    ))
+                                })
+                            })
+                            .await
+                            .map_err(|e| {
+                                ClientError::InvalidRequest(format!(
+                                    "Credential lookup worker failed: {e}"
+                                ))
+                            })??;
+                            match &mut cmd.target {
+                                spiling_contracts::native::PrinterDeliveryTarget::Moonraker {
+                                    api_key,
+                                    ..
+                                } => *api_key = Some(secret.to_string()),
+                                spiling_contracts::native::PrinterDeliveryTarget::BambuLan {
+                                    access_code,
+                                    ..
+                                } => *access_code = secret.to_string(),
+                            }
+                        }
                     }
-                    Err(error) => self.failure(error).await,
-                }
+                    rpc.send_to_printer(cmd).await
+                }));
             }
             Request::Library(action) => self.library_action(*action).await,
             Request::Project(command) => {
@@ -1762,7 +1912,12 @@ impl Actor {
                     self.schedule_display();
                 }
             }
-            Request::Command(Command::DismissProblems) => self.state.problems.clear(),
+            Request::Command(Command::DismissProblems) => {
+                if self.state.problems.iter().any(|p| p == &self.state.message) {
+                    self.state.message = "Ready".into();
+                }
+                self.state.problems.clear();
+            }
             Request::Command(Command::Cancel) => self.cancel().await,
             Request::Command(Command::Resume) => {
                 self.diagnostic_paused = false;
@@ -1954,6 +2109,7 @@ impl Actor {
                 | Action::SetLibraryLocation(_)
                 | Action::LoadMaterialCatalog(_)
                 | Action::Export(_)
+                | Action::ExportProgram(_)
         ) {
             self.file_action(action).await;
             return;
@@ -2100,6 +2256,7 @@ impl Actor {
             | Action::SetLibraryLocation(_)
             | Action::LoadMaterialCatalog(_)
             | Action::Export(_)
+            | Action::ExportProgram(_)
             | Action::ImportImage { .. }
             | Action::ImportWithOptions { .. } => {
                 unreachable!()

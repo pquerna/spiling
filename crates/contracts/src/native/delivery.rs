@@ -10,11 +10,25 @@ use crate::{geometry::*, manufacturing::*, project::*, rpc};
 /// Validated LAN delivery request target (with transient credentials kept out of receipts).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrinterDeliveryTarget {
-    Moonraker(MoonrakerTarget),
+    Moonraker {
+        target: MoonrakerTarget,
+        api_key: Option<String>,
+    },
     BambuLan {
         target: BambuLanTarget,
         access_code: String,
     },
+}
+
+fn validate_moonraker_api_key(api_key: &Option<String>) -> Result<(), String> {
+    if let Some(key) = api_key
+        && (key.trim().is_empty() || key.len() > 256 || key.chars().any(char::is_control))
+    {
+        return Err(
+            "Moonraker API key must be 1..=256 non-control characters when provided".into(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,13 +49,16 @@ impl TryFrom<rpc::SendToPrinterRequest> for SendToPrinterCommand {
         let target = match required(value.target, "delivery target")? {
             rpc::send_to_printer_request::Target::Moonraker(m) => {
                 let port = u16::try_from(m.port).map_err(|_| "Moonraker port out of u16 range")?;
+                let api_key = m.api_key.filter(|k| !k.is_empty());
+                validate_moonraker_api_key(&api_key)?;
                 let target = MoonrakerTarget {
                     host: m.host,
                     port,
                     start_print: m.start_print,
+                    use_tls: m.use_tls,
                 };
                 target.validate().map_err(|e| e.to_string())?;
-                PrinterDeliveryTarget::Moonraker(target)
+                PrinterDeliveryTarget::Moonraker { target, api_key }
             }
             rpc::send_to_printer_request::Target::BambuLan(b) => {
                 let ftps_port =
@@ -93,12 +110,16 @@ impl TryFrom<SendToPrinterCommand> for rpc::SendToPrinterRequest {
     type Error = String;
     fn try_from(value: SendToPrinterCommand) -> Result<Self, String> {
         let target = match value.target {
-            PrinterDeliveryTarget::Moonraker(m) => {
+            PrinterDeliveryTarget::Moonraker { target: m, api_key } => {
                 m.validate().map_err(|e| e.to_string())?;
+                let api_key = api_key.filter(|k| !k.is_empty());
+                validate_moonraker_api_key(&api_key)?;
                 rpc::send_to_printer_request::Target::Moonraker(rpc::MoonrakerDeliveryTarget {
                     host: m.host,
                     port: u32::from(m.port),
                     start_print: m.start_print,
+                    use_tls: m.use_tls,
+                    api_key,
                 })
             }
             PrinterDeliveryTarget::BambuLan {
@@ -220,11 +241,15 @@ mod tests {
             base_revision: ProjectRevision(3),
             filename: "part.gcode".into(),
             timeout_seconds: 15,
-            target: PrinterDeliveryTarget::Moonraker(MoonrakerTarget {
-                host: "127.0.0.1".into(),
-                port: 7125,
-                start_print: true,
-            }),
+            target: PrinterDeliveryTarget::Moonraker {
+                target: MoonrakerTarget {
+                    host: "127.0.0.1".into(),
+                    port: 7125,
+                    start_print: true,
+                    use_tls: false,
+                },
+                api_key: Some("test-api-key-123".into()),
+            },
         };
         let wire = rpc::SendToPrinterRequest::try_from(cmd.clone()).unwrap();
         assert_eq!(SendToPrinterCommand::try_from(wire).unwrap(), cmd);

@@ -133,6 +133,78 @@ pub struct FilamentDefinition {
     pub source: DefinitionSource,
 }
 impl FilamentDefinition {
+    /// When this filament has no material definition or process profiles yet,
+    /// derive a [`MaterialDefinition`] and the polymer family's generic nozzle
+    /// profiles whenever both a recognised polymer family and an explicit
+    /// filament diameter are declared. Nothing is assumed when either is absent.
+    pub fn derive_generic_profiles_if_missing(&mut self) -> Result<bool, String> {
+        if self.material.is_some() || !self.profiles.is_empty() {
+            return Ok(false);
+        }
+        let Some(family) = self
+            .declaration
+            .material_label
+            .as_deref()
+            .and_then(crate::manufacturing::generic_polymer_family)
+        else {
+            return Ok(false);
+        };
+        let Some(diameter) = self.declaration.diameter_mm else {
+            return Ok(false);
+        };
+        if !diameter.is_finite() || diameter <= 0.0 || diameter > 10.0 {
+            return Ok(false);
+        }
+        let (id, revision, fallback_manufacturer) = if let Some(origin) = &self.catalog_origin {
+            (
+                format!("catalog.{}", origin.origin.id),
+                origin.origin.revision.clone(),
+                origin.origin.provider.clone(),
+            )
+        } else {
+            let slug: String = self
+                .name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .take(48)
+                .collect();
+            let slug = slug.trim_matches('-');
+            let slug = if slug.is_empty() { "custom" } else { slug };
+            (
+                format!("operator.{slug}"),
+                "1".to_owned(),
+                "Operator".to_owned(),
+            )
+        };
+        let manufacturer = self
+            .declaration
+            .brand
+            .clone()
+            .unwrap_or(fallback_manufacturer);
+        let product = self.color_name.clone().unwrap_or_else(|| self.name.clone());
+        let limit = crate::manufacturing::MAX_MANUFACTURING_LABEL_BYTES;
+        let material = MaterialDefinition {
+            id: crate::geometry::bounded_text(&id, limit),
+            revision: crate::geometry::bounded_text(&revision, limit),
+            manufacturer: crate::geometry::bounded_text(&manufacturer, limit),
+            product: crate::geometry::bounded_text(&product, limit),
+            polymer_family: family.into(),
+            filler: None,
+            filament_diameter_mm: diameter,
+            requires_abrasion_resistant_nozzle: false,
+        };
+        let profiles = crate::manufacturing::generic_profiles_for(&material)?;
+        self.material = Some(material);
+        self.profiles = profiles;
+        Ok(true)
+    }
+
     /// Declared 8-bit sRGB swatch when the filament explicitly specifies sRGB appearance.
     pub fn declared_display_srgb(&self) -> Option<[u8; 3]> {
         match self.appearance.as_ref()?.color {
@@ -890,5 +962,42 @@ impl MaterialCollectionRecord {
             return Err("invalid project material collection descriptor".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod filament_profile_derivation_tests {
+    use super::*;
+
+    #[test]
+    fn derive_generic_profiles_requires_both_family_and_diameter_and_validates() {
+        let mut def = FilamentDefinition {
+            declaration: FilamentDeclaration {
+                brand: Some("Prusament".into()),
+                material_label: Some("PLA".into()),
+                diameter_mm: None,
+                hueforge_td_mm: Some(2.5),
+            },
+            catalog_origin: None,
+            name: "Prusament Galaxy Black".into(),
+            material: None,
+            color_name: Some("Galaxy Black".into()),
+            appearance: None,
+            profiles: Vec::new(),
+            source: DefinitionSource::Operator,
+        };
+        assert!(!def.derive_generic_profiles_if_missing().unwrap());
+        assert!(def.material.is_none() && def.profiles.is_empty());
+
+        def.declaration.diameter_mm = Some(1.75);
+        assert!(def.derive_generic_profiles_if_missing().unwrap());
+        def.validate().unwrap();
+        let mat = def.material.as_ref().unwrap();
+        assert_eq!(mat.polymer_family, "PLA");
+        assert_eq!(mat.filament_diameter_mm, 1.75);
+        assert_eq!(def.profiles.len(), 5);
+
+        // Idempotent once populated.
+        assert!(!def.derive_generic_profiles_if_missing().unwrap());
     }
 }

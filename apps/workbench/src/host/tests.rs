@@ -345,6 +345,7 @@ fn test_actor(root: &std::path::Path) -> Actor {
         alternative_task: None,
         preserve_current_for_option_edit: false,
         export_task: None,
+        send_task: None,
         section_task: None,
         section_cancel: Arc::new(AtomicBool::new(false)),
         import_preview_task: None,
@@ -394,6 +395,41 @@ fn mechanics_transfer_blocks_mutation_and_failed_attempt_does_not_become_restore
         actor.publish();
         assert!(!actor.state.busy);
     });
+}
+
+#[test]
+fn select_available_store_falls_back_to_window_slot_when_primary_locked() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("engine-operations");
+    assert_eq!(select_available_store(&base), base);
+
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(base.join("owner.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+
+    let second = select_available_store(&base);
+    assert_eq!(second, base.join("window-2"));
+
+    let lock2 = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(second.join("owner.lock"))
+        .unwrap();
+    lock2.try_lock().unwrap();
+
+    let third = select_available_store(&base);
+    assert_eq!(third, base.join("window-3"));
+
+    drop(lock);
+    assert_eq!(select_available_store(&base), base);
+    drop(lock2);
 }
 
 #[test]

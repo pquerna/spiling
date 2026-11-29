@@ -383,6 +383,7 @@ pub fn parse(
     let mut send_start_print = false;
     let mut send_filename: Option<String> = None;
     let mut bambu_access_code: Option<String> = None;
+    let mut moonraker_api_key: Option<String> = None;
     let mut bambu_ftps_port: u16 = 990;
     let mut bambu_mqtt_port: u16 = 8883;
     let mut layout_style = LayoutStyle::Balanced;
@@ -1067,6 +1068,15 @@ pub fn parse(
                 };
                 bambu_access_code = Some(resolved);
             }
+            Some("--api-key") => {
+                let raw = text(&mut args, "--api-key")?;
+                let resolved = if let Some(var) = raw.strip_prefix("env:") {
+                    env::var(var).map_err(|_| format!("environment variable {var:?} is not set"))?
+                } else {
+                    raw
+                };
+                moonraker_api_key = Some(resolved);
+            }
             Some("--ftps-port") => {
                 bambu_ftps_port = text(&mut args, "--ftps-port")?.parse()?;
             }
@@ -1074,23 +1084,34 @@ pub fn parse(
                 bambu_mqtt_port = text(&mut args, "--mqtt-port")?.parse()?;
             }
             Some("--send-moonraker") => {
-                let spec = text(&mut args, "--send-moonraker <host[:port]>")?;
-                let (host, port) = if let Some((h, p)) = spec.rsplit_once(':') {
+                let raw = text(&mut args, "--send-moonraker <[http(s)://]host[:port]>")?;
+                let (use_tls, rest, default_port) = if let Some(r) = raw.strip_prefix("https://") {
+                    (true, r.trim_end_matches('/'), 443u16)
+                } else if let Some(r) = raw.strip_prefix("http://") {
+                    (false, r.trim_end_matches('/'), 7125u16)
+                } else {
+                    (false, raw.trim_end_matches('/'), 7125u16)
+                };
+                let (host, port) = if let Some((h, p)) = rest.rsplit_once(':') {
                     (h.to_owned(), p.parse::<u16>()?)
                 } else {
-                    (spec, 7125u16)
+                    (rest.to_owned(), default_port)
                 };
                 let target = MoonrakerTarget {
                     host,
                     port,
                     start_print: send_start_print,
+                    use_tls,
                 };
                 target.validate()?;
                 let filename = send_filename
                     .clone()
                     .unwrap_or_else(|| "spiling-plate.gcode".to_owned());
                 operations.push(Operation::SendToPrinter {
-                    target: spiling_contracts::native::PrinterDeliveryTarget::Moonraker(target),
+                    target: spiling_contracts::native::PrinterDeliveryTarget::Moonraker {
+                        target,
+                        api_key: None,
+                    },
                     filename,
                 });
             }
@@ -1249,8 +1270,15 @@ pub fn parse(
                 *filename = name.clone();
             }
             match target {
-                spiling_contracts::native::PrinterDeliveryTarget::Moonraker(m) => {
+                spiling_contracts::native::PrinterDeliveryTarget::Moonraker {
+                    target: m,
+                    api_key,
+                } => {
                     m.start_print = send_start_print;
+                    *api_key = moonraker_api_key
+                        .clone()
+                        .or_else(|| env::var("SPILING_MOONRAKER_API_KEY").ok())
+                        .filter(|k| !k.is_empty());
                 }
                 spiling_contracts::native::PrinterDeliveryTarget::BambuLan {
                     target: b,
@@ -5006,9 +5034,12 @@ mod tests {
         assert!(workflow.operations.iter().any(|op| matches!(
             op,
             Operation::SendToPrinter {
-                target: spiling_contracts::native::PrinterDeliveryTarget::Moonraker(t),
+                target: spiling_contracts::native::PrinterDeliveryTarget::Moonraker {
+                    target: t,
+                    ..
+                },
                 filename,
-            } if t.host == "192.168.1.50" && t.port == 7125 && t.start_print && filename == "bracket.gcode"
+            } if t.host == "192.168.1.50" && t.port == 7125 && t.start_print && !t.use_tls && filename == "bracket.gcode"
         )));
 
         // Bambu LAN delivery with explicit access code & custom ports.

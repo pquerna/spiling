@@ -3620,11 +3620,15 @@ async fn direct_lan_moonraker_delivery_verifies_uploads_and_never_replays_on_res
             base_revision: rev,
             filename: "box-verified.gcode".into(),
             timeout_seconds: 10,
-            target: PrinterDeliveryTarget::Moonraker(MoonrakerTarget {
-                host: "127.0.0.1".into(),
-                port,
-                start_print: true,
-            }),
+            target: PrinterDeliveryTarget::Moonraker {
+                target: MoonrakerTarget {
+                    host: "127.0.0.1".into(),
+                    port,
+                    start_print: true,
+                    use_tls: false,
+                },
+                api_key: None,
+            },
         })
         .await
         .unwrap();

@@ -298,10 +298,46 @@ pub async fn load_checked_review(
         display_note,
     }))
 }
+pub struct StagedFile {
+    temp_path: PathBuf,
+    destination: PathBuf,
+    committed: bool,
+}
+impl StagedFile {
+    fn commit(mut self) -> Result<(), String> {
+        std::fs::rename(&self.temp_path, &self.destination)
+            .map_err(|e| format!("Could not finalize exported file: {e}"))?;
+        self.committed = true;
+        Ok(())
+    }
+}
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.temp_path);
+        }
+    }
+}
+pub enum StagedOutput {
+    Directory(OutputDirectory),
+    SingleFile(StagedFile),
+}
+impl StagedOutput {
+    pub fn commit(self) -> Result<(), String> {
+        match self {
+            Self::Directory(mut dir) => {
+                dir.commit();
+                Ok(())
+            }
+            Self::SingleFile(file) => file.commit(),
+        }
+    }
+}
 pub struct StagedExport {
-    pub output: OutputDirectory,
+    pub output: StagedOutput,
     pub capture: Arc<Capture>,
     pub label: String,
+    pub message: String,
 }
 pub async fn stage_export(
     rpc: EngineRpc,
@@ -330,6 +366,7 @@ pub async fn stage_export(
         &path.file_name().unwrap_or_default().to_string_lossy(),
         256,
     );
+    let has_package = package.is_some();
     let output = tokio::task::spawn_blocking(move || {
         let mut output = OutputDirectory::create(&path).map_err(|e| e.to_string())?;
         output
@@ -352,10 +389,110 @@ pub async fn stage_export(
     check_current(&rpc, &capture)
         .await
         .map_err(|e| e.to_string())?;
+    let message = if has_package {
+        "Exported program.gcode.3mf, plan.json, program.gcode, verification.json and provenance.json"
+            .into()
+    } else {
+        "Exported plan.json, program.gcode, verification.json and provenance.json".into()
+    };
+    Ok(StagedExport {
+        output: StagedOutput::Directory(output),
+        capture,
+        label,
+        message,
+    })
+}
+
+/// Stage a single ready-to-print verified file (`.gcode.3mf` when the active
+/// printer produces a delivery package, otherwise `.gcode`) into a sibling
+/// temporary file so stale/failed exports roll back cleanly before commit.
+pub async fn stage_export_program(
+    rpc: EngineRpc,
+    review: Arc<Review>,
+    path: NativePath,
+) -> Result<StagedExport, String> {
+    check_current(&rpc, &review.capture)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !review.capture.report.verified {
+        return Err("Cannot export an unverified manufacturing artifact".into());
+    }
+    let capture = review.capture.clone();
+    let (bytes, expected_sha256, expected_len) = match &capture.package {
+        Some(descriptor) => {
+            if descriptor.info.program_hash != review.bundle.program.hash {
+                return Err("Delivery package does not match the verified program".into());
+            }
+            let bytes = rpc
+                .fetch_delivery_package(&capture.record, descriptor)
+                .await
+                .map_err(|e| e.to_string())?;
+            let size_bytes = descriptor
+                .resource
+                .size_bytes
+                .parse::<u64>()
+                .map_err(|_| "Invalid delivery package byte length".to_owned())?;
+            (bytes, descriptor.resource.sha256.clone(), size_bytes)
+        }
+        None => {
+            let program = rpc
+                .fetch_manufacturing_program(&capture.record)
+                .await
+                .map_err(|e| e.to_string())?;
+            (
+                program,
+                review.bundle.program.hash.as_str().to_owned(),
+                review.bundle.program.byte_count,
+            )
+        }
+    };
+    if bytes.len() != expected_len
+        || spiling_contracts::geometry::SourceHash::from_digest(bytes.digest()).as_str()
+            != expected_sha256
+    {
+        return Err("Fetched program bytes do not match the verified digest".into());
+    }
+    let destination = PathBuf::from(path.to_os_string().map_err(|e| e.to_string())?);
+    let label = spiling_contracts::geometry::bounded_text(
+        &destination
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy(),
+        256,
+    );
+    let label_for_msg = label.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        let parent = destination
+            .parent()
+            .ok_or_else(|| "Export destination must have a parent directory".to_owned())?;
+        let temp_path = parent.join(format!(".spiling-export-{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|e| format!("Could not stage exported file: {e}"))?;
+        let staged = StagedFile {
+            temp_path,
+            destination,
+            committed: false,
+        };
+        std::io::copy(&mut bytes.reader(), &mut file)
+            .map_err(|e| format!("Could not write exported file: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("Could not flush exported file: {e}"))?;
+        drop(file);
+        Ok::<_, String>(StagedOutput::SingleFile(staged))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    check_current(&rpc, &capture)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(StagedExport {
         output,
         capture,
         label,
+        message: format!("Exported verified program to {label_for_msg}"),
     })
 }
 

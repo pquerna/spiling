@@ -185,16 +185,18 @@ impl BambuLanTarget {
     }
 }
 
-/// Explicit Klipper / Moonraker LAN HTTP upload endpoint.
+/// Explicit Klipper / Moonraker LAN HTTP(S) upload endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MoonrakerTarget {
     /// Moonraker LAN IP address (RFC 1918 / ULA / link-local / loopback) or `.local` hostname.
     pub host: String,
-    /// Moonraker HTTP port (typically 7125 or 80).
+    /// Moonraker HTTP(S) port (typically 7125, 80, or 443).
     pub port: u16,
     /// Start printing immediately after upload (`print=true`).
     pub start_print: bool,
+    /// Connect over HTTPS (TLS) instead of plain HTTP (e.g. behind nginx/Caddy on LAN).
+    pub use_tls: bool,
 }
 
 impl MoonrakerTarget {

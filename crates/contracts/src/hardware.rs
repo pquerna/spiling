@@ -867,7 +867,7 @@ pub struct HardwareCatalog {
 }
 impl HardwareCatalog {
     pub fn validate(&self) -> Result<(), String> {
-        if self.models.len() > 64 || self.setups.len() > 16 || self.plates.len() > 32 {
+        if self.models.len() > 128 || self.setups.len() > 128 || self.plates.len() > 128 {
             return Err("hardware catalog budget exceeded".into());
         }
         unique(self.models.iter().map(|m| m.id.as_str()))?;

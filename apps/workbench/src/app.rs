@@ -106,7 +106,10 @@ pub struct Workbench {
     queued_reload: Option<DefinitionId>,
     import_options: ModelImportOptions,
     queued_manufacturing: Option<spiling_contracts::manufacturing::ManufacturingCommand>,
-    queued_send: Option<spiling_contracts::native::SendToPrinterCommand>,
+    queued_send: Option<(
+        spiling_contracts::native::SendToPrinterCommand,
+        Option<String>,
+    )>,
     queued_project: Option<spiling_contracts::project::ProjectCommand>,
     work_area: WorkArea,
     manufacturing: manufacturing::ManufacturingUi,
@@ -415,6 +418,23 @@ impl Workbench {
             Action::LoadMaterialCatalog => host.choose(frame, ctx, Picker::MaterialCatalog),
             Action::LoadAnalysisModel => host.choose(frame, ctx, Picker::AnalysisModel),
             Action::Export => host.choose(frame, ctx, Picker::Export),
+            Action::ExportProgram => {
+                let has_package = self
+                    .state
+                    .manufacturing
+                    .review
+                    .as_ref()
+                    .is_some_and(|r| r.capture.package.is_some());
+                host.choose(
+                    frame,
+                    ctx,
+                    if has_package {
+                        Picker::ExportProgram3mf
+                    } else {
+                        Picker::ExportProgramGcode
+                    },
+                )
+            }
             Action::Preflight | Action::Compile | Action::Verify => {
                 use spiling_contracts::manufacturing::{ManufacturingCommand, VerificationOutput};
                 let session_id = self
@@ -689,6 +709,11 @@ impl Workbench {
                     }
                 });
             ui::group(&mut columns[1], "Problems");
+            let has_problems = !self.state.problems.is_empty() || self.local_problem.is_some();
+            if has_problems && columns[1].button("Clear problems").clicked() {
+                self.local_problem = None;
+                self.queued_host = Some(Command::DismissProblems);
+            }
             egui::ScrollArea::vertical()
                 .id_salt("problems")
                 .show(&mut columns[1], |ui| {
@@ -842,10 +867,10 @@ impl eframe::App for Workbench {
                 Err(error) => self.local_problem = Some(error),
             }
         }
-        if let Some(command) = self.queued_send.take()
+        if let Some((command, route_id)) = self.queued_send.take()
             && let Some(host) = &self.host
         {
-            match host.send_to_printer(command) {
+            match host.send_to_printer(command, route_id) {
                 Ok(()) => self.awaiting_serial = Some(self.state.serial),
                 Err(error) => self.local_problem = Some(error),
             }
@@ -975,9 +1000,34 @@ impl eframe::App for Workbench {
                     1 => "Activity · 1 problem".to_string(),
                     n => format!("Activity · {n} problems"),
                 };
-                ui.toggle_value(&mut self.show_feedback, activity);
-                ui.add(egui::Label::new(&self.state.message).truncate())
-                    .on_hover_text(&self.state.message);
+                if problems > 0 {
+                    let tokens = ui::Tokens::for_ui(ui);
+                    let chip = egui::RichText::new(activity).color(tokens.warning).strong();
+                    ui.toggle_value(&mut self.show_feedback, chip);
+                } else {
+                    ui.toggle_value(&mut self.show_feedback, activity);
+                }
+                if problems > 0 {
+                    if let Some(latest) = self
+                        .local_problem
+                        .as_deref()
+                        .or_else(|| self.state.problems.back().map(String::as_str))
+                    {
+                        let tokens = ui::Tokens::for_ui(ui);
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(latest).color(tokens.warning))
+                                .truncate(),
+                        )
+                        .on_hover_text(latest);
+                    }
+                    if ui.small_button("Dismiss").clicked() {
+                        self.local_problem = None;
+                        self.queued_host = Some(Command::DismissProblems);
+                    }
+                } else {
+                    ui.add(egui::Label::new(&self.state.message).truncate())
+                        .on_hover_text(&self.state.message);
+                }
             });
         });
         if self.show_feedback {
@@ -1418,6 +1468,8 @@ impl eframe::App for Workbench {
             || self.queued_host.is_some()
             || self.queued_picker.is_some()
             || self.queued_manufacturing.is_some()
+            || self.queued_send.is_some()
+            || self.queued_reload.is_some()
             || self.queued_project.is_some()
             || self.library.queued.is_some()
             || self.queued_image.is_some()

@@ -1077,13 +1077,17 @@ export type MoonrakerTarget = {
  */
 host: string,
 /**
- * Moonraker HTTP port (typically 7125 or 80).
+ * Moonraker HTTP(S) port (typically 7125, 80, or 443).
  */
 port: number,
 /**
  * Start printing immediately after upload (`print=true`).
  */
-start_print: boolean, };
+start_print: boolean,
+/**
+ * Connect over HTTPS (TLS) instead of plain HTTP (e.g. behind nginx/Caddy on LAN).
+ */
+use_tls: boolean, };
 
 export type MotionResolution = { xy_mm: number, z_mm: number, };
 
