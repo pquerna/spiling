@@ -772,6 +772,13 @@ impl Workbench {
         // One row: what is drawn, then a Display menu for the rest.
         ui.horizontal_wrapped(|ui| {
             if let Some(display) = &review.display {
+                egui::ComboBox::from_id_salt("replay-color-mode")
+                    .selected_text(format!("Color: {}", view.color_mode.label()))
+                    .show_ui(ui, |ui| {
+                        for mode in crate::replay::ColorMode::ALL {
+                            ui.selectable_value(&mut view.color_mode, mode, mode.label());
+                        }
+                    });
                 egui::ComboBox::from_id_salt("replay-role")
                     .selected_text(
                         view.role
@@ -869,6 +876,26 @@ impl Workbench {
                 }
             });
         });
+        if let Some(display) = &review.display
+            && let Some([lo, hi]) = display.x_ray.range(view.color_mode)
+        {
+            ui.horizontal(|ui| {
+                ui.weak(format!("{:.1} {}", lo, view.color_mode.unit()));
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(128.0, 10.0), egui::Sense::hover());
+                let step = rect.width() / 16.0;
+                for bucket in 0..16 {
+                    let x0 = rect.min.x + bucket as f32 * step;
+                    let swatch = egui::Rect::from_min_max(
+                        egui::pos2(x0, rect.min.y),
+                        egui::pos2(x0 + step + 0.5, rect.max.y),
+                    );
+                    ui.painter()
+                        .rect_filled(swatch, 0.0, crate::replay::xray_ramp_color(bucket));
+                }
+                ui.weak(format!("{:.1} {}", hi, view.color_mode.unit()));
+            });
+        }
         if view.material
             && let Some(colors) = &tints
         {
@@ -1142,6 +1169,7 @@ mod goal_draft_tests {
             seams: Vec::new(),
             owned_bytes: 0,
             beads: Err("Centerlines only".into()),
+            x_ray: crate::replay::XRayStatistics::default(),
         }
     }
 

@@ -2618,6 +2618,7 @@ fn admit_schedule<'model>(
             cancel,
         )?;
         timing.mark("tail_attribute_and_bridge_rows");
+        region::cross_hatch::prune_lightning_layers(&mut layers, &sections, recipe, cancel)?;
         exposure::mark_exposed_top(&mut layers, &sections, cancel)?;
         exposure::mark_overhang_walls(&mut layers, &sections, input.intent, cancel)?;
         exposure::plan_top_ironing(&mut layers, &sections, input.intent, cancel)?;

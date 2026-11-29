@@ -165,9 +165,24 @@ pub(super) fn details(ui: &mut egui::Ui, review: &crate::manufacture::Review) {
             },
             "Material profile",
         );
+        let infill_label = match recipe.sparse_infill {
+            SparseInfillPolicy::CrossHatch => "CrossHatch (non-crossing 45°/135°)",
+            SparseInfillPolicy::Lightning => "Lightning (roof-localized)",
+            SparseInfillPolicy::Gyroid => "Gyroid",
+            SparseInfillPolicy::WebRoof { .. } => "Cathedral",
+            SparseInfillPolicy::Grid => "Grid",
+            SparseInfillPolicy::Fine => "Rectilinear",
+            SparseInfillPolicy::CombineEligible { .. } => "Rectilinear (combined)",
+        };
+        crate::ui::resolved_value(
+            ui,
+            "Sparse infill",
+            &format!("{infill_label} · {:.0}%", recipe.infill_fraction * 100.0),
+            &format!("Derived from {}", recipe.priority.label()),
+        );
         let ts = &recipe.top_surface;
         let top_label = format!(
-            "{} · {} · {}",
+            "{} · {} · {} · {}",
             if ts.monotonic {
                 "Monotonic"
             } else {
@@ -177,6 +192,11 @@ pub(super) fn details(ui: &mut egui::Ui, review: &crate::manufacture::Review) {
                 "1-wall top"
             } else {
                 "Full walls"
+            },
+            if ts.uniform_outer_sheen {
+                "Uniform outer sheen"
+            } else {
+                "Full outer speed"
             },
             match ts.ironing {
                 Some(i) => format!(
@@ -1362,6 +1382,7 @@ mod findings_tests {
             seams: Vec::new(),
             owned_bytes: 0,
             beads: Err("Centerlines only".into()),
+            x_ray: crate::replay::XRayStatistics::default(),
         }
     }
 

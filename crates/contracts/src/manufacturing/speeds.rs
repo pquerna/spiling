@@ -308,6 +308,98 @@ pub fn layer_cooling(
     })
 }
 
+/// Uniform outer-wall speed cap for glossy/cosmetic surface finish.
+///
+/// When `intent.recipe.top_surface.uniform_outer_sheen` is enabled on a
+/// single-tool workflow, computes each layer `index >= 1`'s cooled nominal
+/// exposed outer-wall speed and returns the lower-quintile (20th-percentile)
+/// outer-wall speed floored at `max(minimum_print_speed_mm_s, 0.35 * max_base)`.
+/// Both realization and the independent verifier call this pure rule so outer
+/// walls above layer 0 share uniform melt shear and gloss across stepped layers.
+pub fn uniform_outer_wall_cap_mm_s(
+    intent: &ManufacturingIntent,
+    plan: &NormalizedPrintPlan,
+) -> Result<Option<f64>, ManufacturingError> {
+    if !intent.recipe.top_surface.uniform_outer_sheen
+        || matches!(intent.printer.workflow, JobWorkflow::FixedDualMarlin { .. })
+    {
+        return Ok(None);
+    }
+    let min_speed = intent.recipe.process.minimum_print_speed_mm_s;
+    let mut layer_speeds = Vec::new();
+    let mut max_base = 0.0_f64;
+    for layer in &plan.layers {
+        if layer.index == 0 {
+            continue;
+        }
+        let mut layer_outer_base: Option<f64> = None;
+        for path in &layer.paths {
+            if path.kind == DepositionKind::Perimeter && path.exposed {
+                let process = intent.process_for_path(path)?;
+                let base = base_speed_mm_s(
+                    &intent.recipe,
+                    &process,
+                    DepositionKind::Perimeter,
+                    true,
+                    layer.index,
+                )
+                .min(intent.printer.max_print_feed_mm_s);
+                let flow = flow_factor(&intent.recipe, &process, path.kind, layer.index);
+                let width_mm = match &path.width {
+                    WidthProfile::Constant { width_mm } => *width_mm,
+                    WidthProfile::PerEdge { widths_mm } => widths_mm
+                        .iter()
+                        .copied()
+                        .fold(intent.recipe.bead_width_mm, f64::max),
+                };
+                let (limited, _) = flow_limited_speed_mm_s(
+                    base,
+                    width_mm,
+                    path.height_mm(),
+                    flow,
+                    process.max_volumetric_flow_mm3_s,
+                    false,
+                );
+                layer_outer_base = Some(layer_outer_base.map_or(limited, |v| v.min(limited)));
+                max_base = max_base.max(limited);
+            }
+        }
+        let Some(outer_base) = layer_outer_base else {
+            continue;
+        };
+        let cooling = layer_cooling(intent, layer, layer.index)?;
+        layer_speeds.push(cooling.speed_mm_s(outer_base, min_speed));
+    }
+    if layer_speeds.len() < 2 {
+        return Ok(None);
+    }
+    layer_speeds.sort_by(f64::total_cmp);
+    let q_index = (layer_speeds.len() - 1) / 5;
+    let floor = min_speed.max(max_base * 0.35);
+    let cap = layer_speeds[q_index].max(floor);
+    let highest = *layer_speeds.last().unwrap_or(&cap);
+    if cap + 1e-6 < highest {
+        Ok(Some(cap))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Apply the uniform outer-sheen speed cap to exposed outer-wall edges above layer 0.
+pub fn apply_outer_sheen_cap(
+    speed_mm_s: f64,
+    kind: DepositionKind,
+    exposed: bool,
+    layer: u32,
+    cap_mm_s: Option<f64>,
+) -> f64 {
+    if layer >= 1 && kind == DepositionKind::Perimeter && exposed {
+        cap_mm_s.map_or(speed_mm_s, |cap| speed_mm_s.min(cap))
+    } else {
+        speed_mm_s
+    }
+}
+
 /// The part-fan PWM queued for a path: bridge fan, first-layer fan, else the
 /// linear short-layer blend between `fan_after_first_layers` and
 /// `fan_short_layer_pwm`, smoothly ramped from `fan_first_layers` over

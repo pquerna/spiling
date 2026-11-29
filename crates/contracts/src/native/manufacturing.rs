@@ -1521,6 +1521,8 @@ impl TryFrom<rpc::SparseInfillPolicy> for SparseInfillPolicy {
                 Policy::Fine(_) => Self::Fine,
                 Policy::Grid(_) => Self::Grid,
                 Policy::Gyroid(_) => Self::Gyroid,
+                Policy::CrossHatch(_) => Self::CrossHatch,
+                Policy::Lightning(_) => Self::Lightning,
                 Policy::WebRoof(policy) => Self::WebRoof {
                     roof_spacing_mm: policy.roof_spacing_mm,
                 },
@@ -1542,6 +1544,10 @@ impl TryFrom<SparseInfillPolicy> for rpc::SparseInfillPolicy {
                 SparseInfillPolicy::Fine => Policy::Fine(rpc::FineSparseInfill {}),
                 SparseInfillPolicy::Grid => Policy::Grid(rpc::GridSparseInfill {}),
                 SparseInfillPolicy::Gyroid => Policy::Gyroid(rpc::GyroidSparseInfill {}),
+                SparseInfillPolicy::CrossHatch => {
+                    Policy::CrossHatch(rpc::CrossHatchSparseInfill {})
+                }
+                SparseInfillPolicy::Lightning => Policy::Lightning(rpc::LightningSparseInfill {}),
                 SparseInfillPolicy::WebRoof { roof_spacing_mm } => {
                     Policy::WebRoof(rpc::WebRoofSparseInfill { roof_spacing_mm })
                 }
@@ -1781,6 +1787,7 @@ impl TryFrom<rpc::PlanarPrintRecipe> for PlanarPrintRecipe {
                             speed_mm_s: i.speed_mm_s,
                             spacing_mm: i.spacing_mm,
                         }),
+                        uniform_outer_sheen: ts.uniform_outer_sheen,
                     }
                 },
                 scarf_seam: match required(
@@ -1891,6 +1898,7 @@ impl TryFrom<PlanarPrintRecipe> for rpc::PlanarPrintRecipe {
                     speed_mm_s: i.speed_mm_s,
                     spacing_mm: i.spacing_mm,
                 }),
+                uniform_outer_sheen: value.top_surface.uniform_outer_sheen,
             }),
             scarf_seam: Some(rpc::ScarfSeamPolicy {
                 mode: Some(match value.scarf_seam {

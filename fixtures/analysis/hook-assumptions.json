@@ -61,7 +61,8 @@
     "top_surface": {
       "monotonic": false,
       "one_wall_top": false,
-      "ironing": null
+      "ironing": null,
+      "uniform_outer_sheen": false
     },
     "scarf_seam": {
       "kind": "disabled"
@@ -289,7 +290,8 @@
       "top_surface": {
         "monotonic": false,
         "one_wall_top": false,
-        "ironing": null
+        "ironing": null,
+      "uniform_outer_sheen": false
       },
       "scarf_seam": {
         "kind": "disabled"

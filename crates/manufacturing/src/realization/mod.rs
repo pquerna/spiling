@@ -482,6 +482,7 @@ pub(crate) fn stream(
     };
     let mut later_nozzle_done = false;
     let mut later_bed_done = false;
+    let outer_sheen_cap = speeds::uniform_outer_wall_cap_mm_s(intent, plan)?;
     for layer in &plan.layers {
         check_cancel(cancel)?;
         emit(Event::Layer(layer.index))?;
@@ -850,7 +851,15 @@ pub(crate) fn stream(
                         process.max_volumetric_flow_mm3_s,
                         routed.is_some(),
                     );
-                    cooling.speed_mm_s(unslowed, recipe.process.minimum_print_speed_mm_s)
+                    let cooled =
+                        cooling.speed_mm_s(unslowed, recipe.process.minimum_print_speed_mm_s);
+                    speeds::apply_outer_sheen_cap(
+                        cooled,
+                        path.kind,
+                        path.exposed,
+                        layer.index,
+                        outer_sheen_cap,
+                    )
                 };
                 let mut runs = if intent.printer.capabilities.arc_moves && routed.is_none() {
                     path.arcs.as_slice()

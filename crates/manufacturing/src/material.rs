@@ -400,7 +400,10 @@ pub fn create_default_intent_with_priority(
     };
     let sparse_infill = match priority {
         PrintPriority::Strength => SparseInfillPolicy::Gyroid,
-        _ => SparseInfillPolicy::Fine,
+        PrintPriority::Fast => SparseInfillPolicy::Lightning,
+        PrintPriority::Balanced | PrintPriority::Surface | PrintPriority::Precision => {
+            SparseInfillPolicy::CrossHatch
+        }
     };
     let material = &selection.profile.material;
     let mut intent = ManufacturingIntent {
@@ -460,6 +463,7 @@ pub fn create_default_intent_with_priority(
                     speed_mm_s: 30.0_f64.min(printer.max_print_feed_mm_s),
                     spacing_mm: 0.15,
                 }),
+                uniform_outer_sheen: priority == PrintPriority::Surface,
             },
             scarf_seam: if matches!(priority, PrintPriority::Surface | PrintPriority::Precision)
                 && !material.polymer_family.eq_ignore_ascii_case("TPU")
@@ -1209,7 +1213,20 @@ mod creation_tests {
             assert_eq!(surface.recipe.perimeter_count, 3);
             assert_eq!(precision.recipe.perimeter_count, 3);
             assert_eq!(strength.recipe.perimeter_count, 4);
+            assert_eq!(
+                balanced.recipe.sparse_infill,
+                SparseInfillPolicy::CrossHatch
+            );
+            assert_eq!(surface.recipe.sparse_infill, SparseInfillPolicy::CrossHatch);
+            assert_eq!(
+                precision.recipe.sparse_infill,
+                SparseInfillPolicy::CrossHatch
+            );
+            assert_eq!(fast.recipe.sparse_infill, SparseInfillPolicy::Lightning);
             assert_eq!(strength.recipe.sparse_infill, SparseInfillPolicy::Gyroid);
+            assert!(surface.recipe.top_surface.uniform_outer_sheen);
+            assert!(!balanced.recipe.top_surface.uniform_outer_sheen);
+            assert!(!fast.recipe.top_surface.uniform_outer_sheen);
             assert!(fast.recipe.infill_fraction < balanced.recipe.infill_fraction);
             assert!(strength.recipe.infill_fraction > balanced.recipe.infill_fraction);
             assert!(

@@ -3463,7 +3463,11 @@ where
     }
     let construction = matches!(
         recipe.sparse_infill,
-        SparseInfillPolicy::Grid | SparseInfillPolicy::Gyroid | SparseInfillPolicy::WebRoof { .. }
+        SparseInfillPolicy::Grid
+            | SparseInfillPolicy::Gyroid
+            | SparseInfillPolicy::CrossHatch
+            | SparseInfillPolicy::Lightning
+            | SparseInfillPolicy::WebRoof { .. }
     );
     let retained_infill = |path: &DepositionPath| {
         construction

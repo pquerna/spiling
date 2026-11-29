@@ -1644,7 +1644,7 @@ export type SparseBandDisposition = { "kind": "combined" } | { "kind": "retained
 
 export type SparseBandVeto = "process_height" | "mandatory_neighborhood" | "changing_domain" | "missing_lower_anchor" | "unsupported_landing" | "flow_limit" | "interface_bond" | "nominal_dose";
 
-export type SparseInfillPolicy = { "kind": "fine" } | { "kind": "grid" } | { "kind": "gyroid" } | { "kind": "web_roof", roof_spacing_mm: number | null, } | { "kind": "combine_eligible", max_height_mm: number, };
+export type SparseInfillPolicy = { "kind": "fine" } | { "kind": "grid" } | { "kind": "gyroid" } | { "kind": "cross_hatch" } | { "kind": "lightning" } | { "kind": "web_roof", roof_spacing_mm: number | null, } | { "kind": "combine_eligible", max_height_mm: number, };
 
 export type SpoolId = string;
 
@@ -1736,7 +1736,12 @@ one_wall_top: boolean,
 /**
  * Optional 45° nozzle-ironing pass over exposed top surfaces; null disables.
  */
-ironing: IroningPolicy | null, };
+ironing: IroningPolicy | null,
+/**
+ * Cap exposed outer-wall speed above layer 0 to the part's lower-quintile
+ * cooled outer-wall speed so gloss/sheen stays uniform across stepped layers.
+ */
+uniform_outer_sheen: boolean, };
 
 export type TorusKind = "regular_ring" | "horn" | "spindle";
 

@@ -5908,3 +5908,113 @@ fn hardware_physics_pa_chamber_aux_fans_and_engineering_polymers_verify_independ
     assert!(x1c_gcode.contains("\nM106 P3 S204\n"));
     assert!(!x1c_gcode.contains("M191") && !x1c_gcode.contains("M900 K"));
 }
+
+#[test]
+fn cross_hatch_lightning_and_uniform_outer_sheen_verify_independently() {
+    let cancel = AtomicBool::new(false);
+    let catalog = spiling_contracts::hardware::builtin_catalog().unwrap();
+    let setup = catalog.find_setup("bambulab.x1c.04").unwrap();
+    let hw = Arc::new(catalog.stock_capture(setup).unwrap());
+    let scene = NativeScene::new(BOX, &[translated(100.0, 100.0, 0.0)]);
+
+    // 1. CrossHatch (Balanced default): compiles, verifies independently, strictly 45°/135°
+    //    and rejects tampered horizontal SparseFill injection.
+    let balanced_req = crate::DefaultIntentRequest {
+        material: crate::DefaultMaterialChoice::Generic {
+            polymer_family: "PLA".into(),
+        },
+        quality: crate::QualityPreset::Standard,
+        priority: PrintPriority::Balanced,
+        supports: crate::SupportChoice::Off,
+        support_interface_material: None,
+    };
+    let balanced =
+        crate::create_requested_intent(hw.clone(), &balanced_req, |_| unreachable!()).unwrap();
+    assert_eq!(
+        balanced.recipe.sparse_infill,
+        SparseInfillPolicy::CrossHatch
+    );
+    let ch_bundle = compile(scene.input(&balanced), &cancel).unwrap();
+    let ch_report = crate::verify_bundle(&ch_bundle, &cancel).unwrap();
+    assert!(ch_report.verified, "CrossHatch must verify independently");
+    let ch_sparse_paths: usize = ch_bundle
+        .bundle
+        .plan
+        .layers
+        .iter()
+        .flat_map(|l| &l.paths)
+        .filter(|p| p.kind == DepositionKind::SparseFill)
+        .count();
+    assert!(
+        ch_sparse_paths > 20,
+        "CrossHatch must emit sparse diagonal roads"
+    );
+    // Tamper check: turning a diagonal CrossHatch road into a horizontal line fails verification.
+    let mut tampered = ch_bundle.clone();
+    if let Some(path) = tampered
+        .bundle
+        .plan
+        .layers
+        .iter_mut()
+        .flat_map(|l| &mut l.paths)
+        .find(|p| {
+            p.kind == DepositionKind::SparseFill
+                && p.points_mm.len() >= 2
+                && p.connectors.is_empty()
+        })
+    {
+        path.points_mm[1][1] = path.points_mm[0][1];
+    }
+    assert!(
+        crate::verify_bundle(&tampered, &cancel).is_err(),
+        "tampered non-diagonal SparseFill must fail CrossHatch verification"
+    );
+
+    // 2. Lightning (Fast default): deep core layers stay hollow while roof layers keep support!
+    let fast_req = crate::DefaultIntentRequest {
+        priority: PrintPriority::Fast,
+        ..balanced_req.clone()
+    };
+    let fast = crate::create_requested_intent(hw.clone(), &fast_req, |_| unreachable!()).unwrap();
+    assert_eq!(fast.recipe.sparse_infill, SparseInfillPolicy::Lightning);
+    let lt_bundle = compile(scene.input(&fast), &cancel).unwrap();
+    assert!(
+        crate::verify_bundle(&lt_bundle, &cancel).unwrap().verified,
+        "Lightning must verify independently"
+    );
+    let lt_sparse_paths: usize = lt_bundle
+        .bundle
+        .plan
+        .layers
+        .iter()
+        .flat_map(|l| &l.paths)
+        .filter(|p| p.kind == DepositionKind::SparseFill)
+        .count();
+    assert!(
+        lt_sparse_paths < ch_sparse_paths,
+        "Lightning ({lt_sparse_paths}) must emit fewer sparse roads than full CrossHatch ({ch_sparse_paths})"
+    );
+
+    // 3. Auto-Uniform Outer Sheen (Surface default): compiles & verifies independently on a
+    //    tapered frustum where upper layers slow down for minimum layer time.
+    let mut surface_req = balanced_req;
+    surface_req.priority = PrintPriority::Surface;
+    let mut surface = crate::create_requested_intent(hw, &surface_req, |_| unreachable!()).unwrap();
+    assert!(surface.recipe.top_surface.uniform_outer_sheen);
+    surface.recipe.process.minimum_layer_time_s = 6.0;
+    let frustum_bytes =
+        include_bytes!("../../../../fixtures/manufacturing/native/source-cone-frustum.step");
+    let frustum = NativeScene::new(frustum_bytes, &[translated(100.0, 100.0, 0.0)]);
+    let sheen_bundle = compile(frustum.input(&surface), &cancel).unwrap();
+    assert!(
+        crate::verify_bundle(&sheen_bundle, &cancel)
+            .unwrap()
+            .verified,
+        "Uniform outer sheen must verify independently on tapered geometry"
+    );
+    let cap = speeds::uniform_outer_wall_cap_mm_s(&surface, &sheen_bundle.bundle.plan).unwrap();
+    assert!(
+        cap.is_some(),
+        "tapered frustum with 6s minimum_layer_time_s must engage uniform outer sheen cap"
+    );
+}

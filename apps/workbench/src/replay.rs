@@ -45,6 +45,105 @@ pub struct Batch {
     pub instances: Arc<table::Table>,
     pub events: Arc<Vec<(u32, u32)>>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorMode {
+    #[default]
+    Role,
+    Speed,
+    Flow,
+    LayerTime,
+    Width,
+}
+impl ColorMode {
+    pub const ALL: [Self; 5] = [
+        Self::Role,
+        Self::Speed,
+        Self::Flow,
+        Self::LayerTime,
+        Self::Width,
+    ];
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Role => "Role",
+            Self::Speed => "Speed",
+            Self::Flow => "Flow",
+            Self::LayerTime => "Layer time",
+            Self::Width => "Bead width",
+        }
+    }
+    pub const fn unit(self) -> &'static str {
+        match self {
+            Self::Role => "",
+            Self::Speed => "mm/s",
+            Self::Flow => "mm³/s",
+            Self::LayerTime => "s",
+            Self::Width => "mm",
+        }
+    }
+    /// Bit shift in `beads::Instance::class` for this channel's 4-bit bucket.
+    pub const fn shift(self) -> u32 {
+        match self {
+            Self::Role => 0,
+            Self::Speed => 12,
+            Self::Flow => 16,
+            Self::LayerTime => 20,
+            Self::Width => 24,
+        }
+    }
+}
+
+/// Verified min/max physical telemetry ranges derived directly from SPLR7 records.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct XRayStatistics {
+    pub speed_mm_s: [f32; 2],
+    pub flow_mm3_s: [f32; 2],
+    pub layer_time_s: [f32; 2],
+    pub width_mm: [f32; 2],
+}
+impl Default for XRayStatistics {
+    fn default() -> Self {
+        Self {
+            speed_mm_s: [f32::INFINITY, f32::NEG_INFINITY],
+            flow_mm3_s: [f32::INFINITY, f32::NEG_INFINITY],
+            layer_time_s: [f32::INFINITY, f32::NEG_INFINITY],
+            width_mm: [f32::INFINITY, f32::NEG_INFINITY],
+        }
+    }
+}
+impl XRayStatistics {
+    pub fn range(self, mode: ColorMode) -> Option<[f32; 2]> {
+        let r = match mode {
+            ColorMode::Role => return None,
+            ColorMode::Speed => self.speed_mm_s,
+            ColorMode::Flow => self.flow_mm3_s,
+            ColorMode::LayerTime => self.layer_time_s,
+            ColorMode::Width => self.width_mm,
+        };
+        (r[0].is_finite() && r[1].is_finite() && r[0] <= r[1]).then_some(r)
+    }
+}
+
+/// 16-stop perceptual blue -> cyan -> green -> amber -> red ramp for X-Ray channels.
+pub const XRAY_RAMP: [u32; 16] = [
+    0x2B4C7E, 0x26639C, 0x1E7BB0, 0x1A93B2, 0x22AA9E, 0x3DBD82, 0x66CC66, 0x96D64E, 0xC4DA3E,
+    0xE8CF36, 0xF5B532, 0xF5932E, 0xEE6F2D, 0xDF4B2E, 0xC92B34, 0xA8163B,
+];
+
+pub fn xray_ramp_color(bucket: usize) -> egui::Color32 {
+    crate::ui::rgb(XRAY_RAMP[bucket.min(15)])
+}
+
+pub(crate) fn quantize_xray_bucket(value: f32, range: [f32; 2]) -> u32 {
+    if !value.is_finite() || !range[0].is_finite() || !range[1].is_finite() {
+        return 0;
+    }
+    let span = range[1] - range[0];
+    if span <= 1e-6 {
+        return 7;
+    }
+    (((value - range[0]) / span).clamp(0.0, 1.0) * 15.0).round() as u32
+}
+
 #[derive(Debug)]
 pub struct Replay {
     pub origin: DVec3,
@@ -54,6 +153,7 @@ pub struct Replay {
     pub seams: Vec<seams::SeamStart>,
     pub owned_bytes: usize,
     pub beads: Result<beads::Beads, String>,
+    pub x_ray: XRayStatistics,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct View {
@@ -73,6 +173,7 @@ pub struct View {
     pub selected_seam: Option<u32>,
     pub role: Option<u8>,
     pub tool: Option<u32>,
+    pub color_mode: ColorMode,
 }
 impl Default for View {
     fn default() -> Self {
@@ -91,6 +192,7 @@ impl Default for View {
             selected_seam: None,
             role: None,
             tool: None,
+            color_mode: ColorMode::Role,
         }
     }
 }
@@ -305,16 +407,58 @@ impl Replay {
         };
         let mut counts = BTreeMap::<(usize, u8, u32, bool), usize>::new();
         let mut layer_windows = vec![0..0; descriptor.info.layer_count as usize];
+        let mut layer_times = vec![0.0_f64; descriptor.info.layer_count as usize];
+        let mut speed_range = [f32::INFINITY, f32::NEG_INFINITY];
+        let mut flow_range = [f32::INFINITY, f32::NEG_INFINITY];
+        let mut width_range = [f32::INFINITY, f32::NEG_INFINITY];
+        let mut prev_pos: Option<[f64; 3]> = None;
         for i in 0..count {
             let r = record(i)?;
             let kind = r[46];
             let layer = record_layer(&r);
+            let pos = [
+                f64::from_le_bytes(r[0..8].try_into().unwrap()),
+                f64::from_le_bytes(r[8..16].try_into().unwrap()),
+                f64::from_le_bytes(r[16..24].try_into().unwrap()),
+            ];
             if layer != REPLAY_LIFECYCLE_LAYER {
                 let range = &mut layer_windows[layer as usize];
                 if range.start == range.end {
                     range.start = i as u32;
                 }
                 range.end = i as u32 + 1;
+            }
+            if matches!(kind, 1..=5 | 8..=10 | 13 | 15) {
+                let feed_mm_s = f64::from_le_bytes(r[32..40].try_into().unwrap()) / 60.0;
+                let width = f64::from_le_bytes(r[48..56].try_into().unwrap());
+                let height = f64::from_le_bytes(r[64..72].try_into().unwrap())
+                    - f64::from_le_bytes(r[56..64].try_into().unwrap());
+                if feed_mm_s.is_finite() && feed_mm_s > 0.0 {
+                    let s = feed_mm_s as f32;
+                    speed_range[0] = speed_range[0].min(s);
+                    speed_range[1] = speed_range[1].max(s);
+                    if width > 0.0 && height > 0.0 {
+                        let w = width as f32;
+                        width_range[0] = width_range[0].min(w);
+                        width_range[1] = width_range[1].max(w);
+                        let flow = (speeds::bead_area_mm2(width, height) * feed_mm_s) as f32;
+                        if flow.is_finite() && flow >= 0.0 {
+                            flow_range[0] = flow_range[0].min(flow);
+                            flow_range[1] = flow_range[1].max(flow);
+                        }
+                    }
+                    if let Some(prev) = prev_pos
+                        && layer != REPLAY_LIFECYCLE_LAYER
+                    {
+                        let len = (pos[0] - prev[0])
+                            .hypot(pos[1] - prev[1])
+                            .hypot(pos[2] - prev[2]);
+                        layer_times[layer as usize] += len / feed_mm_s;
+                    }
+                }
+            }
+            if kind != 14 {
+                prev_pos = Some(pos);
             }
             if kind == 14 {
                 continue;
@@ -329,6 +473,20 @@ impl Replay {
                 .entry((i / REPLAY_PAGE_EVENTS as usize, kind, tool, points))
                 .or_default() += 1;
         }
+        let mut layer_time_range = [f32::INFINITY, f32::NEG_INFINITY];
+        for &t in &layer_times {
+            if t > 0.0 && t.is_finite() {
+                let tf = t as f32;
+                layer_time_range[0] = layer_time_range[0].min(tf);
+                layer_time_range[1] = layer_time_range[1].max(tf);
+            }
+        }
+        let x_ray = XRayStatistics {
+            speed_mm_s: speed_range,
+            flow_mm3_s: flow_range,
+            layer_time_s: layer_time_range,
+            width_mm: width_range,
+        };
         let mut groups: BTreeMap<_, _> = counts
             .into_iter()
             .map(|((page, kind, tool, points), count)| {
@@ -373,16 +531,40 @@ impl Replay {
                     instances: Arc::new(table::Table::with_capacity(0)),
                     events: Arc::new(vec![]),
                 });
+            let width_f64 = f64::from_le_bytes(r[48..56].try_into().unwrap());
+            let height_f64 = f64::from_le_bytes(r[64..72].try_into().unwrap())
+                - f64::from_le_bytes(r[56..64].try_into().unwrap());
+            let feed_mm_s = f64::from_le_bytes(r[32..40].try_into().unwrap()) / 60.0;
+            let rec_layer = record_layer(&r);
+            let speed_b = quantize_xray_bucket(feed_mm_s as f32, x_ray.speed_mm_s);
+            let flow_b = if width_f64 > 0.0 && height_f64 > 0.0 {
+                quantize_xray_bucket(
+                    (speeds::bead_area_mm2(width_f64, height_f64) * feed_mm_s) as f32,
+                    x_ray.flow_mm3_s,
+                )
+            } else {
+                0
+            };
+            let lt_b = if rec_layer != REPLAY_LIFECYCLE_LAYER {
+                quantize_xray_bucket(layer_times[rec_layer as usize] as f32, x_ray.layer_time_s)
+            } else {
+                0
+            };
+            let width_b = quantize_xray_bucket(width_f64 as f32, x_ray.width_mm);
+            let packed_class = u32::from(kind)
+                | ((facets & 0xFF) << 4)
+                | ((speed_b & 0xF) << 12)
+                | ((flow_b & 0xF) << 16)
+                | ((lt_b & 0xF) << 20)
+                | ((width_b & 0xF) << 24);
             Arc::get_mut(&mut batch.instances)
                 .unwrap()
                 .push(beads::Instance {
                     start: if points { point(i)? } else { point(i - 1)? },
                     end: point(i)?,
-                    width: f64::from_le_bytes(r[48..56].try_into().unwrap()) as f32,
-                    height: (f64::from_le_bytes(r[64..72].try_into().unwrap())
-                        - f64::from_le_bytes(r[56..64].try_into().unwrap()))
-                        as f32,
-                    class: u32::from(kind) | (facets << 4),
+                    width: width_f64 as f32,
+                    height: height_f64 as f32,
+                    class: packed_class,
                 });
             Arc::get_mut(&mut batch.events)
                 .unwrap()
@@ -503,6 +685,7 @@ impl Replay {
             batches,
             seams,
             owned_bytes,
+            x_ray,
         })
     }
 }
@@ -1059,5 +1242,29 @@ mod layer_range_tests {
             ),
             0..0
         );
+    }
+
+    #[test]
+    fn xray_quantization_and_channel_ranges() {
+        assert_eq!(ColorMode::Role.shift(), 0);
+        assert_eq!(ColorMode::Speed.shift(), 12);
+        assert_eq!(ColorMode::Flow.shift(), 16);
+        assert_eq!(ColorMode::LayerTime.shift(), 20);
+        assert_eq!(ColorMode::Width.shift(), 24);
+        assert_eq!(quantize_xray_bucket(10.0, [10.0, 100.0]), 0);
+        assert_eq!(quantize_xray_bucket(100.0, [10.0, 100.0]), 15);
+        assert_eq!(quantize_xray_bucket(55.0, [10.0, 100.0]), 8);
+        assert_eq!(quantize_xray_bucket(42.0, [42.0, 42.0]), 7);
+        let stats = XRayStatistics {
+            speed_mm_s: [20.0, 200.0],
+            flow_mm3_s: [1.5, 14.0],
+            layer_time_s: [2.0, 12.0],
+            width_mm: [0.4, 0.45],
+        };
+        assert_eq!(stats.range(ColorMode::Role), None);
+        assert_eq!(stats.range(ColorMode::Speed), Some([20.0, 200.0]));
+        assert_eq!(stats.range(ColorMode::Flow), Some([1.5, 14.0]));
+        assert_eq!(stats.range(ColorMode::LayerTime), Some([2.0, 12.0]));
+        assert_eq!(stats.range(ColorMode::Width), Some([0.4, 0.45]));
     }
 }

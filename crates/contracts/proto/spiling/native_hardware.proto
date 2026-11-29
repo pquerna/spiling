@@ -71,6 +71,7 @@ message TopSurfacePolicy {
   bool monotonic = 1;
   bool one_wall_top = 2;
   IroningPolicy ironing = 3;
+  bool uniform_outer_sheen = 4;
 }
 message ScarfSeamDisabled {}
 message ScarfSmoothContours {
@@ -153,11 +154,15 @@ message SparseInfillPolicy {
     GridSparseInfill grid = 3;
     WebRoofSparseInfill web_roof = 4;
     GyroidSparseInfill gyroid = 5;
+    CrossHatchSparseInfill cross_hatch = 6;
+    LightningSparseInfill lightning = 7;
   }
 }
 message FineSparseInfill {}
 message GridSparseInfill {}
 message GyroidSparseInfill {}
+message CrossHatchSparseInfill {}
+message LightningSparseInfill {}
 message WebRoofSparseInfill {
   optional double roof_spacing_mm = 1;
   reserved 2;

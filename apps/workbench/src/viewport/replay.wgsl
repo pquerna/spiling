@@ -57,5 +57,10 @@ struct StartOutput {
 @fragment fn fs(input:Output)->@location(0) vec4<f32>{if camera.cut.x>0.0 && dot(camera.plane,vec4(input.world,1.0))>0.000001 {discard;} return select(vec4<f32>(input.color,1.0),camera.context,camera.context.w>0.0);}
 
 fn role_color(kind_bits:u32)->vec3<f32> {
-    return camera.roles[kind_bits&15u].rgb;
+    let shift=u32(camera.roles[0].w+0.5);
+    let kind=kind_bits&15u;
+    if shift!=0u && (kind==0u || kind==6u || kind==11u || kind==12u) {
+        return vec3(0.52,0.57,0.63);
+    }
+    return camera.roles[(kind_bits>>shift)&15u].rgb;
 }

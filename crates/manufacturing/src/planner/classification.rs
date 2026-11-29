@@ -1185,6 +1185,8 @@ impl ClassifiedRegions {
             layer.recipe.sparse_infill,
             SparseInfillPolicy::Grid
                 | SparseInfillPolicy::Gyroid
+                | SparseInfillPolicy::CrossHatch
+                | SparseInfillPolicy::Lightning
                 | SparseInfillPolicy::WebRoof { .. }
         ) {
             return Ok(region::OrdinaryHatchPhase::Centered);
@@ -1824,6 +1826,8 @@ impl ClassifiedRegions {
             layer.recipe.sparse_infill,
             SparseInfillPolicy::Grid
                 | SparseInfillPolicy::Gyroid
+                | SparseInfillPolicy::CrossHatch
+                | SparseInfillPolicy::Lightning
                 | SparseInfillPolicy::WebRoof { .. }
         ) && self.interiors.iter().any(|interior| {
             interior.coverage.fraction > 0.0

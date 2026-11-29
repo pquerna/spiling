@@ -598,7 +598,11 @@ fn cache_lower_edges(
 fn on_sparse_axis(path: &DepositionPath, recipe: &PlanarPrintRecipe, course: u32) -> bool {
     if matches!(
         recipe.sparse_infill,
-        SparseInfillPolicy::Grid | SparseInfillPolicy::Gyroid | SparseInfillPolicy::WebRoof { .. }
+        SparseInfillPolicy::Grid
+            | SparseInfillPolicy::Gyroid
+            | SparseInfillPolicy::CrossHatch
+            | SparseInfillPolicy::Lightning
+            | SparseInfillPolicy::WebRoof { .. }
     ) {
         return true;
     }

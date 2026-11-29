@@ -43,6 +43,8 @@ pub(super) fn fields(ui: &mut egui::Ui, intent: &mut ManufacturingIntent) {
         SparseInfillPolicy::Fine => "Rectilinear",
         SparseInfillPolicy::Grid => "Grid",
         SparseInfillPolicy::Gyroid => "Gyroid",
+        SparseInfillPolicy::CrossHatch => "CrossHatch",
+        SparseInfillPolicy::Lightning => "Lightning",
         SparseInfillPolicy::WebRoof { .. } => "Cathedral",
         SparseInfillPolicy::CombineEligible { .. } => "Rectilinear · combined",
     };
@@ -53,12 +55,27 @@ pub(super) fn fields(ui: &mut egui::Ui, intent: &mut ManufacturingIntent) {
                 SparseInfillPolicy::Grid => 1,
                 SparseInfillPolicy::WebRoof { .. } => 2,
                 SparseInfillPolicy::Gyroid => 3,
+                SparseInfillPolicy::CrossHatch => 4,
+                SparseInfillPolicy::Lightning => 5,
                 _ => 0,
             };
             let original = pattern;
             egui::ComboBox::from_id_salt("infill-pattern")
-                .selected_text(["Rectilinear", "Grid", "Cathedral", "Gyroid"][pattern])
+                .selected_text(
+                    [
+                        "Rectilinear",
+                        "Grid",
+                        "Cathedral",
+                        "Gyroid",
+                        "CrossHatch",
+                        "Lightning",
+                    ][pattern],
+                )
                 .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut pattern, 4, "CrossHatch")
+                        .on_hover_text("Non-crossing diagonal infill alternating 45° / 135° across courses with quarter-pitch Z stagger.");
+                    ui.selectable_value(&mut pattern, 5, "Lightning")
+                        .on_hover_text("Roof-localized non-crossing sparse support grown inward from walls beneath top skins; deep cores remain hollow.");
                     ui.selectable_value(&mut pattern, 0, "Rectilinear");
                     ui.selectable_value(&mut pattern, 1, "Grid")
                         .on_hover_text("Two perpendicular line families in every fine interval. Single tool; process regions and finishes are currently excluded.");
@@ -72,6 +89,8 @@ pub(super) fn fields(ui: &mut egui::Ui, intent: &mut ManufacturingIntent) {
                     1 => SparseInfillPolicy::Grid,
                     2 => SparseInfillPolicy::web_roof(),
                     3 => SparseInfillPolicy::Gyroid,
+                    4 => SparseInfillPolicy::CrossHatch,
+                    5 => SparseInfillPolicy::Lightning,
                     _ => SparseInfillPolicy::Fine,
                 });
             }
@@ -162,6 +181,8 @@ pub(super) fn fields(ui: &mut egui::Ui, intent: &mut ManufacturingIntent) {
                         intent.recipe.sparse_infill,
                         SparseInfillPolicy::Grid
                             | SparseInfillPolicy::Gyroid
+                            | SparseInfillPolicy::CrossHatch
+                            | SparseInfillPolicy::Lightning
                             | SparseInfillPolicy::WebRoof { .. }
                     ) {
                         "Solid / bottom hatch"

@@ -1400,6 +1400,12 @@ pub enum SparseInfillPolicy {
     /// Periodic Gyroid contours at each physical printing height. Fraction sets
     /// nominal volumetric pitch; clipped roads retain their actual dose.
     Gyroid,
+    /// Non-crossing parallel diagonal infill alternating 45° / 135° across
+    /// courses with a quarter-pitch Z stagger. Zero same-layer nozzle crossings.
+    CrossHatch,
+    /// Roof-localized non-crossing sparse support grown beneath top skins;
+    /// deep open cores remain empty for minimal print time and material.
+    Lightning,
     /// Cathedral: lattice rooms printed as closed cell loops (two bonded beads
     /// per shared wall) with roof teeth grown from the walls under each roof.
     /// Density sets the room pitch; roof support adds material where needed.
@@ -1592,6 +1598,9 @@ pub struct TopSurfacePolicy {
     /// Optional 45° nozzle-ironing pass over exposed top surfaces; null disables.
     #[serde(deserialize_with = "required_option")]
     pub ironing: Option<IroningPolicy>,
+    /// Cap exposed outer-wall speed above layer 0 to the part's lower-quintile
+    /// cooled outer-wall speed so gloss/sheen stays uniform across stepped layers.
+    pub uniform_outer_sheen: bool,
 }
 impl TopSurfacePolicy {
     pub fn validate(&self) -> Result<(), ManufacturingError> {
@@ -2296,11 +2305,12 @@ impl ManufacturingIntent {
                 || r.brim.is_some()
                 || r.top_surface.one_wall_top
                 || r.top_surface.ironing.is_some()
+                || r.top_surface.uniform_outer_sheen
                 || !matches!(r.scarf_seam, ScarfSeamPolicy::Disabled)
                 || !r.compensation.is_identity())
         {
             return Err(invalid(
-                "role speeds, role accelerations, first-layer height, cooling slowdown, skirt, brim, one-wall top, ironing, scarf seams and dimensional compensation currently require a single-tool workflow",
+                "role speeds, role accelerations, first-layer height, cooling slowdown, skirt, brim, one-wall top, ironing, uniform outer sheen, scarf seams and dimensional compensation currently require a single-tool workflow",
             ));
         }
         if let JobWorkflow::FixedDualMarlin { job } = &p.workflow {
@@ -2308,6 +2318,8 @@ impl ManufacturingIntent {
                 r.sparse_infill,
                 SparseInfillPolicy::Grid
                     | SparseInfillPolicy::Gyroid
+                    | SparseInfillPolicy::CrossHatch
+                    | SparseInfillPolicy::Lightning
                     | SparseInfillPolicy::WebRoof { .. }
             ) {
                 return Err(invalid(
@@ -5280,12 +5292,15 @@ impl NormalizedPrintPlan {
                 if path.kind == DepositionKind::SparseFill
                     && matches!(
                         intent.recipe.sparse_infill,
-                        SparseInfillPolicy::Gyroid | SparseInfillPolicy::WebRoof { .. }
+                        SparseInfillPolicy::Gyroid
+                            | SparseInfillPolicy::CrossHatch
+                            | SparseInfillPolicy::Lightning
+                            | SparseInfillPolicy::WebRoof { .. }
                     )
                 {
                     if path.physical_z_mm != [layer.lower_z_mm, layer.z_mm] {
                         return Err(invalid(
-                            "Gyroid and Cathedral paths require fine physical intervals",
+                            "Gyroid, CrossHatch, Lightning and Cathedral paths require fine physical intervals",
                         ));
                     }
                     fixed_axis = None;

@@ -32,7 +32,7 @@ fn section(index:u32, facets:u32, width:f32, height:f32, elliptical:u32)->vec4<f
 )->Output {
     let delta=end.xy-start.xy;
     let sideways=vec2(-delta.y,delta.x)/max(length(delta),1e-20);
-    let facets=kind_bits>>4u;
+    let facets=(kind_bits>>4u)&255u;
     let elliptical=select(0u,1u,(kind_bits&15u)==8u);
     let color=role_color(kind_bits);
     let edge=vertex/12u; let slot=vertex%12u;
@@ -62,5 +62,6 @@ fn section(index:u32, facets:u32, width:f32, height:f32, elliptical:u32)->vec4<f
 }
 
 fn role_color(kind_bits:u32)->vec3<f32> {
-    return camera.roles[kind_bits&15u].rgb;
+    let shift=u32(camera.roles[0].w+0.5);
+    return camera.roles[(kind_bits>>shift)&15u].rgb;
 }

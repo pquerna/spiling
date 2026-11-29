@@ -300,6 +300,8 @@ where
                 && matches!(
                     recipe.sparse_infill,
                     spiling_contracts::manufacturing::SparseInfillPolicy::Gyroid
+                        | spiling_contracts::manufacturing::SparseInfillPolicy::CrossHatch
+                        | spiling_contracts::manufacturing::SparseInfillPolicy::Lightning
                         | spiling_contracts::manufacturing::SparseInfillPolicy::WebRoof { .. }
                 );
             let mut curved_gap = 0.0_f64;

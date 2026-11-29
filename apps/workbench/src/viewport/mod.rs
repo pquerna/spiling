@@ -1371,8 +1371,16 @@ impl Viewport {
                     [0.21, 0.29, 0.39, 0.14]
                 },
                 uniform: Uniform {
-                    roles: crate::replay::ROLES
-                        .map(|role| color_rgba(role.color(ui.visuals().dark_mode))),
+                    roles: {
+                        let mut palette = if view.color_mode == crate::replay::ColorMode::Role {
+                            crate::replay::ROLES
+                                .map(|role| color_rgba(role.color(ui.visuals().dark_mode)))
+                        } else {
+                            std::array::from_fn(|i| color_rgba(crate::replay::xray_ramp_color(i)))
+                        };
+                        palette[0][3] = view.color_mode.shift() as f32;
+                        palette
+                    },
                     source_color: color_rgba(tokens.source),
                     selection_color: color_rgba(tokens.accent),
                     matrix: matrix.as_mat4().to_cols_array_2d(),

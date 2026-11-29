@@ -352,13 +352,18 @@ pub fn parse(
                 "--priority",
             )?,
             Some("--infill") => {
-                let pattern = text(&mut args, "--infill rectilinear|grid|gyroid|cathedral")?;
+                let pattern = text(
+                    &mut args,
+                    "--infill cross-hatch|lightning|rectilinear|grid|gyroid|cathedral",
+                )?;
                 let policy = match pattern.as_str() {
+                    "cross-hatch" | "cross_hatch" => SparseInfillPolicy::CrossHatch,
+                    "lightning" => SparseInfillPolicy::Lightning,
                     "rectilinear" => SparseInfillPolicy::Fine,
                     "grid" => SparseInfillPolicy::Grid,
                     "gyroid" => SparseInfillPolicy::Gyroid,
                     "cathedral" => SparseInfillPolicy::web_roof(),
-                    _ => return Err(format!("unknown --infill {pattern:?}; choose rectilinear, grid, gyroid or cathedral").into()),
+                    _ => return Err(format!("unknown --infill {pattern:?}; choose cross-hatch, lightning, rectilinear, grid, gyroid or cathedral").into()),
                 };
                 operations.push(Operation::Infill(Some(policy), None));
             }

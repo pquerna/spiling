@@ -12,6 +12,7 @@ use spiling_contracts::manufacturing::*;
 use std::sync::atomic::AtomicBool;
 
 mod convolution;
+pub(crate) mod cross_hatch;
 mod gyroid;
 mod hatch;
 #[cfg(test)]
@@ -605,6 +606,11 @@ enum HatchWork<'a> {
         fraction: f64,
         layer: HatchLayer<'a>,
     },
+    CrossHatch {
+        fill: &'a MultiPolygon<f64>,
+        fraction: f64,
+        layer: HatchLayer<'a>,
+    },
 }
 
 impl<'a> HatchBatch<'a> {
@@ -650,6 +656,22 @@ impl<'a> HatchBatch<'a> {
         {
             return self.job(
                 HatchWork::Gyroid {
+                    fill,
+                    fraction,
+                    layer,
+                },
+                owner,
+                false,
+            );
+        }
+        if kind == DepositionKind::SparseFill
+            && matches!(
+                layer.recipe.sparse_infill,
+                SparseInfillPolicy::CrossHatch | SparseInfillPolicy::Lightning
+            )
+        {
+            return self.job(
+                HatchWork::CrossHatch {
                     fill,
                     fraction,
                     layer,
@@ -810,6 +832,11 @@ impl<'a> HatchBatch<'a> {
                     fraction,
                     layer,
                 } => gyroid::hatch(fill, fraction, &layer, paths, segments, cancel)?,
+                HatchWork::CrossHatch {
+                    fill,
+                    fraction,
+                    layer,
+                } => cross_hatch::hatch(fill, fraction, &layer, paths, segments, cancel)?,
             }
             if job.ordinary_regional && paths.len() == begin {
                 ordinary_complete = false;

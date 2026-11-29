@@ -5785,6 +5785,7 @@ fn monotonic_top_skin_and_ironing_are_scheduled_and_verified_independently() {
             speed_mm_s: 20.0,
             spacing_mm: 0.15,
         }),
+        uniform_outer_sheen: false,
     };
     let cancel = AtomicBool::new(false);
     let top_row = |y: f64, x0: f64, x1: f64| DepositionPath {

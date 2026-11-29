@@ -29,6 +29,7 @@ mod cost;
 mod expected;
 mod grid;
 mod gyroid;
+mod infill;
 mod joins;
 mod lifecycle;
 pub(crate) mod package;
@@ -1011,6 +1012,7 @@ fn verify_reader(
     // The declared cooling decision of the layer being replayed, and the
     // speed report: layers slowed for cooling and flow-limited segments.
     let mut cooling: Option<(u32, speeds::LayerCooling)> = None;
+    let outer_sheen_cap = speeds::uniform_outer_wall_cap_mm_s(intent, plan)?;
     let mut cooling_slowed_layers = 0u32;
     let mut minimum_cooling_scale = 1.0f64;
     let mut flow_limited_segments = 0u32;
@@ -1761,8 +1763,15 @@ fn verify_reader(
                     if limited {
                         flow_limited_segments = count_event(flow_limited_segments)?;
                     }
-                    process_speed =
+                    let cooled =
                         layer_cooling.speed_mm_s(unslowed, recipe.process.minimum_print_speed_mm_s);
+                    process_speed = speeds::apply_outer_sheen_cap(
+                        cooled,
+                        deposition_kind,
+                        association.exposed,
+                        layer_index,
+                        outer_sheen_cap,
+                    );
                 }
                 let volume_per_mm = association.map_or(0.0, |association| {
                     let height = association.physical_z[1] - association.physical_z[0];
@@ -1812,7 +1821,10 @@ fn verify_reader(
                     ) && !(deposition_kind == DepositionKind::SparseFill
                         && matches!(
                             recipe.sparse_infill,
-                            SparseInfillPolicy::Gyroid | SparseInfillPolicy::WebRoof { .. }
+                            SparseInfillPolicy::Gyroid
+                                | SparseInfillPolicy::CrossHatch
+                                | SparseInfillPolicy::Lightning
+                                | SparseInfillPolicy::WebRoof { .. }
                         ))
                     {
                         let policy = if deposition_kind == DepositionKind::TopSkin {
@@ -2216,6 +2228,10 @@ fn verify_reader(
                 (
                     "gyroid",
                     Box::new(|work, anchors| gyroid::verify(plan, recipe, work, anchors, cancel)),
+                ),
+                (
+                    "non_crossing_infill",
+                    Box::new(|work, _| infill::verify(plan, recipe, work, cancel)),
                 ),
                 (
                     "cathedral",
