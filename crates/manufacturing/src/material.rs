@@ -512,6 +512,15 @@ pub fn create_requested_intent_for_plate(
     ) -> Result<spiling_contracts::library::FilamentDefinition, ManufacturingError>,
 ) -> Result<ManufacturingIntent, ManufacturingError> {
     request.validate()?;
+    if !matches!(
+        hardware.setup.printer.workflow,
+        JobWorkflow::CompleteMarlin { .. }
+    ) {
+        return Err(ManufacturingError::new(
+            ManufacturingErrorCode::UnsupportedCapability,
+            "one-step default intent requires a single-extruder CompleteMarlin hardware setup",
+        ));
+    }
     let resolve_choice = |choice: &DefaultMaterialChoice| match choice {
         DefaultMaterialChoice::Generic { polymer_family } => {
             generic_selection(&hardware.setup, polymer_family)
@@ -1072,6 +1081,17 @@ mod creation_tests {
                             );
                             continue;
                         }
+                        if matches!(family, "PA-CF" | "PETG-CF")
+                            && !setup.id.starts_with("bambulab.x1")
+                        {
+                            let err = result.unwrap_err();
+                            assert!(
+                                err.message.contains("abrasion-resistant nozzle"),
+                                "expected abrasion-resistant nozzle refusal for {family} on {}, got {err:?}",
+                                setup.id
+                            );
+                            continue;
+                        }
                         let intent = result.unwrap();
                         intent.validate().unwrap();
                         created += 1;
@@ -1094,8 +1114,8 @@ mod creation_tests {
                 }
             }
         }
-        // MK4S, six Bambu, Ender-3 V3 SE, generic Klipper/Marlin, the Marlin reference.
-        assert_eq!(created, 11 * 5 * 3 * 2);
+        // 11 single-tool setups: 9 brass-nozzle (9 non-abrasive families) + 2 hardened X1C/X1E (all 11 families).
+        assert_eq!(created, (9 * 9 + 2 * 11) * 3 * 2);
     }
     #[test]
     fn project_filaments_choose_their_nozzle_profile_or_explain_why_not() {

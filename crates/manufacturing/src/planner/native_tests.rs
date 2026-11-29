@@ -6136,6 +6136,61 @@ fn zero_gap_dissimilar_ams_flush_into_infill_and_model_resting_trees_verify_inde
         flush_with <= flush_without + 1e-6,
         "flush-into-infill/support ({flush_with:.2} mm) must not exceed full chute flush ({flush_without:.2} mm)"
     );
+    // 5. CrossHatch straight diagonal ribs on vertical box layers must NOT emit
+    //    spurious interior overhang demands.
+    for layer in bundle
+        .bundle
+        .plan
+        .layers
+        .iter()
+        .filter(|l| l.index >= 10 && l.index <= 39)
+    {
+        assert!(
+            layer.region_coverage.unsupported_overhang_mm <= 1e-6,
+            "CrossHatch interior layer {} emitted spurious unsupported_overhang_mm = {}",
+            layer.index,
+            layer.region_coverage.unsupported_overhang_mm
+        );
+    }
+    // 6. On AMS switch layers with flush_into_infill/support enabled, absorbing
+    //    SparseFill/Support paths of slot 0 must be scheduled BEFORE exposed
+    //    outer walls of slot 0 so transition pigment never bleeds onto outer walls.
+    let mut verified_switch_order = false;
+    for layer in &bundle.bundle.plan.layers {
+        let has_iface = layer
+            .paths
+            .iter()
+            .any(|p| p.kind == DepositionKind::SupportInterface);
+        if !has_iface {
+            continue;
+        }
+        let last_absorber = layer
+            .paths
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| matches!(p.kind, DepositionKind::SparseFill | DepositionKind::Support))
+            .map(|(i, _)| i)
+            .max();
+        let first_outer_wall = layer
+            .paths
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.kind == DepositionKind::Perimeter && p.exposed)
+            .map(|(i, _)| i)
+            .min();
+        if let (Some(abs_idx), Some(wall_idx)) = (last_absorber, first_outer_wall) {
+            assert!(
+                abs_idx < wall_idx,
+                "AMS switch layer {} scheduled outer wall ({wall_idx}) before absorbing infill/support ({abs_idx})",
+                layer.index
+            );
+            verified_switch_order = true;
+        }
+    }
+    assert!(
+        verified_switch_order,
+        "expected at least one AMS switch layer with both absorbing infill/support and outer walls"
+    );
 }
 
 #[test]

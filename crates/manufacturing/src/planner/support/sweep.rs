@@ -1114,9 +1114,7 @@ impl Sweep<'_> {
                         layers[l].z_mm > TREE_MIN_HEIGHT_MM
                             && channels[0].seeds[l].as_ref().is_some_and(|seed| {
                                 seed.any_cell(|c, r| {
-                                    let p = cells.centre(c, r);
-                                    guide.reach(l, p) >= params.tip
-                                        || (guide.shadowed(l, p) && guide.free(l, p) >= params.tip)
+                                    guide.reach(l, cells.centre(c, r)) >= params.tip
                                 })
                             })
                     });
@@ -1314,9 +1312,7 @@ impl Sweep<'_> {
                                 // Only cells whose branches reach the bed leave the
                                 // column: the rest still lands on the part.
                                 let component = raster.select(&component, |c, r| {
-                                    let p = cells.centre(c, r);
-                                    guide.reach(l, p) >= params.tip
-                                        || (guide.shadowed(l, p) && guide.free(l, p) >= params.tip)
+                                    guide.reach(l, cells.centre(c, r)) >= params.tip
                                 })?;
                                 if component.is_empty() {
                                     continue;
@@ -2726,17 +2722,15 @@ fn prefers_tree(
     l: usize,
 ) -> Result<bool, ManufacturingError> {
     let cells = &raster.frame;
-    let (mut over, mut reaching, mut shadowed_free, mut total) = (0usize, 0usize, 0usize, 0usize);
+    let (mut over, mut reaching, mut total) = (0usize, 0usize, 0usize);
     component.for_each_cell(|c, r| {
         let p = cells.centre(c, r);
         total += 1;
-        let is_shadowed = guide.shadowed(l, p);
-        over += usize::from(is_shadowed);
+        over += usize::from(guide.shadowed(l, p));
         reaching += usize::from(guide.reach(l, p) >= params.tip);
-        shadowed_free += usize::from(is_shadowed && guide.free(l, p) >= params.tip);
     });
     let _ = over;
-    if total == 0 || (10 * reaching < 7 * total && 10 * shadowed_free < 7 * total) {
+    if total == 0 || 10 * reaching < 7 * total {
         return Ok(false);
     }
     let inner = raster.erode(component, cells.cell())?.count();

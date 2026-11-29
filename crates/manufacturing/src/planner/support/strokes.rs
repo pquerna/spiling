@@ -300,9 +300,13 @@ where
                 && matches!(
                     recipe.sparse_infill,
                     spiling_contracts::manufacturing::SparseInfillPolicy::Gyroid
-                        | spiling_contracts::manufacturing::SparseInfillPolicy::CrossHatch
-                        | spiling_contracts::manufacturing::SparseInfillPolicy::Lightning
                         | spiling_contracts::manufacturing::SparseInfillPolicy::WebRoof { .. }
+                );
+            let straight_diagonal_fill = path.kind == DepositionKind::SparseFill
+                && matches!(
+                    recipe.sparse_infill,
+                    spiling_contracts::manufacturing::SparseInfillPolicy::CrossHatch
+                        | spiling_contracts::manufacturing::SparseInfillPolicy::Lightning
                 );
             let mut curved_gap = 0.0_f64;
             for (first, last, width_mm) in StrokeRuns::for_path(path)? {
@@ -394,8 +398,20 @@ where
                         // explicitly constructed Bridge uses bridge process here;
                         // ordinary contact-supported rows stay ordinary.
                         GapKind::Contact => bridge |= path.kind == DepositionKind::Bridge,
-                        GapKind::Bridge => bridge = true,
+                        GapKind::Bridge => {
+                            // Straight diagonal sparse infill (`CrossHatch`/`Lightning`)
+                            // spans perpendicular lower ribs within the bridge limit as
+                            // ordinary `SparseFill` (admitted directly by verifier::supports).
+                            if !straight_diagonal_fill {
+                                bridge = true;
+                            }
+                        }
                         GapKind::Demand => {
+                            if straight_diagonal_fill
+                                && span <= MAX_SPARSE_UNSUPPORTED_RUN_WIDTHS * width_mm
+                            {
+                                continue;
+                            }
                             demand = true;
                             unanchored = true;
                             result.worst_unanchored_mm = result.worst_unanchored_mm.max(span);

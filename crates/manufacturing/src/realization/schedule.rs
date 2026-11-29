@@ -320,9 +320,62 @@ fn attachment_dependencies(
         }
         explicit => explicit,
     };
+    let bambu_ams = match &intent.printer.workflow {
+        JobWorkflow::CompleteMarlin { job } => job.bambu_ams(),
+        _ => None,
+    };
     let margin = intent.recipe.bead_width_mm * 2.0;
     let mut base = 0;
+    let mut prev_layer_slots: u16 = 0;
     for layer in &plan.layers {
+        // When AMS flush-into-infill or flush-into-support is enabled, any layer
+        // that switches slots must print absorbing interior infill/support paths
+        // BEFORE exposed outer walls of the same slot so transition pigment never
+        // bleeds onto visible outer walls.
+        if !routed
+            && let Some(ams) = bambu_ams
+            && (ams.flush_into_infill || ams.flush_into_support)
+        {
+            let mut layer_slots: u16 = 0;
+            for path in &layer.paths {
+                let slot = ams.slot_for_kind(path.kind);
+                if slot < 16 {
+                    layer_slots |= 1u16 << slot;
+                }
+            }
+            let has_potential_switch = layer_slots.count_ones() > 1
+                || (prev_layer_slots != 0 && prev_layer_slots != layer_slots);
+            if has_potential_switch {
+                for slot in 0..ams.slots.len() {
+                    let slot_u8 = slot as u8;
+                    let absorbers: Vec<u32> = layer
+                        .paths
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| {
+                            ams.slot_for_kind(p.kind) == slot_u8
+                                && ((ams.flush_into_infill && p.kind == DepositionKind::SparseFill)
+                                    || (ams.flush_into_support
+                                        && p.kind == DepositionKind::Support))
+                        })
+                        .map(|(i, _)| (base + i) as u32)
+                        .collect();
+                    if !absorbers.is_empty() {
+                        for (idx, path) in layer.paths.iter().enumerate() {
+                            if path.owner == Some(DepositionOwner::Wall)
+                                && path.exposed
+                                && ams.slot_for_kind(path.kind) == slot_u8
+                            {
+                                graph[base + idx].extend_from_slice(&absorbers);
+                            }
+                        }
+                    }
+                }
+            }
+            if layer_slots != 0 {
+                prev_layer_slots = layer_slots;
+            }
+        }
         if !routed {
             let mut outers: Vec<(usize, [f64; 4])> = Vec::new();
             let mut inners: Vec<(usize, [f64; 4], f64)> = Vec::new();
