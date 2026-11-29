@@ -5233,6 +5233,7 @@ fn an_unanchored_wall_is_carried_by_support_never_split() {
                     arcs: Vec::new(),
                     exposed: false,
                     connectors: Vec::new(),
+                    overhangs: Vec::new(),
                 }];
                 layer
             })

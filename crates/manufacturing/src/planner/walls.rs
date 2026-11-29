@@ -1001,6 +1001,7 @@ fn assemble(
                     .iter()
                     .all(|c| c.ordinal == 0),
                 connectors: Vec::new(),
+                overhangs: Vec::new(),
             };
             let original = fitting::OriginalPath {
                 edges,

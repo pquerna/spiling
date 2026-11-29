@@ -225,8 +225,23 @@ fn lower_arcs(
                 continue;
             };
             let points = &path.points_mm;
+            let overhangs = &path.overhangs;
+            let band_at = |edge_idx: usize| -> u8 {
+                if overhangs.is_empty() {
+                    return 0;
+                }
+                let target = edge_idx as u32;
+                overhangs
+                    .iter()
+                    .find(|r| r.first <= target && target < r.last)
+                    .map_or(0, |r| r.band)
+            };
             path.arcs.retain(|run| {
                 let (first, last) = (run.first as usize, run.last as usize);
+                let first_band = band_at(first);
+                if (first + 1..last).any(|i| band_at(i) != first_band) {
+                    return false;
+                }
                 let radius = run.radius_mm(points);
                 let sweep: f64 = (first..last)
                     .map(|i| run.step_radians(points[i], points[i + 1]))
@@ -600,16 +615,26 @@ pub(crate) fn stream(
                         active_accel = Some(role_accel);
                     }
                 }
-                // Role speed, then the flow ceiling per edge width, then the
-                // layer's cooling scale ([`speeds`]).
+                // Role speed, overhang slowdown, then the flow ceiling per
+                // edge width, then the layer's cooling scale ([`speeds`]).
                 let base =
                     speeds::base_speed_mm_s(recipe, &process, role, path.exposed, layer.index)
                         .min(intent.printer.max_print_feed_mm_s);
                 let flow = speeds::flow_factor(&process, path.kind, layer.index);
                 let height = path.height_mm();
-                let edge_speed = |width: f64| {
+                let edge_speed = |width: f64, band: u8| {
+                    let edge_base = if routed.is_some() {
+                        base
+                    } else {
+                        speeds::overhang_edge_speed_mm_s(
+                            base,
+                            recipe.priority,
+                            band,
+                            recipe.process.minimum_print_speed_mm_s,
+                        )
+                    };
                     let (unslowed, _) = speeds::flow_limited_speed_mm_s(
-                        base,
+                        edge_base,
                         width,
                         height,
                         flow,
@@ -631,6 +656,22 @@ pub(crate) fn stream(
                     if index < resume {
                         continue;
                     }
+                    let band = if routed.is_some() {
+                        0
+                    } else {
+                        path.overhang_band(index)
+                    };
+                    let edge_pwm = speeds::edge_fan_pwm(
+                        process.policy,
+                        role,
+                        layer.index,
+                        cooling.fan_blend,
+                        band,
+                    );
+                    if fan != Some(edge_pwm) {
+                        emit(Event::Fan(edge_pwm))?;
+                        fan = Some(edge_pwm);
+                    }
                     if let Some(run) = runs.next_if(|run| run.first as usize == index) {
                         let last = run.last as usize;
                         let (center, arc) = commanded_arc(&path.points_mm, run)?;
@@ -646,7 +687,7 @@ pub(crate) fn stream(
                             center,
                             run.clockwise,
                             extrusion,
-                            edge_speed(edge.width_mm),
+                            edge_speed(edge.width_mm, band),
                         ))?;
                         resume = last;
                         continue;
@@ -686,7 +727,7 @@ pub(crate) fn stream(
                     emit(Event::Deposit(
                         edge.points_mm[1],
                         extrusion,
-                        edge_speed(edge.width_mm),
+                        edge_speed(edge.width_mm, band),
                     ))?;
                 }
                 position = path.points_mm.last().copied();

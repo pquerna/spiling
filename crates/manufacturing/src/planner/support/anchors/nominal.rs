@@ -595,6 +595,7 @@ mod tests {
                     arcs: Vec::new(),
                     exposed: false,
                     connectors: Vec::new(),
+                    overhangs: Vec::new(),
                 }
             })
             .collect()
@@ -807,6 +808,7 @@ mod tests {
                 arcs: Vec::new(),
                 exposed: false,
                 connectors: Vec::new(),
+                overhangs: Vec::new(),
             })
             .collect::<Vec<_>>();
         let metadata = (paths.len() * size_of::<NominalPath<'_>>()
@@ -919,6 +921,7 @@ mod tests {
                             arcs: Vec::new(),
                             exposed: false,
                             connectors: Vec::new(),
+                            overhangs: Vec::new(),
                         }
                     })
                     .collect::<Vec<_>>()
@@ -1130,6 +1133,7 @@ mod tests {
                 arcs: Vec::new(),
                 exposed: false,
                 connectors: Vec::new(),
+                overhangs: Vec::new(),
             });
         }
         // A second dense band shifted in X to create an interior gap between X=20 and X=25.
@@ -1145,6 +1149,7 @@ mod tests {
                 arcs: Vec::new(),
                 exposed: false,
                 connectors: Vec::new(),
+                overhangs: Vec::new(),
             });
         }
         let contacts = [DepositionPath {
@@ -1157,6 +1162,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         }];
         let mut scalar = AnchorWorkspace::default();
         let mut screened = AnchorWorkspace::default();

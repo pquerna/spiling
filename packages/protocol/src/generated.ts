@@ -402,7 +402,13 @@ exposed?: boolean,
  * and keeps its role's geometry rules; a connector keeps only the
  * generic ones and its own (see [`DepositionPath::validate_connectors`]).
  */
-connectors?: Array<ConnectorRun>, };
+connectors?: Array<ConnectorRun>,
+/**
+ * Runs of edges (`first..last`) on a Wall-owned path whose bead cross-section
+ * overhangs the previous layer's material, driving graduated overhang speed
+ * slowdown, overhang cooling fan boost, and inner-first wall precedence.
+ */
+overhangs?: Array<OverhangRun>, };
 
 export type DiaphragmPolygonMm = { outer: Array<[number, number]>, holes: Array<Array<[number, number]>>, };
 
@@ -1043,6 +1049,8 @@ export type OpticalView = "normal_to_patch";
 export type OpticalVisit = { index: number, assessment: OpticalAssessment, };
 
 export type OutputDialect = "cartesian_absolute_gcode_v1" | "marlin2_single_extruder_gcode_v1" | "marlin2_fixed_dual_gcode_v1" | "prusa_marlin_single_extruder_gcode_v1" | "klipper_single_extruder_gcode_v1" | "bambu_lab_gcode3mf_v1";
+
+export type OverhangRun = { first: number, last: number, band: number, };
 
 export type OwnedAccessory = { id: string, nickname: string, definition: AccessoryDefinition, installed_machine: string | null, };
 

@@ -1948,6 +1948,7 @@ fn emit(
         points_mm: road,
         arcs: Vec::new(),
         connectors: Vec::new(),
+        overhangs: Vec::new(),
         owner: Some(DepositionOwner::Regional { region_index }),
         exposed: false,
     });
@@ -2532,6 +2533,7 @@ mod tests {
             points_mm: points.iter().map(|p| [p[0], p[1], z]).collect(),
             arcs: Vec::new(),
             connectors: Vec::new(),
+            overhangs: Vec::new(),
             owner: None,
             exposed: false,
         }

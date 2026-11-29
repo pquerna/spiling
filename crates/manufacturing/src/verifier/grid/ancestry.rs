@@ -1408,6 +1408,7 @@ mod tests {
                     exposed: false,
                     arcs: Vec::new(),
                     connectors: Vec::new(),
+                    overhangs: Vec::new(),
                 });
             }
             layers.push(layer);

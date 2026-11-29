@@ -287,6 +287,7 @@ pub(super) fn fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
                         arcs: Vec::new(),
                         exposed: false,
                         connectors: Vec::new(),
+                        overhangs: Vec::new(),
                     },
                     DepositionPath {
                         material_domain: None,
@@ -298,6 +299,7 @@ pub(super) fn fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
                         arcs: Vec::new(),
                         exposed: false,
                         connectors: Vec::new(),
+                        overhangs: Vec::new(),
                     },
                 ],
             },
@@ -320,6 +322,7 @@ pub(super) fn fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
                     arcs: Vec::new(),
                     exposed: false,
                     connectors: Vec::new(),
+                    overhangs: Vec::new(),
                 }],
             },
         ],
@@ -391,6 +394,7 @@ fn road_connection_preserves_orthogonal_sparse_bridge_anchors_and_role() {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         plan.layers[0].paths = vec![
             row(
@@ -699,6 +703,7 @@ fn diagonal_numeric_golden_measures_euclidean_length() {
         arcs: Vec::new(),
         exposed: false,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     }];
     refresh_volumes(&intent, &mut plan);
     let program = "G21\nG90\nM82\nG92 E0\nM106 S0\nG0 X1 Y1 Z1 F1200\nG1 X4 Y5 Z1 E1.25 F600\nG1 X4 Y1 Z1 E2.25 F600\nG1 X1 Y1 Z1 E3 F600\n";
@@ -883,6 +888,7 @@ fn zero_length_after_serialization_is_not_positive_deposition() {
         arcs: Vec::new(),
         exposed: false,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     }];
     refresh_volumes(&intent, &mut plan);
     let program =
@@ -934,6 +940,7 @@ fn variable_width_wall_bridge_keeps_rotated_edge_associations_and_bridge_process
         arcs: Vec::new(),
         exposed: false,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     });
     intent.recipe.seam_policy = SeamPolicy::PreferredBuildDirection { xy: [1.0, 0.0] };
     intent.recipe.process.first_layer_flow_factor = 1.1;
@@ -989,6 +996,7 @@ fn minimum_deposition_length_is_the_decoded_xyz6_segment_not_the_raw_edge() {
         arcs: Vec::new(),
         exposed: false,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     });
     let length = distance(
         plan.layers[0].paths[0].points_mm[0],
@@ -1023,6 +1031,7 @@ fn decoded_width_cannot_borrow_the_nominal_width_association() {
         arcs: Vec::new(),
         exposed: false,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     });
     // The nominal 0.45 mm stroke needs E0.007770; E0.008160 inverts to about
     // 0.47 mm, far beyond what E rounding could represent.
@@ -1055,6 +1064,7 @@ fn wall_gradient_checks_widths_across_the_closed_seam() {
         arcs: Vec::new(),
         exposed: false,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     });
     // Both stored interior transitions are below 0.20/mm; only last→first
     // violates it. Emission matching the same bad plan is not independent proof.
@@ -1149,6 +1159,7 @@ fn packed_sink_retains_all_motion_beyond_the_retired_preview_ceiling() {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         220_000
     ];
@@ -1193,6 +1204,7 @@ fn hop_expansion_over_one_hundred_thousand_travels_keeps_exact_replay() {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         40_000
     ];
@@ -1242,6 +1254,7 @@ fn worst_case_hop_estimate_does_not_refuse_a_small_actual_stream() {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         100_000
     ];
@@ -1829,6 +1842,7 @@ fn process_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         },
         DepositionPath {
             material_domain: None,
@@ -1840,6 +1854,7 @@ fn process_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         },
         DepositionPath {
             material_domain: None,
@@ -1851,6 +1866,7 @@ fn process_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         },
     ];
     plan.layers[0].region_coverage.support_area_mm2 = 4.0;
@@ -1867,6 +1883,7 @@ fn process_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
         arcs: Vec::new(),
         exposed: false,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     }];
     refresh_volumes(&intent, &mut plan);
     crate::realization::canonicalize(&mut plan, &intent, &AtomicBool::new(false)).unwrap();
@@ -2168,6 +2185,7 @@ fn preferred_seam_ties_follow_the_previous_actual_contour_endpoint() {
         arcs: Vec::new(),
         exposed: false,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     });
     refresh_volumes(&intent, &mut plan);
     let cancel = AtomicBool::new(false);
@@ -2292,6 +2310,7 @@ fn nearest_seam_and_open_direction_are_useful_and_deterministic() {
         arcs: Vec::new(),
         exposed: false,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     });
     plan.layers[0].paths[1].points_mm = vec![[20.0, 2.0, 1.0], [2.0, 2.0, 1.0]];
     refresh_volumes(&intent, &mut plan);
@@ -2785,6 +2804,7 @@ fn coarse_sparse_dimensions_are_verified_and_packed() {
         arcs: Vec::new(),
         exposed: false,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     };
     plan.layers[0].lower_z_mm = 0.0;
     plan.layers[0].z_mm = 0.1;
@@ -3036,6 +3056,7 @@ fn deferred_sparse_bonds_cover_every_fine_interval_but_never_support_earlier_wal
                 arcs: Vec::new(),
                 exposed: false,
                 connectors: Vec::new(),
+                overhangs: Vec::new(),
             }];
             layer
         })
@@ -3053,6 +3074,7 @@ fn deferred_sparse_bonds_cover_every_fine_interval_but_never_support_earlier_wal
         arcs: Vec::new(),
         exposed: false,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     });
     plan.sparse_bands = vec![SparseBandDecision {
         landing_aligned: false,
@@ -3227,6 +3249,7 @@ fn emitted_top_skin_touching_fractional_separator_boundary_is_not_longitudinal_o
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         }];
     }
     // The lower separator anchor is actual earlier deposition, not a future
@@ -3241,6 +3264,7 @@ fn emitted_top_skin_touching_fractional_separator_boundary_is_not_longitudinal_o
         arcs: Vec::new(),
         exposed: false,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     });
     plan.layers[0].paths.push(DepositionPath {
         material_domain: None,
@@ -3252,6 +3276,7 @@ fn emitted_top_skin_touching_fractional_separator_boundary_is_not_longitudinal_o
         arcs: Vec::new(),
         exposed: false,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     });
     let fine = &mut plan.layers[1];
     fine.paths.extend([
@@ -3267,6 +3292,7 @@ fn emitted_top_skin_touching_fractional_separator_boundary_is_not_longitudinal_o
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         },
         DepositionPath {
             material_domain: None,
@@ -3278,6 +3304,7 @@ fn emitted_top_skin_touching_fractional_separator_boundary_is_not_longitudinal_o
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         },
         DepositionPath {
             material_domain: None,
@@ -3289,6 +3316,7 @@ fn emitted_top_skin_touching_fractional_separator_boundary_is_not_longitudinal_o
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         },
         DepositionPath {
             material_domain: None,
@@ -3300,6 +3328,7 @@ fn emitted_top_skin_touching_fractional_separator_boundary_is_not_longitudinal_o
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         },
     ]);
     fine.region_coverage.process_regions = [0.2, 0.4]
@@ -3476,6 +3505,7 @@ fn minimum_skin_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
         arcs: Vec::new(),
         exposed: false,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     }];
     layer.skin_command_fits = vec![SkinCommandFitDomain {
         region_index: 0,
@@ -3799,6 +3829,7 @@ fn mixed_skin_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         })
         .collect();
     let layer = &mut plan.layers[1];
@@ -3816,6 +3847,7 @@ fn mixed_skin_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
         arcs: Vec::new(),
         exposed: false,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     }];
     layer.region_coverage.wall_area_mm2 = 14.0;
     layer.region_coverage.bottom_skin_area_mm2 = 1.2;
@@ -5425,6 +5457,7 @@ fn wall_order_policy_enforces_inner_first_outer_first_and_inner_outer_inner_with
         arcs: Vec::new(),
         exposed,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     };
     // Three concentric wall loops around one island plus a nested hole wall pair.
     let base_paths = vec![
@@ -5473,4 +5506,76 @@ fn wall_order_policy_enforces_inner_first_outer_first_and_inner_outer_inner_with
             _ => unreachable!(),
         }
     }
+}
+
+#[test]
+fn overhang_walls_slow_down_boost_fan_verify_independently_and_force_inner_first() {
+    let (mut intent, mut plan) = fixture();
+    let cancel = AtomicBool::new(false);
+    intent.recipe.perimeter_count = 3;
+    intent.recipe.wall_order = WallOrderPolicy::InnerOuterInner;
+    intent.recipe.print_speed_mm_s = 100.0;
+    intent.recipe.process.fan_after_first_layers = 100;
+    intent.recipe.process.bridge_fan_pwm = 255;
+    intent.recipe.process.minimum_print_speed_mm_s = 10.0;
+    let rect_loop =
+        |lo: f64, hi: f64, z: f64, exposed: bool, overhangs: Vec<OverhangRun>| DepositionPath {
+            material_domain: None,
+            kind: DepositionKind::Perimeter,
+            owner: Some(DepositionOwner::Wall),
+            width: WidthProfile::Constant { width_mm: 1.0 },
+            physical_z_mm: [z - 1.0, z],
+            points_mm: vec![
+                [lo, lo, z],
+                [hi, lo, z],
+                [hi, hi, z],
+                [lo, hi, z],
+                [lo, lo, z],
+            ],
+            arcs: Vec::new(),
+            exposed,
+            connectors: Vec::new(),
+            overhangs,
+        };
+    plan.layers[0].paths = vec![rect_loop(1.0, 19.0, 1.0, true, Vec::new())];
+    // Layer 1 has an overhanging exposed outer wall (band 2 on edge 1, band 4 on edge 2) plus 2 inners.
+    let overhangs = vec![
+        OverhangRun {
+            first: 1,
+            last: 2,
+            band: 2,
+        },
+        OverhangRun {
+            first: 2,
+            last: 3,
+            band: 4,
+        },
+    ];
+    plan.layers[1].paths = vec![
+        rect_loop(1.0, 19.0, 2.0, true, overhangs),
+        rect_loop(2.0, 18.0, 2.0, false, Vec::new()),
+        rect_loop(3.0, 17.0, 2.0, false, Vec::new()),
+    ];
+
+    // Even under InnerOuterInner, the overhanging outer wall (band >= 2) must print AFTER BOTH inners.
+    refresh_volumes(&intent, &mut plan);
+    crate::realization::canonicalize(&mut plan, &intent, &cancel).unwrap();
+    let outer_pos = plan.layers[1].paths.iter().position(|p| p.exposed).unwrap();
+    assert_eq!(
+        outer_pos, 2,
+        "overhanging outer wall must print after all inner walls"
+    );
+
+    let program = emit_text(&plan, &intent, &cancel).unwrap();
+    verify(&program, &plan, &intent, &cancel).unwrap();
+    // Band 2 fan (~178) and band 4 fan (255) must appear, and band 2/4 feeds (2100 / 720 mm/min) must appear.
+    assert!(program.contains("M106 S178\n"), "{program}");
+    assert!(program.contains("M106 S255\n"), "{program}");
+    assert!(program.contains("F2100"), "{program}");
+    assert!(program.contains("F720"), "{program}");
+    // Tampering with overhang fan or overhang feed must fail independent verification.
+    let bad_fan = program.replacen("M106 S178\n", "M106 S100\n", 1);
+    assert!(verify(&bad_fan, &plan, &intent, &cancel).is_err());
+    let bad_feed = program.replacen("F2100", "F6000", 1);
+    assert!(verify(&bad_feed, &plan, &intent, &cancel).is_err());
 }

@@ -158,7 +158,7 @@ pub(super) fn structure_roads(
 /// The structure road class (RFC 11): hidden roads whose exact position no
 /// fitting surface depends on.
 fn structure_class(path: &DepositionPath) -> bool {
-    if path.exposed || path.points_mm.len() < 3 {
+    if path.exposed || !path.overhangs.is_empty() || path.points_mm.len() < 3 {
         return false;
     }
     match path.kind {
@@ -635,6 +635,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         }
     }
 

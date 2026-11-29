@@ -1012,6 +1012,7 @@ mod tests {
                         arcs: Vec::new(),
                         exposed: false,
                         connectors: Vec::new(),
+                        overhangs: Vec::new(),
                     });
                     if index == 2 {
                         layer.region_coverage.support_area_mm2 = 4.0;

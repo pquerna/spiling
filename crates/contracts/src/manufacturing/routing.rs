@@ -1099,6 +1099,7 @@ mod uniform_family_tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         }
     }
 
@@ -1665,6 +1666,7 @@ mod mixed_width_tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         assert_eq!(job.tool_for_path(&path).unwrap(), 1);
         path.width = WidthProfile::Constant { width_mm: 0.45 };
@@ -1813,6 +1815,7 @@ mod reservation_projection_tests {
                         arcs: Vec::new(),
                         exposed: false,
                         connectors: Vec::new(),
+                        overhangs: Vec::new(),
                     };
                     for variant in 0..7 {
                         let expected = pairwise(&job, &path).map_err(|e| e.code);
@@ -1844,6 +1847,7 @@ mod reservation_projection_tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         job.assignments[1].work_envelope_mm = a.work_envelope_mm;
         assert!(

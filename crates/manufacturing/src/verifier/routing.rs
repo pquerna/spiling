@@ -654,6 +654,7 @@ impl<'a> RouteState<'a> {
                             physical_z: [layer.lower_z_mm, layer.z_mm],
                             owner: None,
                             exposed: false,
+                            overhang_band: 0,
                         }),
                     )?;
                 }

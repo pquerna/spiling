@@ -2311,6 +2311,7 @@ fn admit_schedule<'model>(
                     // outer-wall speed and surface-class lowering depend on it.
                     exposed: path.exposed,
                     connectors: Vec::new(),
+                    overhangs: Vec::new(),
                 });
             }
             let mut coverage = coverage.clone();
@@ -2582,6 +2583,7 @@ fn admit_schedule<'model>(
         )?;
         timing.mark("tail_attribute_and_bridge_rows");
         exposure::mark_exposed_top(&mut layers, &sections, cancel)?;
+        exposure::mark_overhang_walls(&mut layers, &sections, input.intent, cancel)?;
         timing.mark("tail_exposed_top");
         support::object_volumes(&mut layers, input.intent)?;
         timing.mark("tail_volumes");

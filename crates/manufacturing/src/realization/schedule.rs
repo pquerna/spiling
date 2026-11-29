@@ -342,13 +342,16 @@ fn attachment_dependencies(
                 }
             }
             if !outers.is_empty() && !inners.is_empty() {
-                // Partition inner walls cleanly when using InnerOuterInner so
-                // precedence edges only flow strictly forward across tiers
-                // (tier 0: outermost inner -> tier 1: outer -> tier 2: deeper inner),
-                // making cycles impossible even with nested hole walls.
+                // Partition walls into a cycle-free 4-level partial order:
+                //   tier0_inner < non_overhanging_outer < other_inner < overhanging_outer
+                // Any exposed outer wall with local overhang band >= 2 (>25% unsupported)
+                // forces InnerFirst so its adjacent inner wall always anchors it first.
                 let mut tier0_inners = vec![false; layer.paths.len()];
                 if effective_wall_order == WallOrderPolicy::InnerOuterInner {
-                    for &(_, ob) in &outers {
+                    for &(outer_idx, ob) in &outers {
+                        if layer.paths[outer_idx].max_overhang_band() >= 2 {
+                            continue;
+                        }
                         if let Some((best_idx, _)) = inners
                             .iter()
                             .filter(|&&(_, ib, _)| {
@@ -365,12 +368,17 @@ fn attachment_dependencies(
                     }
                 }
                 for &(outer_idx, ob) in &outers {
+                    let overhang_inner_first = layer.paths[outer_idx].max_overhang_band() >= 2;
                     for &(inner_idx, ib, _) in &inners {
                         if !(ib[0] <= ob[2] + margin
                             && ib[2] >= ob[0] - margin
                             && ib[1] <= ob[3] + margin
                             && ib[3] >= ob[1] - margin)
                         {
+                            continue;
+                        }
+                        if overhang_inner_first {
+                            graph[base + outer_idx].push((base + inner_idx) as u32);
                             continue;
                         }
                         match effective_wall_order {

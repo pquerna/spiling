@@ -535,6 +535,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
         for malformed in [false, true] {
@@ -617,6 +618,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         for lengths in [[1.0, 20.0], [20.0, 1.0]] {
             let paths = lengths.map(path);
@@ -657,6 +659,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         let runs: Vec<_> = StrokeRuns::for_path(&path).unwrap().collect();
         assert_eq!(runs, [(2, 3, 0.6), (3, 4, 0.6), (4, 5, 0.6), (5, 2, 0.6)]);
@@ -672,6 +675,7 @@ mod tests {
                 arcs: Vec::new(),
                 exposed: false,
                 connectors: Vec::new(),
+                overhangs: Vec::new(),
             },
             DepositionPath {
                 material_domain: None,
@@ -683,6 +687,7 @@ mod tests {
                 arcs: Vec::new(),
                 exposed: false,
                 connectors: Vec::new(),
+                overhangs: Vec::new(),
             },
         ];
         let mut query = AnchorWorkspace::default();
@@ -716,6 +721,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         assert_eq!(
             StrokeRuns::for_path(&path).unwrap().collect::<Vec<_>>(),
@@ -742,6 +748,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         let mut recipe = crate::planner::tests::recipe(0.15);
         recipe.sparse_infill = spiling_contracts::manufacturing::SparseInfillPolicy::Gyroid;
@@ -850,6 +857,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         });
         let path = DepositionPath {
             material_domain: None,
@@ -865,6 +873,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
         let mut query = AnchorWorkspace::default();
@@ -942,6 +951,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         });
         let cancel = AtomicBool::new(false);
         let mut query = AnchorWorkspace::default();
@@ -963,6 +973,7 @@ mod tests {
                 arcs: Vec::new(),
                 exposed: false,
                 connectors: Vec::new(),
+                overhangs: Vec::new(),
             };
             let gaps = query
                 .gaps(
@@ -1009,6 +1020,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         }];
         let cancel = AtomicBool::new(false);
         let mut query = AnchorWorkspace::default();
@@ -1064,6 +1076,7 @@ mod dimension_tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         let mut lower = DepositionPath {
             material_domain: None,
@@ -1077,6 +1090,7 @@ mod dimension_tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         let mut anchors = AnchorWorkspace::default();
         let first = analyze(

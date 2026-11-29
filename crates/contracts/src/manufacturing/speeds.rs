@@ -183,6 +183,38 @@ impl LayerCooling {
     }
 }
 
+/// Graduated overhang speed multiplier by severity band (`0` supported,
+/// `1..=4` representing 10-25%, 25-50%, 50-75%, 75-100% unsupported width)
+/// and job-level `PrintPriority`.
+pub fn overhang_speed_factor(priority: PrintPriority, band: u8) -> f64 {
+    let base: f64 = match band {
+        0 => return 1.0,
+        1 => 0.60,
+        2 => 0.35,
+        3 => 0.20,
+        _ => 0.12,
+    };
+    match priority {
+        PrintPriority::Fast => (base * 1.25).min(1.0),
+        PrintPriority::Surface => base * 0.85,
+        PrintPriority::Balanced | PrintPriority::Precision | PrintPriority::Strength => base,
+    }
+}
+
+/// Edge speed after applying graduated overhang slowdown, floored at the
+/// declared minimum print speed (never above `base_mm_s`).
+pub fn overhang_edge_speed_mm_s(
+    base_mm_s: f64,
+    priority: PrintPriority,
+    band: u8,
+    minimum_print_speed_mm_s: f64,
+) -> f64 {
+    if band == 0 {
+        return base_mm_s;
+    }
+    (base_mm_s * overhang_speed_factor(priority, band)).max(minimum_print_speed_mm_s.min(base_mm_s))
+}
+
 /// The unslowed speed of every deposition edge of `path` on layer `layer`,
 /// with each edge's chord length: the input to the cooling rule.
 pub fn unslowed_edges<'a>(
@@ -199,11 +231,18 @@ pub fn unslowed_edges<'a>(
     let flow = flow_factor(&process, path.kind, layer);
     let height = path.height_mm();
     let ceiling = process.max_volumetric_flow_mm3_s;
-    Ok(path.checked_edges()?.map(move |edge| {
+    let priority = intent.recipe.priority;
+    let min_speed = intent.recipe.process.minimum_print_speed_mm_s;
+    Ok(path.checked_edges()?.enumerate().map(move |(index, edge)| {
         let (a, b) = (edge.points_mm[0], edge.points_mm[1]);
         let length = (b[0] - a[0]).hypot(b[1] - a[1]).hypot(b[2] - a[2]);
+        let edge_base = if routed {
+            base
+        } else {
+            overhang_edge_speed_mm_s(base, priority, path.overhang_band(index), min_speed)
+        };
         let (speed, limited) =
-            flow_limited_speed_mm_s(base, edge.width_mm, height, flow, ceiling, routed);
+            flow_limited_speed_mm_s(edge_base, edge.width_mm, height, flow, ceiling, routed);
         (length, speed, limited)
     }))
 }
@@ -285,6 +324,26 @@ pub fn path_fan_pwm(
     ramped.round().clamp(0.0, 255.0) as u8
 }
 
+/// The part-fan PWM queued for one edge, interpolating upward toward
+/// `policy.bridge_fan_pwm` proportionally to `overhang_band` (`1..=4`)
+/// above layer 0.
+pub fn edge_fan_pwm(
+    policy: &ProcessPolicy,
+    kind: DepositionKind,
+    layer: u32,
+    fan_blend: f64,
+    overhang_band: u8,
+) -> u8 {
+    let base = path_fan_pwm(policy, kind, layer, fan_blend);
+    if overhang_band == 0 || layer == 0 || kind == DepositionKind::Bridge {
+        return base;
+    }
+    let target = policy.bridge_fan_pwm.max(base);
+    let t = (f64::from(overhang_band.min(4)) / 4.0).clamp(0.0, 1.0);
+    let boosted = f64::from(base) + (f64::from(target) - f64::from(base)) * t;
+    boosted.round().clamp(0.0, 255.0) as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,5 +404,67 @@ mod tests {
             assert!(precision.outer_wall_mm_s2 <= balanced.outer_wall_mm_s2);
             assert!(balanced.outer_wall_mm_s2 <= fast.outer_wall_mm_s2);
         }
+    }
+
+    #[test]
+    fn overhang_speed_and_fan_scale_monotonically_and_survive_rotation_and_reversal() {
+        let p = test_policy();
+        assert_eq!(overhang_speed_factor(PrintPriority::Balanced, 0), 1.0);
+        let f1 = overhang_speed_factor(PrintPriority::Balanced, 1);
+        let f2 = overhang_speed_factor(PrintPriority::Balanced, 2);
+        let f3 = overhang_speed_factor(PrintPriority::Balanced, 3);
+        let f4 = overhang_speed_factor(PrintPriority::Balanced, 4);
+        assert!(1.0 > f1 && f1 > f2 && f2 > f3 && f3 > f4 && f4 > 0.0);
+        assert!(
+            overhang_speed_factor(PrintPriority::Surface, 2)
+                < overhang_speed_factor(PrintPriority::Balanced, 2)
+        );
+        assert!(
+            overhang_speed_factor(PrintPriority::Fast, 2)
+                > overhang_speed_factor(PrintPriority::Balanced, 2)
+        );
+        // On layer 10 with base fan 100 and bridge fan 255, overhang band 2 boosts halfway (~178) and band 4 hits 255.
+        assert_eq!(edge_fan_pwm(&p, DepositionKind::Perimeter, 10, 0.0, 0), 100);
+        assert_eq!(edge_fan_pwm(&p, DepositionKind::Perimeter, 10, 0.0, 2), 178);
+        assert_eq!(edge_fan_pwm(&p, DepositionKind::Perimeter, 10, 0.0, 4), 255);
+        // Layer 0 stays at first-layer fan regardless of overhang band.
+        assert_eq!(edge_fan_pwm(&p, DepositionKind::Perimeter, 0, 0.0, 4), 0);
+
+        // Rotate and reverse preserve per-edge overhang band mapping on a closed loop.
+        let mut path = DepositionPath {
+            material_domain: None,
+            kind: DepositionKind::Perimeter,
+            owner: Some(DepositionOwner::Wall),
+            width: WidthProfile::Constant { width_mm: 0.45 },
+            physical_z_mm: [0.2, 0.4],
+            points_mm: vec![
+                [0.0, 0.0, 0.4],
+                [10.0, 0.0, 0.4],
+                [10.0, 10.0, 0.4],
+                [0.0, 10.0, 0.4],
+                [0.0, 0.0, 0.4],
+            ],
+            arcs: Vec::new(),
+            exposed: true,
+            connectors: Vec::new(),
+            overhangs: vec![OverhangRun {
+                first: 1,
+                last: 3,
+                band: 3,
+            }],
+        };
+        path.validate_overhangs().unwrap();
+        path.rotate_closed(2).unwrap();
+        path.validate_overhangs().unwrap();
+        assert_eq!(path.overhang_band(0), 3);
+        assert_eq!(path.overhang_band(1), 0);
+        assert_eq!(path.overhang_band(2), 0);
+        assert_eq!(path.overhang_band(3), 3);
+        path.reverse();
+        path.validate_overhangs().unwrap();
+        assert_eq!(path.overhang_band(0), 3);
+        assert_eq!(path.overhang_band(1), 0);
+        assert_eq!(path.overhang_band(2), 0);
+        assert_eq!(path.overhang_band(3), 3);
     }
 }

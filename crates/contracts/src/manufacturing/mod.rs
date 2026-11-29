@@ -258,6 +258,7 @@ struct SegmentBudget {
     remaining_segments: u32,
     remaining_arcs: u32,
     remaining_connectors: u32,
+    remaining_overhangs: u32,
     remaining_widths: u32,
     remaining_width_bytes: usize,
     remaining_skin_fits: u32,
@@ -271,6 +272,8 @@ impl SegmentBudget {
             remaining_arcs: u32::MAX / 2,
             // Every connector run spans at least one edge between two roads.
             remaining_connectors: u32::MAX / 2,
+            // Overhang runs are disjoint positive-length edge spans.
+            remaining_overhangs: u32::MAX / 2,
             remaining_widths: u32::MAX,
             remaining_width_bytes: MAX_MANUFACTURING_BUNDLE_BYTES as usize,
             remaining_skin_fits: u32::MAX,
@@ -413,6 +416,31 @@ impl<'de> serde::de::Visitor<'de> for ConnectorsSeed<'_> {
                 return Err(serde::de::Error::custom("connector run limit exceeded"));
             }
             self.0.remaining_connectors -= 1;
+            runs.push(run);
+        }
+        Ok(runs)
+    }
+}
+
+struct OverhangsSeed<'a>(&'a mut SegmentBudget);
+impl<'de> serde::de::DeserializeSeed<'de> for OverhangsSeed<'_> {
+    type Value = Vec<OverhangRun>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+impl<'de> serde::de::Visitor<'de> for OverhangsSeed<'_> {
+    type Value = Vec<OverhangRun>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("overhang runs within the cumulative overhang budget")
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut runs = Vec::new();
+        while let Some(run) = seq.next_element::<OverhangRun>()? {
+            if self.0.remaining_overhangs == 0 {
+                return Err(serde::de::Error::custom("overhang run limit exceeded"));
+            }
+            self.0.remaining_overhangs -= 1;
             runs.push(run);
         }
         Ok(runs)
@@ -565,6 +593,7 @@ enum PathField {
     Arcs,
     Exposed,
     Connectors,
+    Overhangs,
 }
 struct PathSeed<'a>(&'a mut SegmentBudget);
 impl<'de> serde::de::DeserializeSeed<'de> for PathSeed<'_> {
@@ -582,6 +611,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for PathSeed<'_> {
                 "arcs",
                 "exposed",
                 "connectors",
+                "overhangs",
             ],
             self,
         )
@@ -602,6 +632,7 @@ impl<'de> serde::de::Visitor<'de> for PathSeed<'_> {
         let mut arcs = None;
         let mut exposed = None;
         let mut connectors = None;
+        let mut overhangs = None;
         while let Some(field) = map.next_key::<PathField>()? {
             match field {
                 PathField::MaterialDomain => {
@@ -658,6 +689,12 @@ impl<'de> serde::de::Visitor<'de> for PathSeed<'_> {
                     }
                     connectors = Some(map.next_value_seed(ConnectorsSeed(&mut *self.0))?);
                 }
+                PathField::Overhangs => {
+                    if overhangs.is_some() {
+                        return Err(serde::de::Error::duplicate_field("overhangs"));
+                    }
+                    overhangs = Some(map.next_value_seed(OverhangsSeed(&mut *self.0))?);
+                }
             }
         }
         let path = DepositionPath {
@@ -675,6 +712,8 @@ impl<'de> serde::de::Visitor<'de> for PathSeed<'_> {
             exposed: exposed.unwrap_or_default(),
             // Omitted when empty: the path is one road.
             connectors: connectors.unwrap_or_default(),
+            // Omitted when empty: no edges overhang the previous layer.
+            overhangs: overhangs.unwrap_or_default(),
         };
         path.validate_owner().map_err(serde::de::Error::custom)?;
         Ok(path)
@@ -2441,6 +2480,23 @@ pub struct DepositionPath {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<ConnectorRun>>", optional)]
     pub connectors: Vec<ConnectorRun>,
+    /// Runs of edges (`first..last`) on a Wall-owned path whose bead cross-section
+    /// overhangs the previous layer's material, driving graduated overhang speed
+    /// slowdown, overhang cooling fan boost, and inner-first wall precedence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<OverhangRun>>", optional)]
+    pub overhangs: Vec<OverhangRun>,
+}
+
+/// Consecutive edges `first..last` (points `first..=last`) of a wall path that
+/// overhang the lower layer's material in severity band `1..=4`
+/// (1: 10–25%, 2: 25–50%, 3: 50–75%, 4: 75–100% unsupported width).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OverhangRun {
+    pub first: u32,
+    pub last: u32,
+    pub band: u8,
 }
 
 /// Longest connector joining two roads of one continuous path. PrusaSlicer's
@@ -2644,6 +2700,10 @@ impl DepositionPath {
             (run.first, run.last) = (last - run.last, last - run.first);
         }
         self.connectors.reverse();
+        for run in &mut self.overhangs {
+            (run.first, run.last) = (last - run.last, last - run.first);
+        }
+        self.overhangs.reverse();
         self.points_mm.reverse();
         if let WidthProfile::PerEdge { widths_mm } = &mut self.width {
             widths_mm.reverse();
@@ -2695,6 +2755,42 @@ impl DepositionPath {
         }
         arcs.sort_by_key(|arc| arc.first);
         self.arcs = arcs;
+        if !self.overhangs.is_empty() {
+            let mut overhangs = Vec::with_capacity(self.overhangs.len() + 1);
+            for run in &self.overhangs {
+                let pieces = if run.first < seam && seam < run.last {
+                    [Some((run.first, seam)), Some((seam, run.last))]
+                } else {
+                    [Some((run.first, run.last)), None]
+                };
+                for (first, last) in pieces.into_iter().flatten() {
+                    if last <= first {
+                        continue;
+                    }
+                    let shift = |i: u32| (i + count - seam) % count;
+                    let (first, last) = (shift(first), shift(last));
+                    let last = if last == 0 { count } else { last };
+                    overhangs.push(OverhangRun {
+                        first,
+                        last,
+                        band: run.band,
+                    });
+                }
+            }
+            overhangs.sort_by_key(|r| r.first);
+            let mut merged: Vec<OverhangRun> = Vec::with_capacity(overhangs.len());
+            for run in overhangs {
+                if let Some(prev) = merged.last_mut()
+                    && prev.last == run.first
+                    && prev.band == run.band
+                {
+                    prev.last = run.last;
+                } else {
+                    merged.push(run);
+                }
+            }
+            self.overhangs = merged;
+        }
         self.points_mm[..vertices].rotate_left(seam_index);
         let closing = self.points_mm[0];
         self.points_mm[vertices] = closing;
@@ -2713,6 +2809,61 @@ impl DepositionPath {
         self.connectors
             .iter()
             .any(|run| (run.first as usize) <= index && index < run.last as usize)
+    }
+    /// Overhang severity band (`0` supported, `1..=4` overhanging) of edge `index`.
+    pub fn overhang_band(&self, index: usize) -> u8 {
+        if self.overhangs.is_empty() {
+            return 0;
+        }
+        let target = index as u32;
+        match self.overhangs.binary_search_by(|run| {
+            if run.last <= target {
+                std::cmp::Ordering::Less
+            } else if run.first > target {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        }) {
+            Ok(pos) => self.overhangs[pos].band,
+            Err(_) => 0,
+        }
+    }
+    /// Whether this path has any overhanging edge run.
+    pub fn has_overhang(&self) -> bool {
+        !self.overhangs.is_empty()
+    }
+    /// Maximum overhang severity band (`0..=4`) across this path.
+    pub fn max_overhang_band(&self) -> u8 {
+        self.overhangs.iter().map(|r| r.band).max().unwrap_or(0)
+    }
+    /// Overhang runs are ordered, disjoint, non-empty, within `0..edges`, band in `1..=4`,
+    /// and allowed only on Wall-owned Perimeter paths.
+    pub fn validate_overhangs(&self) -> Result<(), ManufacturingError> {
+        if self.overhangs.is_empty() {
+            return Ok(());
+        }
+        if self.owner != Some(DepositionOwner::Wall) || self.kind != DepositionKind::Perimeter {
+            return Err(invalid(
+                "overhang runs are allowed only on Wall-owned Perimeter paths",
+            ));
+        }
+        let edges = self.points_mm.len().saturating_sub(1);
+        let mut previous_last = 0usize;
+        for (i, run) in self.overhangs.iter().enumerate() {
+            let (first, last) = (run.first as usize, run.last as usize);
+            if !(1..=4).contains(&run.band)
+                || last <= first
+                || last > edges
+                || (i > 0 && first < previous_last)
+            {
+                return Err(invalid(
+                    "overhang runs must be ordered, disjoint, non-empty and use band 1..=4",
+                ));
+            }
+            previous_last = last;
+        }
+        Ok(())
     }
     /// Point ranges `first..=last` of the roads between connectors.
     pub fn road_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -2833,6 +2984,7 @@ impl DepositionPath {
             .validate_for(self.points_mm.len(), self.height_mm())?;
         self.validate_arcs()?;
         self.validate_connectors()?;
+        self.validate_overhangs()?;
         if self.kind == DepositionKind::Bridge
             && !matches!(self.owner, Some(DepositionOwner::RegionalSkinBridge { .. }))
             && self.owner != Some(DepositionOwner::Wall)

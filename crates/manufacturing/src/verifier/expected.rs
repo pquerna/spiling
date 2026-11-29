@@ -133,6 +133,7 @@ pub(super) struct Association {
     pub physical_z: [f64; 2],
     pub owner: Option<DepositionOwner>,
     pub exposed: bool,
+    pub overhang_band: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -202,6 +203,7 @@ pub(super) struct Expected<'a> {
     position: Option<[f64; 3]>,
     fan: Option<u8>,
     active_accel: Option<u32>,
+    pending_move: Option<Action>,
     loaded: bool,
     routing: Option<&'a FixedDualRouter<'a>>,
     previous_group: Option<(u32, u8)>,
@@ -240,6 +242,7 @@ impl<'a> Expected<'a> {
             position,
             fan: None,
             active_accel: None,
+            pending_move: None,
             loaded: false,
             routing,
             previous_group: None,
@@ -423,6 +426,9 @@ impl Iterator for Expected<'_> {
     type Item = Result<Action, ManufacturingError>;
     fn next(&mut self) -> Option<Self::Item> {
         loop {
+            if let Some(pending) = self.pending_move.take() {
+                return Some(Ok(pending));
+            }
             if self.layer == self.plan.layers.len() {
                 return None;
             }
@@ -510,26 +516,34 @@ impl Iterator for Expected<'_> {
                 };
                 self.edge += 1;
                 self.position = Some(target);
-                let connector = path.is_connector_edge(self.edge - 2);
-                return Some(Ok(Action::Move {
+                let edge_idx = self.edge - 2;
+                let connector = path.is_connector_edge(edge_idx);
+                let overhang_band = if self.routing.is_some() {
+                    0
+                } else {
+                    path.overhang_band(edge_idx)
+                };
+                let speed_role = speeds::speed_role(
+                    self.recipe,
+                    &self.plan.layers[self.layer],
+                    path.kind,
+                    path.owner,
+                );
+                let action = Action::Move {
                     connector,
                     target,
                     tool: self.routing.map(|_| self.previous_group.unwrap().1),
                     source: Some(source),
                     layer: self.layer as u32,
                     role: path.kind,
-                    speed_role: speeds::speed_role(
-                        self.recipe,
-                        &self.plan.layers[self.layer],
-                        path.kind,
-                        path.owner,
-                    ),
+                    speed_role,
                     association: Some(Association {
                         path: self.path,
                         width: edge.width_mm,
                         physical_z: path.physical_z_mm,
                         owner,
                         exposed: path.exposed,
+                        overhang_band,
                     }),
                     closes_wall: path.owner == Some(DepositionOwner::Wall)
                         && path.points_mm.first() == path.points_mm.last()
@@ -539,7 +553,23 @@ impl Iterator for Expected<'_> {
                         .iter()
                         .find(|run| run.first as usize + 2 == self.edge)
                         .copied(),
-                }));
+                };
+                if self.routing.is_none() {
+                    let fan_blend = self.cooling.map_or(0.0, |(_, c)| c.fan_blend);
+                    let edge_pwm = speeds::edge_fan_pwm(
+                        &self.recipe.process,
+                        speed_role,
+                        self.layer as u32,
+                        fan_blend,
+                        overhang_band,
+                    );
+                    if self.fan != Some(edge_pwm) {
+                        self.fan = Some(edge_pwm);
+                        self.pending_move = Some(action);
+                        return Some(Ok(Action::Fan(edge_pwm)));
+                    }
+                }
+                return Some(Ok(action));
             }
             self.path += 1;
             self.loaded = false;

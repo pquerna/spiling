@@ -1584,11 +1584,12 @@ fn verify_reader(
                     cooling = Some((layer_index, layer));
                 }
                 let layer_cooling = cooling.map_or(speeds::LayerCooling::NONE, |(_, c)| c);
-                let wanted_fan = speeds::path_fan_pwm(
+                let wanted_fan = speeds::edge_fan_pwm(
                     process.policy,
                     move_speed_role,
                     layer_index,
                     layer_cooling.fan_blend,
+                    association.map_or(0, |a| a.overhang_band),
                 );
                 if fan_state != Some(wanted_fan) {
                     return Err(failed(
@@ -1697,8 +1698,18 @@ fn verify_reader(
                         layer_index,
                     )
                     .min(printer.max_print_feed_mm_s);
+                    let edge_base = if route.is_some() {
+                        base
+                    } else {
+                        speeds::overhang_edge_speed_mm_s(
+                            base,
+                            recipe.priority,
+                            association.overhang_band,
+                            recipe.process.minimum_print_speed_mm_s,
+                        )
+                    };
                     let (unslowed, limited) = speeds::flow_limited_speed_mm_s(
-                        base,
+                        edge_base,
                         association.width,
                         association.physical_z[1] - association.physical_z[0],
                         process_flow,

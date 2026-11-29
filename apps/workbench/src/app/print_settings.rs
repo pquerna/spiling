@@ -848,6 +848,7 @@ mod tests {
             printer: seeded.printer.unwrap(),
             material: seeded.material.unwrap(),
             quality: QualityPreset::Fine,
+            priority: PrintPriority::Surface,
             supports: seeded.supports,
             support_interface: Some(MaterialKey::Generic {
                 family: "PETG".into(),

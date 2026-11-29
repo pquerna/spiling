@@ -1613,6 +1613,7 @@ mod tests {
                 arcs: Vec::new(),
                 exposed: false,
                 connectors: Vec::new(),
+                overhangs: Vec::new(),
             };
             let mut correspondence = edges
                 .iter()
@@ -1763,6 +1764,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         let mut correspondence = (0..count)
             .map(|edge_index| BoundaryCorrespondence {
@@ -1855,6 +1857,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         let mut correspondence = (0..count)
             .map(|edge_index| BoundaryCorrespondence {
@@ -1973,6 +1976,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         let mut correspondence: Vec<_> = (0..count)
             .map(|edge_index| BoundaryCorrespondence {
@@ -2088,6 +2092,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         let mut correspondence: Vec<BoundaryCorrespondence> = (0..count)
             .map(|edge_index| BoundaryCorrespondence {
@@ -2225,6 +2230,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         let mut correspondence = (0..count)
             .map(|edge_index| BoundaryCorrespondence {

@@ -1165,6 +1165,7 @@ mod goal_draft_tests {
                         arcs: Vec::new(),
                         exposed: false,
                         connectors: Vec::new(),
+                        overhangs: Vec::new(),
                     });
                 }
                 let display = inspection_display();

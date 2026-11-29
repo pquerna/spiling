@@ -474,6 +474,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Declarations::visit::<WidthProfile>,
         Declarations::visit::<DepositionPath>,
         Declarations::visit::<ArcRun>,
+        Declarations::visit::<OverhangRun>,
         Declarations::visit::<SparseBandDecision>,
         Declarations::visit::<SparseBandDisposition>,
         Declarations::visit::<SparseBandVeto>,

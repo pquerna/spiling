@@ -60,6 +60,99 @@ pub(super) fn mark_exposed_top(
     Ok(())
 }
 
+/// Classify overhanging edges of Wall-owned Perimeter paths against the
+/// previous scheduled layer's material section, compressing non-zero severity
+/// bands (`1..=4`, quartiles of unsupported bead width) into `path.overhangs`.
+/// On odd layers, closed overhanging wall loops reverse winding to cancel
+/// directional thermal curl while preserving geometry, widths, and runs.
+pub(super) fn mark_overhang_walls(
+    layers: &mut [PrintLayer],
+    sections: &[SectionSpan],
+    intent: &ManufacturingIntent,
+    cancel: &AtomicBool,
+) -> Result<(), ManufacturingError> {
+    if matches!(intent.printer.workflow, JobWorkflow::FixedDualMarlin { .. }) {
+        return Ok(());
+    }
+    const QUARTILES: [f64; 4] = [-0.375, -0.125, 0.125, 0.375];
+    let mut grid: Option<(usize, BoundaryGrid)> = None;
+    for (index, layer) in layers.iter_mut().enumerate() {
+        check_cancel(cancel)?;
+        if index == 0 {
+            continue;
+        }
+        let current = span_at(sections, index as u32);
+        let prev = span_at(sections, index as u32 - 1);
+        if prev == current {
+            continue;
+        }
+        if !layer
+            .paths
+            .iter()
+            .any(|p| p.kind == DepositionKind::Perimeter && p.owner == Some(DepositionOwner::Wall))
+        {
+            continue;
+        }
+        if grid.as_ref().is_none_or(|(span, _)| *span != prev) {
+            drop(grid.take());
+            grid = Some((prev, BoundaryGrid::new(&sections[prev].material)?));
+        }
+        let (_, prev_grid) = grid.as_ref().expect("previous boundary grid built");
+        for path in &mut layer.paths {
+            if path.kind != DepositionKind::Perimeter || path.owner != Some(DepositionOwner::Wall) {
+                continue;
+            }
+            check_cancel(cancel)?;
+            let mut runs: Vec<OverhangRun> = Vec::new();
+            for (edge_idx, edge) in path.checked_edges()?.enumerate() {
+                let (a, b) = (edge.points_mm[0], edge.points_mm[1]);
+                let dx = b[0] - a[0];
+                let dy = b[1] - a[1];
+                let len = dx.hypot(dy);
+                if len <= 1e-12 {
+                    continue;
+                }
+                let mx = 0.5 * (a[0] + b[0]);
+                let my = 0.5 * (a[1] + b[1]);
+                let nx = -dy / len;
+                let ny = dx / len;
+                let w = edge.width_mm;
+                let mut unsupported = 0u8;
+                for &t in &QUARTILES {
+                    if !prev_grid.inside([mx + t * w * nx, my + t * w * ny]) {
+                        unsupported += 1;
+                    }
+                }
+                if unsupported > 0 {
+                    let e = edge_idx as u32;
+                    if let Some(last) = runs.last_mut()
+                        && last.last == e
+                        && last.band == unsupported
+                    {
+                        last.last = e + 1;
+                    } else {
+                        runs.push(OverhangRun {
+                            first: e,
+                            last: e + 1,
+                            band: unsupported,
+                        });
+                    }
+                }
+            }
+            path.overhangs = runs;
+            // Alternate overhang loop winding on odd layers to balance curl.
+            if index % 2 == 1
+                && path.has_overhang()
+                && path.points_mm.len() >= 4
+                && path.points_mm.first() == path.points_mm.last()
+            {
+                path.reverse();
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Boundary edges of one layer's material bucketed on a uniform grid, for
 /// exact point-in-material and segment-crossing tests.
 struct BoundaryGrid {

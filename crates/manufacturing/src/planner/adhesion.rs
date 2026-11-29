@@ -77,6 +77,7 @@ pub(super) fn plan(
         arcs: Vec::new(),
         exposed: false,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     };
     let mut added = Vec::new();
 

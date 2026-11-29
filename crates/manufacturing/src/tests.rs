@@ -2355,6 +2355,7 @@ fn through_bore_splits_actual_separator_and_replay_refuses_a_forged_hole_crossin
         arcs: Vec::new(),
         exposed: false,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     });
     assert_reemitted_interface_refuses(forged, &intent);
 }
@@ -3228,6 +3229,7 @@ fn actual_motion_inspection_rounding_coincident_travel_and_fixture() {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         },
         DepositionPath {
             material_domain: None,
@@ -3241,6 +3243,7 @@ fn actual_motion_inspection_rounding_coincident_travel_and_fixture() {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         },
     ];
     let recipe = &intent.recipe;

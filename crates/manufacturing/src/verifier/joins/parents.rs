@@ -593,6 +593,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         let base = MaterialConstructionRole::FunctionalBase;
         let region = MaterialConstructionRole::FunctionalRegion;

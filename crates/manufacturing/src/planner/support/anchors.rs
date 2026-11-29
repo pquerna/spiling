@@ -1223,6 +1223,7 @@ mod dimension_tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         let summarize = |rows: &[AnchorGap]| {
             rows.iter()
@@ -1284,6 +1285,7 @@ mod dimension_tests {
                     arcs: Vec::new(),
                     exposed: false,
                     connectors: Vec::new(),
+                    overhangs: Vec::new(),
                 }
             })
             .collect::<Vec<_>>();
@@ -1385,6 +1387,7 @@ mod dimension_tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
         for invalid in 0..3 {

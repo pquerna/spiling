@@ -295,6 +295,7 @@ pub(super) fn construct(
                 arcs: Vec::new(),
                 exposed: false,
                 connectors: Vec::new(),
+                overhangs: Vec::new(),
             });
         }
     }

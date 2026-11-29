@@ -4307,6 +4307,7 @@ mod tests {
                             arcs: Vec::new(),
                             exposed: false,
                             connectors: Vec::new(),
+                            overhangs: Vec::new(),
                         }],
                         region_coverage: super::super::empty_coverage(1.0),
                         skin_command_fits: Vec::new(),
@@ -4407,6 +4408,7 @@ mod tests {
                 arcs: Vec::new(),
                 exposed: false,
                 connectors: Vec::new(),
+                overhangs: Vec::new(),
             };
             let mut layers: Vec<_> = (0..5)
                 .map(|index| {
@@ -4690,6 +4692,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         }
     }
 
@@ -5084,6 +5087,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         });
         for nested in [false, true] {
             let required = vec![
@@ -5207,6 +5211,7 @@ mod tests {
                     arcs: Vec::new(),
                     exposed: false,
                     connectors: Vec::new(),
+                    overhangs: Vec::new(),
                 })
                 .collect();
             let mut candidate = RasterCandidate {
@@ -5319,6 +5324,7 @@ mod tests {
                     arcs: Vec::new(),
                     exposed: false,
                     connectors: Vec::new(),
+                    overhangs: Vec::new(),
                 })
             });
             for (left_end, right_start, connected) in [
@@ -5429,6 +5435,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         });
         for (reorientation, missing_anchor, limit) in [
             (false, false, 6.0),
@@ -5522,6 +5529,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         });
         let layer = region::HatchLayer {
             roof: None,
@@ -5857,6 +5865,7 @@ mod tests {
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         }];
         let polygon = |points: Vec<(f64, f64)>| Polygon::new(geo::LineString::from(points), vec![]);
         for tip in [2.0, 2.0 - 0.00000001] {

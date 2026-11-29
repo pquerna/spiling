@@ -927,6 +927,7 @@ fn align_to_landing(
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         });
     }
     Ok(result)

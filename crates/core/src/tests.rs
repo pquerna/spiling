@@ -668,6 +668,7 @@ pub(crate) fn manufacturing_bundle(project: &Project) -> ManufacturingBundle {
                     arcs: Vec::new(),
                     exposed: false,
                     connectors: Vec::new(),
+                    overhangs: Vec::new(),
                 }],
                 region_coverage,
             }],

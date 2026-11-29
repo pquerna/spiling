@@ -598,6 +598,7 @@ fn wall_piece(
             arcs: Vec::new(),
             exposed: false,
             connectors: Vec::new(),
+            overhangs: Vec::new(),
         });
     }
     Ok(())
@@ -891,6 +892,7 @@ pub(super) fn retain_anchored<'a>(
                 arcs: Vec::new(),
                 exposed: path.exposed,
                 connectors: Vec::new(),
+                overhangs: Vec::new(),
             };
             anchors.set_budget(candidate_budget(
                 paths,
@@ -1068,6 +1070,7 @@ fn run_fragment(path: &DepositionPath, first: usize, last: usize, width_mm: f64)
         arcs: Vec::new(),
         exposed: path.exposed,
         connectors: Vec::new(),
+        overhangs: Vec::new(),
     }
 }
 
