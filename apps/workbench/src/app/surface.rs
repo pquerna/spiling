@@ -7,6 +7,7 @@ use spiling_contracts::{
     project::{ProjectCommand, ProjectRevision},
     surface::*,
 };
+use std::sync::Arc;
 
 pub(super) struct SurfaceUi {
     reference: Option<FaceRef>,
@@ -278,6 +279,8 @@ impl Workbench {
                 }
                 s.dirty|=changed;
             });
+            ui.separator();
+            self.face_rules_ui(ui, &project, &reference, &inspection, writable);
         } else {
             ui.weak("Select a source face by click or the keyboard-accessible face list.");
         }
@@ -357,10 +360,155 @@ impl Workbench {
         if self.state.image_loading {
             ui.spinner();
         }
-        if let Some((_, texture)) = &s.texture {
+        if let Some((_, texture)) = &self.surface.texture {
             ui.label("Canonical height nodes · display only");
             let size = texture.size_vec2();
             ui.image((texture.id(), size * (220.0 / size.max_elem())));
+        }
+    }
+
+    fn face_rules_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &spiling_contracts::project::ProjectInfo,
+        reference: &FaceRef,
+        inspection: &FaceInspection,
+        writable: bool,
+    ) {
+        use spiling_contracts::manufacturing::{
+            BoreFitClass, FaceRuleKind, ManufacturingCommand, SemanticFaceRule,
+        };
+        let Some(hello) = self.state.hello.clone() else {
+            return;
+        };
+        ui::group(ui, "Manufacturing face rules");
+        let Some(intent_arc) = self.state.manufacturing.intent.clone() else {
+            ui.weak("Select a printer and material in Prepare to attach semantic face rules.");
+            return;
+        };
+        let active: Vec<SemanticFaceRule> = intent_arc
+            .recipe
+            .face_rules
+            .iter()
+            .filter(|r| {
+                r.occurrence_id == reference.occurrence_id && r.face_id == reference.face_id
+            })
+            .cloned()
+            .collect();
+        let mut next_rules: Option<Vec<SemanticFaceRule>> = None;
+        if active.is_empty() {
+            ui.weak("No semantic rules attached to this face.");
+        } else {
+            for rule in &active {
+                ui.horizontal(|ui| {
+                    ui.label(face_rule_label(&rule.kind));
+                    if ui
+                        .add_enabled(writable, egui::Button::new("Remove"))
+                        .clicked()
+                    {
+                        let mut rules = intent_arc.recipe.face_rules.clone();
+                        let key = rule.kind.discriminant_key();
+                        rules.retain(|r| {
+                            !(r.occurrence_id == reference.occurrence_id
+                                && r.face_id == reference.face_id
+                                && r.kind.discriminant_key() == key)
+                        });
+                        next_rules = Some(rules);
+                    }
+                });
+            }
+        }
+        let add_rule = |kind: FaceRuleKind| -> Vec<SemanticFaceRule> {
+            let mut rules = intent_arc.recipe.face_rules.clone();
+            let key = kind.discriminant_key();
+            rules.retain(|r| {
+                !(r.occurrence_id == reference.occurrence_id
+                    && r.face_id == reference.face_id
+                    && r.kind.discriminant_key() == key)
+            });
+            rules.push(SemanticFaceRule {
+                occurrence_id: reference.occurrence_id,
+                face_id: reference.face_id.clone(),
+                kind,
+            });
+            rules
+        };
+        let is_plane = matches!(
+            inspection.face.geometry.analytic,
+            Some(AnalyticSurfaceDescription::Plane { .. })
+        );
+        let is_cylinder = matches!(
+            inspection.face.geometry.analytic,
+            Some(AnalyticSurfaceDescription::Cylinder { .. })
+        );
+        ui.add_enabled_ui(writable, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Cosmetic / No-Seam").clicked() {
+                    next_rules = Some(add_rule(FaceRuleKind::CosmeticNoSeam));
+                }
+                if is_plane && ui.button("Iron Top").clicked() {
+                    next_rules = Some(add_rule(FaceRuleKind::IronTop));
+                }
+                if ui.button("Support-Free").clicked() {
+                    next_rules = Some(add_rule(FaceRuleKind::SupportFree));
+                }
+                if ui.button("Reinforce (+2 walls)").clicked() {
+                    next_rules = Some(add_rule(FaceRuleKind::Reinforce {
+                        extra_perimeters: 2,
+                    }));
+                }
+                if is_cylinder {
+                    if ui.button("Bore: Clearance").clicked() {
+                        next_rules = Some(add_rule(FaceRuleKind::BoreFit {
+                            class: BoreFitClass::Clearance,
+                        }));
+                    }
+                    if ui.button("Bore: Heat-Set").clicked() {
+                        next_rules = Some(add_rule(FaceRuleKind::BoreFit {
+                            class: BoreFitClass::HeatSetInsert,
+                        }));
+                    }
+                    if ui.button("Bore: Press-Fit").clicked() {
+                        next_rules = Some(add_rule(FaceRuleKind::BoreFit {
+                            class: BoreFitClass::PressFit,
+                        }));
+                    }
+                }
+            });
+        });
+        if let Some(rules) = next_rules {
+            let mut updated = (*intent_arc).clone();
+            updated.recipe.face_rules = rules;
+            if let Err(err) = updated.validate() {
+                self.local_problem = Some(err.to_string());
+            } else {
+                self.queued_manufacturing = Some(ManufacturingCommand::SetIntent {
+                    layout_id: project.layout_id.clone(),
+                    session_id: hello.session_id.clone(),
+                    base_revision: project.revision,
+                    intent: Arc::new(updated),
+                });
+            }
+        }
+    }
+}
+
+fn face_rule_label(kind: &spiling_contracts::manufacturing::FaceRuleKind) -> String {
+    use spiling_contracts::manufacturing::{BoreFitClass, FaceRuleKind};
+    match kind {
+        FaceRuleKind::CosmeticNoSeam => "Cosmetic / No-Seam".into(),
+        FaceRuleKind::BoreFit { class } => match class {
+            BoreFitClass::Clearance => "Bore fit · Clearance (+0.15 mm)".into(),
+            BoreFitClass::HeatSetInsert => "Bore fit · Heat-Set (+0.08 mm)".into(),
+            BoreFitClass::PressFit => "Bore fit · Press-Fit (-0.05 mm)".into(),
+            BoreFitClass::ExactOffset { radial_mm } => {
+                format!("Bore fit · Exact ({radial_mm:+.3} mm)")
+            }
+        },
+        FaceRuleKind::SupportFree => "Support-Free".into(),
+        FaceRuleKind::IronTop => "Iron Top".into(),
+        FaceRuleKind::Reinforce { extra_perimeters } => {
+            format!("Reinforce (+{extra_perimeters} walls)")
         }
     }
 }

@@ -103,6 +103,7 @@ pub struct Workbench {
     queued_geometry: Option<GeometryCommand>,
     queued_host: Option<Command>,
     queued_picker: Option<Picker>,
+    queued_reload: Option<DefinitionId>,
     import_options: ModelImportOptions,
     queued_manufacturing: Option<spiling_contracts::manufacturing::ManufacturingCommand>,
     queued_project: Option<spiling_contracts::project::ProjectCommand>,
@@ -192,6 +193,7 @@ impl Workbench {
             queued_geometry: None,
             queued_host: None,
             queued_picker: None,
+            queued_reload: None,
             import_options: ModelImportOptions::default(),
             queued_manufacturing: None,
             queued_project: None,
@@ -818,6 +820,14 @@ impl eframe::App for Workbench {
             && let Some(host) = &mut self.host
         {
             match host.choose(frame, ctx, picker) {
+                Ok(()) => self.awaiting_serial = Some(self.state.serial),
+                Err(error) => self.local_problem = Some(error),
+            }
+        }
+        if let Some(definition_id) = self.queued_reload.take()
+            && let Some(host) = &mut self.host
+        {
+            match host.choose_reload(frame, ctx, definition_id) {
                 Ok(()) => self.awaiting_serial = Some(self.state.serial),
                 Err(error) => self.local_problem = Some(error),
             }

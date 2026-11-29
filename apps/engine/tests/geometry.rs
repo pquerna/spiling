@@ -2019,3 +2019,176 @@ async fn assembly_beyond_the_fine_scene_display_capacity_displays_every_part_coa
     }
     eprintln!("unique mesh bytes {}", summary.unique_mesh_bytes);
 }
+
+#[tokio::test]
+async fn reload_definition_remaps_face_rules_and_undoes_atomically() {
+    use spiling_contracts::manufacturing::{
+        FaceRuleKind, ManufacturingCommand, ManufacturingResponse, SemanticFaceRule,
+    };
+    use spiling_contracts::project::{ProjectCommand, ProjectResponse};
+    let mut client = EngineClient::spawn(ENGINE).await.unwrap();
+    let captured = import(&mut client, "box-mm.step", RigidPoseMm::IDENTITY).await;
+    let occ = occurrences(&mut client, &captured).await.remove(0);
+    let old_def_id = occ.definition_id.clone();
+
+    // Find an upward-facing top planar face on v1 (box-mm.step) and attach IronTop.
+    let face_page = match command(
+        &mut client,
+        GeometryCommand::GetFaceIndexPage {
+            session_id: captured.session_id.clone(),
+            definition_id: old_def_id.clone(),
+            offset: 0,
+        },
+    )
+    .await
+    {
+        GeometryResponse::FaceIndexPage { faces, .. } => faces,
+        other => panic!("unexpected face page: {other:?}"),
+    };
+    let mut top_face_id = None;
+    for row in &face_page {
+        let GeometryResponse::FaceInspection { inspection } = command(
+            &mut client,
+            GeometryCommand::InspectFace {
+                reference: FaceRef {
+                    session_id: captured.session_id.clone(),
+                    scene_revision: captured.revision,
+                    occurrence_id: occ.occurrence_id,
+                    definition_id: old_def_id.clone(),
+                    face_id: row.face_id.clone(),
+                },
+            },
+        )
+        .await
+        else {
+            panic!("expected face inspection");
+        };
+        if let Some(AnalyticSurfaceDescription::Plane { normal, .. }) =
+            inspection.face.geometry.analytic
+        {
+            let nz = if inspection.face.orientation {
+                normal[2]
+            } else {
+                -normal[2]
+            };
+            if nz >= 0.995 {
+                top_face_id = Some(row.face_id.clone());
+                break;
+            }
+        }
+    }
+    let top_face_id = top_face_id.expect("box-mm.step must have a top face");
+
+    let mut intent = set_bed_intent(&mut client, &captured).await;
+    intent.recipe.face_rules = vec![SemanticFaceRule {
+        occurrence_id: occ.occurrence_id,
+        face_id: top_face_id.clone(),
+        kind: FaceRuleKind::IronTop,
+    }];
+    assert!(matches!(
+        client
+            .manufacturing(ManufacturingCommand::SetIntent {
+                layout_id: captured.layout_id.clone(),
+                session_id: captured.session_id.clone(),
+                base_revision: project_revision(&client).await,
+                intent: intent.into(),
+            })
+            .await
+            .unwrap(),
+        ManufacturingResponse::Status { .. }
+    ));
+
+    // Create a distinct v2 STEP file (comment edited so source_hash & definition_id differ)
+    // with identical faces so all 6 faces classify as Preserved.
+    let dir = tempfile::tempdir().unwrap();
+    let v2_path = dir.path().join("box-mm-v2.step");
+    let v1_text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/geometry/box-mm.step"),
+    )
+    .unwrap();
+    std::fs::write(&v2_path, v1_text.replace("box-mm.step", "box-mm-v2.step")).unwrap();
+    let v2_native = NativePath::from_os_str(v2_path.as_os_str()).unwrap();
+
+    // 1. Preview-only reload returns correspondence diff without mutating scene/project.
+    let pre_rev = project_revision(&client).await;
+    let (preview_summary, preview_diff, preview_applied) = client
+        .reload_definition(
+            &captured,
+            pre_rev,
+            old_def_id.clone(),
+            v2_native.clone(),
+            ModelImportOptions::default(),
+            SourceDisplayDemand::Preview,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!preview_applied);
+    assert_eq!(preview_summary.revision, captured.revision);
+    assert_eq!(project_revision(&client).await, pre_rev);
+    assert_eq!(preview_diff.old_definition_id, old_def_id);
+    assert_ne!(preview_diff.new_definition_id, old_def_id);
+    assert_eq!(preview_diff.preserved_count, 6);
+    assert_eq!(preview_diff.needs_confirm_count, 0);
+    assert_eq!(preview_diff.removed_count, 0);
+
+    // 2. Commit reload atomically swaps definition and preserves semantic face rule.
+    let (reloaded_summary, reloaded_diff, applied) = client
+        .reload_definition(
+            &captured,
+            pre_rev,
+            old_def_id.clone(),
+            v2_native,
+            ModelImportOptions::default(),
+            SourceDisplayDemand::Preview,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(applied);
+    assert!(reloaded_summary.revision.get() > captured.revision.get());
+    assert_eq!(
+        reloaded_diff.new_definition_id,
+        preview_diff.new_definition_id
+    );
+    let new_occ = occurrences(&mut client, &reloaded_summary).await.remove(0);
+    assert_eq!(new_occ.definition_id, reloaded_diff.new_definition_id);
+    let ManufacturingResponse::Status {
+        intent: Some(after_intent),
+        ..
+    } = client
+        .manufacturing(ManufacturingCommand::Get {
+            layout_id: reloaded_summary.layout_id.clone(),
+            session_id: reloaded_summary.session_id.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected manufacturing status after reload");
+    };
+    assert_eq!(after_intent.recipe.face_rules.len(), 1);
+    assert_eq!(
+        after_intent.recipe.face_rules[0].kind,
+        FaceRuleKind::IronTop
+    );
+
+    // 3. Single-step Undo restores v1 definition & face rules cleanly.
+    assert!(matches!(
+        client
+            .project(ProjectCommand::Undo {
+                session_id: reloaded_summary.session_id.clone(),
+                base_revision: reloaded_summary.revision,
+            })
+            .await
+            .unwrap(),
+        ProjectResponse::SceneChanged { .. } | ProjectResponse::Status { .. }
+    ));
+    let undone_summary = scene(&mut client).await;
+    let undone_occ = occurrences(&mut client, &undone_summary).await.remove(0);
+    assert_eq!(undone_occ.definition_id, old_def_id);
+
+    client.shutdown().await.unwrap();
+}

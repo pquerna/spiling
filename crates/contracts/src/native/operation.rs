@@ -558,6 +558,11 @@ pub fn native_operation_view(
                     return Err("bed placement capture or outputs mismatch".into());
                 }
             }
+            JobResult::DefinitionReloaded { summary, .. } => {
+                if summary.session_id != session_id {
+                    return Err("definition reload capture session mismatch".into());
+                }
+            }
             JobResult::Scene { summary } => {
                 if summary.session_id != session_id {
                     return Err("scene result session mismatch".into());
@@ -845,6 +850,11 @@ impl TryFrom<rpc::NativeOperationResult> for JobResult {
                 summary: required(value.summary, "bed placement summary")?.try_into()?,
                 placement: required(value.placement, "bed placement")?.try_into()?,
             },
+            R::DefinitionReloaded(value) => Self::DefinitionReloaded {
+                summary: required(value.summary, "definition reload summary")?.try_into()?,
+                diff: required(value.diff, "definition reload diff")?.try_into()?,
+                applied: value.applied,
+            },
             R::ManufacturingCompiled(v) => {
                 let record: ManufacturingArtifactRecord =
                     required(v.record, "manufacturing record")?.try_into()?;
@@ -1031,6 +1041,15 @@ impl TryFrom<JobResult> for rpc::NativeOperationResult {
             JobResult::BedPlaced { summary, placement } => R::BedPlaced(rpc::BedPlacedResult {
                 summary: Some(summary.try_into()?),
                 placement: Some(placement.try_into()?),
+            }),
+            JobResult::DefinitionReloaded {
+                summary,
+                diff,
+                applied,
+            } => R::DefinitionReloaded(rpc::DefinitionReloadedResult {
+                summary: Some(summary.try_into()?),
+                diff: Some(diff.try_into()?),
+                applied,
             }),
             JobResult::ProjectSaved { info } => {
                 if info.save_uncertain {

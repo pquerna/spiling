@@ -115,6 +115,13 @@ enum Operation {
     OpticalReport,
     ApplyOptical(u16, [OpticalMaterialBinding; 2]),
     Import(NativePath, ModelImportOptions),
+    ReloadDefinition {
+        definition_id: Option<DefinitionId>,
+        source: NativePath,
+        options: ModelImportOptions,
+        preview_only: bool,
+        confirm_ambiguous: bool,
+    },
     Add(DefinitionId, RigidPoseMm),
     Pose(OccurrenceId, RigidPoseMm),
     /// The engine's one placement rule: the named part, or every part of
@@ -150,6 +157,8 @@ enum Operation {
     CheckInteriorDefault,
     Intent(Arc<ManufacturingIntent>),
     Infill(Option<SparseInfillPolicy>, Option<f64>),
+    AddFaceRule(SemanticFaceRule),
+    ClearFaceRules,
     EvaluateAlternative(Arc<ManufacturingIntent>),
     EvaluateOption(SourceHash),
     ListOptions,
@@ -222,6 +231,60 @@ fn intent(args: &mut impl Iterator<Item = OsString>) -> Result<ManufacturingInte
     }
     // The service owns specification validation; this is only bounded inert decoding.
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn parse_face_rule(spec: &str) -> Result<SemanticFaceRule, Error> {
+    let mut parts = spec.splitn(3, ':');
+    let occ_raw = parts
+        .next()
+        .ok_or("--face-rule expects <occurrence_id>:<face_id>:<rule>")?;
+    let face_raw = parts
+        .next()
+        .ok_or("--face-rule expects <occurrence_id>:<face_id>:<rule>")?;
+    let kind_raw = parts
+        .next()
+        .ok_or("--face-rule expects <occurrence_id>:<face_id>:<rule>")?;
+    let occurrence_id = OccurrenceId::new(occ_raw.parse()?)?;
+    let face_id = FaceId::parse(face_raw)?;
+    let kind = match kind_raw {
+        "cosmetic" | "cosmetic-no-seam" => FaceRuleKind::CosmeticNoSeam,
+        "bore-clearance" => FaceRuleKind::BoreFit {
+            class: BoreFitClass::Clearance,
+        },
+        "bore-heatset" => FaceRuleKind::BoreFit {
+            class: BoreFitClass::HeatSetInsert,
+        },
+        "bore-press" => FaceRuleKind::BoreFit {
+            class: BoreFitClass::PressFit,
+        },
+        "support-free" => FaceRuleKind::SupportFree,
+        "iron-top" => FaceRuleKind::IronTop,
+        other => {
+            if let Some(val) = other.strip_prefix("bore-offset=") {
+                FaceRuleKind::BoreFit {
+                    class: BoreFitClass::ExactOffset {
+                        radial_mm: val.parse()?,
+                    },
+                }
+            } else if let Some(val) = other.strip_prefix("reinforce=") {
+                FaceRuleKind::Reinforce {
+                    extra_perimeters: val.parse()?,
+                }
+            } else {
+                return Err(format!(
+                    "--face-rule kind must be cosmetic, bore-clearance, bore-heatset, bore-press, bore-offset=<mm>, support-free, iron-top, or reinforce=<1..6>, not {other:?}"
+                )
+                .into());
+            }
+        }
+    };
+    let rule = SemanticFaceRule {
+        occurrence_id,
+        face_id,
+        kind,
+    };
+    rule.validate()?;
+    Ok(rule)
 }
 fn appearance_json<T: serde::de::DeserializeOwned>(
     args: &mut impl Iterator<Item = OsString>,
@@ -313,6 +376,7 @@ pub fn parse(
     let mut read_only = mode == "inspect";
     let mut operations = Vec::new();
     let mut import_options = ModelImportOptions::default();
+    let mut confirm_ambiguous = false;
     let mut layout_style = LayoutStyle::Balanced;
     let mut plane = None;
     let mut output = None;
@@ -980,6 +1044,38 @@ pub fn parse(
                 path(&mut args, "--import")?,
                 std::mem::take(&mut import_options),
             )),
+            Some("--confirm-ambiguous") => {
+                confirm_ambiguous = true;
+            }
+            Some("--reload" | "--reload-preview") => {
+                let preview_only = arg == "--reload-preview";
+                let flag = if preview_only {
+                    "--reload-preview"
+                } else {
+                    "--reload"
+                };
+                let spec = text(&mut args, flag)?;
+                let (definition_id, source) = if let Some((id, p)) = spec.split_once('=') {
+                    (
+                        Some(DefinitionId::parse(id)?),
+                        NativePath::from_os_str(std::ffi::OsStr::new(p))?,
+                    )
+                } else {
+                    (None, NativePath::from_os_str(std::ffi::OsStr::new(&spec))?)
+                };
+                operations.push(Operation::ReloadDefinition {
+                    definition_id,
+                    source,
+                    options: std::mem::take(&mut import_options),
+                    preview_only,
+                    confirm_ambiguous: false,
+                });
+            }
+            Some("--face-rule") => {
+                let spec = text(&mut args, "--face-rule")?;
+                operations.push(Operation::AddFaceRule(parse_face_rule(&spec)?));
+            }
+            Some("--clear-face-rules") => operations.push(Operation::ClearFaceRules),
             Some("--add") => {
                 let id = DefinitionId::parse(text(&mut args, "--add")?)?;
                 let pose: RigidPoseMm = serde_json::from_str(&text(&mut args, "--add pose")?)?;
@@ -1019,6 +1115,13 @@ pub fn parse(
     }
     let mut defaults_ops = 0;
     for operation in &mut operations {
+        if let Operation::ReloadDefinition {
+            confirm_ambiguous: confirm,
+            ..
+        } = operation
+        {
+            *confirm = confirm_ambiguous;
+        }
         if let Operation::Defaults(_, q, s, si, p) = operation {
             defaults_ops += 1;
             *q = quality.unwrap_or(QualityPreset::Standard);
@@ -1044,6 +1147,10 @@ pub fn parse(
                 !matches!(
                     operation,
                     Operation::PrepareLayout(_)
+                        | Operation::ReloadDefinition {
+                            preview_only: true,
+                            ..
+                        }
                         | Operation::Analysis(analysis::Action::Run(..))
                         | Operation::Analysis(analysis::Action::Return(..))
                         | Operation::Analysis(analysis::Action::Saved(..))
@@ -2851,6 +2958,100 @@ async fn execute(
                     _ => return Err("unexpected infill update response".into()),
                 }
             }
+            Operation::AddFaceRule(rule) => {
+                label = "face_rule";
+                let (intent, base_revision) = match client
+                    .manufacturing(ManufacturingCommand::Get {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status {
+                        intent: Some(intent),
+                        info,
+                        ..
+                    } => (intent, info.revision),
+                    ManufacturingResponse::Status { intent: None, .. } => {
+                        return Err("--face-rule requires --material or --intent first".into());
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected manufacturing status response".into()),
+                };
+                let mut intent = Arc::unwrap_or_clone(intent);
+                let key = rule.kind.discriminant_key();
+                intent.recipe.face_rules.retain(|existing| {
+                    !(existing.occurrence_id == rule.occurrence_id
+                        && existing.face_id == rule.face_id
+                        && existing.kind.discriminant_key() == key)
+                });
+                intent.recipe.face_rules.push(rule.clone());
+                intent.validate()?;
+                match client
+                    .manufacturing(ManufacturingCommand::SetIntent {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                        base_revision,
+                        intent: Arc::new(intent),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status { .. } => {
+                        history.push(serde_json::json!({ "step": "face_rule", "rule": rule }));
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected face-rule update response".into()),
+                }
+            }
+            Operation::ClearFaceRules => {
+                label = "clear_face_rules";
+                let (intent, base_revision) = match client
+                    .manufacturing(ManufacturingCommand::Get {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status {
+                        intent: Some(intent),
+                        info,
+                        ..
+                    } => (intent, info.revision),
+                    ManufacturingResponse::Status { intent: None, .. } => {
+                        return Err(
+                            "--clear-face-rules requires --material or --intent first".into()
+                        );
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected manufacturing status response".into()),
+                };
+                let mut intent = Arc::unwrap_or_clone(intent);
+                intent.recipe.face_rules.clear();
+                intent.validate()?;
+                match client
+                    .manufacturing(ManufacturingCommand::SetIntent {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                        base_revision,
+                        intent: Arc::new(intent),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status { .. } => {
+                        history.push(serde_json::json!({ "step": "clear_face_rules" }));
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected clear-face-rules response".into()),
+                }
+            }
             Operation::Intent(intent) => {
                 label = "intent";
                 let base_revision = info(client).await?.revision;
@@ -3119,6 +3320,57 @@ async fn execute(
                 ) {
                     return Err("unexpected import result".into());
                 }
+            }
+            Operation::ReloadDefinition {
+                definition_id,
+                source,
+                options,
+                preview_only,
+                confirm_ambiguous,
+            } => {
+                label = if preview_only {
+                    "reload_preview"
+                } else {
+                    "reload"
+                };
+                let summary = geometry::scene(client, &session).await?;
+                let target_def = match definition_id {
+                    Some(id) => id,
+                    None => {
+                        let (defs, _) = geometry::records(client, &summary).await?;
+                        if defs.len() != 1 {
+                            return Err(format!(
+                                "--reload without <definition_id>= requires a single definition in the scene (found {})",
+                                defs.len()
+                            )
+                            .into());
+                        }
+                        defs[0].definition_id.clone()
+                    }
+                };
+                let project_revision = info(client).await?.revision;
+                let (_, diff, applied) = client
+                    .reload_definition(
+                        &summary,
+                        project_revision,
+                        target_def,
+                        source,
+                        options,
+                        display_demand,
+                        preview_only,
+                        confirm_ambiguous,
+                    )
+                    .await?;
+                history.push(serde_json::json!({
+                    "step": label,
+                    "applied": applied,
+                    "old_definition_id": diff.old_definition_id,
+                    "new_definition_id": diff.new_definition_id,
+                    "preserved": diff.preserved_count,
+                    "needs_confirm": diff.needs_confirm_count,
+                    "removed": diff.removed_count,
+                    "correspondences": diff.correspondences,
+                }));
             }
             Operation::Add(definition_id, pose) => {
                 label = "add";

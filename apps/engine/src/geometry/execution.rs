@@ -86,6 +86,11 @@ pub(crate) enum JobResult {
         summary: SceneSummary,
         placement: BedGroupPlacement,
     },
+    DefinitionReloaded {
+        summary: SceneSummary,
+        diff: CadRevisionDiff,
+        applied: bool,
+    },
     ProjectSaved {
         info: ProjectInfo,
     },

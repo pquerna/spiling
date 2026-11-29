@@ -202,6 +202,12 @@ pub enum Work {
         center_xy: bool,
         auto_orient: bool,
     },
+    ReloadDefinition {
+        old_definition_id: DefinitionId,
+        import: ImportRequest,
+        preview_only: bool,
+        confirm_ambiguous: bool,
+    },
     PrepareLayout(super::layout::Request),
 }
 /// The single bounded control slot keeps owned work inline, without per-job boxing.
@@ -282,6 +288,12 @@ pub enum Product {
     BedPlaced {
         moves: Vec<LayoutPlacement>,
         placement: BedGroupPlacement,
+    },
+    Reloaded {
+        imported: Option<Imported>,
+        diff: CadRevisionDiff,
+        preview_only: bool,
+        confirm_ambiguous: bool,
     },
     LayoutPrepared(LayoutProposal),
     Verified {
@@ -420,6 +432,7 @@ fn run(
             Work::Compile(_) => "compile",
             Work::Verify { .. } => "verify_or_export",
             Work::PlaceOnBed { .. } => "place_on_bed",
+            Work::ReloadDefinition { .. } => "reload_definition",
             _ => "other",
         };
         let started = std::env::var_os("SPILING_TRACE_SLICE_PHASES")
@@ -756,6 +769,66 @@ fn run(
                 })
             })()
             .map_err(|error: GeometryError| JobError::from(error)),
+            Work::ReloadDefinition {
+                old_definition_id,
+                import: import_request,
+                preview_only,
+                confirm_ambiguous,
+            } => (|| {
+                let old_resident = definitions.get(&old_definition_id).ok_or_else(|| {
+                    JobError::from(error(
+                        GeometryErrorCode::StaleRevision,
+                        "definition to reload is not resident",
+                    ))
+                })?;
+                let (mut parts, residents) = import(
+                    import_request,
+                    &definitions,
+                    &cancel,
+                    &mut display_work,
+                    &report,
+                    &mut |mesh| {
+                        *rejected_import.lock() = Some((job, mesh));
+                    },
+                )?;
+                if parts.len() != 1 {
+                    return Err(JobError::from(error(
+                        GeometryErrorCode::InvalidGeometry,
+                        format!(
+                            "CAD revision reload requires a single-part source file (found {} parts)",
+                            parts.len()
+                        ),
+                    )));
+                }
+                let (imported, _) = parts.remove(0);
+                let new_def = residents
+                    .iter()
+                    .find(|r| *r.definition.id() == imported.definition_id)
+                    .or_else(|| definitions.get(&imported.definition_id))
+                    .ok_or_else(|| {
+                        JobError::from(error(
+                            GeometryErrorCode::KernelFailure,
+                            "reloaded source definition was not materialized",
+                        ))
+                    })?;
+                let diff = spiling_geometry::correspondence::match_faces(
+                    old_definition_id,
+                    imported.definition_id.clone(),
+                    old_resident.definition.faces(),
+                    new_def.definition.faces(),
+                );
+                if !preview_only {
+                    for resident in residents {
+                        pending.insert(resident.definition.id().clone(), resident);
+                    }
+                }
+                Ok(Product::Reloaded {
+                    imported: (!preview_only).then_some(imported),
+                    diff,
+                    preview_only,
+                    confirm_ambiguous,
+                })
+            })(),
             Work::Verify { asset, output } => {
                 inspect_asset(&asset, output, &verified_receipts, &cancel).and_then(|inspection| {
                     let package = if output.delivery_package()

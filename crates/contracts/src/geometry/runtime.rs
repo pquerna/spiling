@@ -113,6 +113,19 @@ pub enum GeometryCommand {
         center_xy: bool,
         auto_orient: bool,
     },
+    /// Preview or atomically commit a `v1 -> v2` CAD source reload for one
+    /// definition, remapping preserved BREP face bindings in one undo step.
+    ReloadDefinition {
+        session_id: SessionId,
+        base_revision: SceneRevision,
+        project_revision: crate::project::ProjectRevision,
+        definition_id: DefinitionId,
+        source: NativePath,
+        options: ModelImportOptions,
+        display: SourceDisplayDemand,
+        preview_only: bool,
+        confirm_ambiguous: bool,
+    },
     GetArtifactPage {
         session_id: SessionId,
         artifact_id: ArtifactId,
@@ -203,6 +216,11 @@ pub enum JobResult {
     BedPlaced {
         summary: SceneSummary,
         placement: BedGroupPlacement,
+    },
+    DefinitionReloaded {
+        summary: SceneSummary,
+        diff: CadRevisionDiff,
+        applied: bool,
     },
     ProjectSaved {
         info: crate::project::ProjectInfo,

@@ -9,9 +9,10 @@ use spiling_contracts::{
     ArtifactView, MAX_CONTROL_BYTES,
     display::{validate_mesh_chunk, validate_section_chunk, validate_section_summary},
     geometry::{
-        ArtifactChunkMetadata, ArtifactSummary, BedGroupPlacement, GeometryCommand, GeometryError,
-        GeometryErrorCode, GeometryResponse, JobError, JobResult, MAX_GEOMETRY_CHUNK_BYTES,
-        OccurrenceId, SceneSummary, SessionId, SourceHash,
+        ArtifactChunkMetadata, ArtifactSummary, BedGroupPlacement, CadRevisionDiff, DefinitionId,
+        GeometryCommand, GeometryError, GeometryErrorCode, GeometryResponse, JobError, JobResult,
+        MAX_GEOMETRY_CHUNK_BYTES, ModelImportOptions, NativePath, OccurrenceId, SceneSummary,
+        SessionId, SourceDisplayDemand, SourceHash,
     },
     manufacturing::{
         DeliveryPackageDescriptor, MAX_DELIVERY_PACKAGE_BYTES, MAX_MANUFACTURING_BUNDLE_BYTES,
@@ -425,6 +426,17 @@ impl EngineRpc {
             GeometryCall::PlaceOnBed(request) => {
                 let operation = client
                     .place_on_bed(self.request(bounded(request)?))
+                    .await
+                    .map_err(rpc_error)?
+                    .into_inner();
+                Ok(GeometryResponse::OperationAccepted {
+                    operation: native::native_operation_view(&operation)
+                        .map_err(ClientError::Protocol)?,
+                })
+            }
+            GeometryCall::ReloadDefinition(request) => {
+                let operation = client
+                    .reload_definition(self.request(bounded(request)?))
                     .await
                     .map_err(rpc_error)?
                     .into_inner();
@@ -925,6 +937,81 @@ impl EngineRpc {
         Ok((summary, placement))
     }
 
+    /// Preview or atomically commit a `v1 -> v2` CAD source reload for one definition.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reload_definition(
+        &self,
+        scene: &SceneSummary,
+        project_revision: ProjectRevision,
+        definition_id: DefinitionId,
+        source: NativePath,
+        options: ModelImportOptions,
+        display: SourceDisplayDemand,
+        preview_only: bool,
+        confirm_ambiguous: bool,
+    ) -> Result<(SceneSummary, CadRevisionDiff, bool), ClientError> {
+        let response = self
+            .geometry(GeometryCommand::ReloadDefinition {
+                session_id: scene.session_id.clone(),
+                base_revision: scene.revision,
+                project_revision,
+                definition_id,
+                source,
+                options,
+                display,
+                preview_only,
+                confirm_ambiguous,
+            })
+            .await?;
+        let GeometryResponse::OperationAccepted { operation } = response else {
+            return Err(ClientError::Protocol(
+                "definition reload operation was not admitted".into(),
+            ));
+        };
+        let name = operation.name.clone();
+        let mut terminal = operation;
+        if !terminal.done {
+            let mut watch = self.watch_operation(name.clone()).await?;
+            loop {
+                let operation = watch.message().await.map_err(rpc_error)?.ok_or_else(|| {
+                    ClientError::Protocol(
+                        "definition reload observation ended before a terminal result".into(),
+                    )
+                })?;
+                if operation.name != name {
+                    return Err(ClientError::Protocol(
+                        "definition reload observation name mismatch".into(),
+                    ));
+                }
+                let operation = self.resolve_operation(operation).await?;
+                terminal =
+                    native::native_operation_view(&operation).map_err(ClientError::Protocol)?;
+                if terminal.done {
+                    break;
+                }
+            }
+        }
+        if let Some(error) = terminal.error {
+            return Err(domain_error(error));
+        }
+        let Some(JobResult::DefinitionReloaded {
+            summary,
+            diff,
+            applied,
+        }) = terminal.result
+        else {
+            return Err(ClientError::Protocol(
+                "definition reload result missing".into(),
+            ));
+        };
+        if summary.session_id != scene.session_id {
+            return Err(ClientError::Protocol(
+                "definition reload session mismatch".into(),
+            ));
+        }
+        Ok((summary, diff, applied))
+    }
+
     pub async fn fetch_stock_report(
         &self,
         record: &spiling_contracts::stock::StockMatchRecord,
@@ -1396,6 +1483,31 @@ impl EngineClient {
                 occurrence_id,
                 center_xy,
                 auto_orient,
+            )
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reload_definition(
+        &self,
+        scene: &SceneSummary,
+        project_revision: ProjectRevision,
+        definition_id: DefinitionId,
+        source: NativePath,
+        options: ModelImportOptions,
+        display: SourceDisplayDemand,
+        preview_only: bool,
+        confirm_ambiguous: bool,
+    ) -> Result<(SceneSummary, CadRevisionDiff, bool), ClientError> {
+        self.rpc
+            .reload_definition(
+                scene,
+                project_revision,
+                definition_id,
+                source,
+                options,
+                display,
+                preview_only,
+                confirm_ambiguous,
             )
             .await
     }

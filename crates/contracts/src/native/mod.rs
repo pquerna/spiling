@@ -6,6 +6,7 @@ use crate::{ArtifactView, geometry::*, rpc};
 mod analysis;
 mod appearance;
 mod bed_placement;
+mod cad_reload;
 mod color_naming;
 mod cost;
 mod error;

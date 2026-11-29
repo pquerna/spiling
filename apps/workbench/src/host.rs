@@ -85,6 +85,13 @@ pub struct ProcessEditReceipt {
     pub edit: spiling_contracts::process::ProcessEdit,
 }
 #[derive(Debug, Clone)]
+pub struct ReloadPreview {
+    pub definition_id: spiling_contracts::geometry::DefinitionId,
+    pub source: NativePath,
+    pub diff: spiling_contracts::geometry::CadRevisionDiff,
+}
+
+#[derive(Debug, Clone)]
 pub struct Snapshot {
     pub analysis_fasteners:
         Vec<Arc<spiling_contracts::analysis::fastener::AnalysisFastenerPreparation>>,
@@ -119,6 +126,7 @@ pub struct Snapshot {
     pub plate_edit: Option<Arc<PlateEditReceipt>>,
     pub process_edit: Option<Arc<ProcessEditReceipt>>,
     pub layout_proposal: Option<Arc<spiling_contracts::geometry::LayoutProposal>>,
+    pub reload_preview: Option<Arc<ReloadPreview>>,
     pub busy: bool,
     pub active_operation: bool,
     pub picker_open: bool,
@@ -162,6 +170,7 @@ impl Default for Snapshot {
             plate_edit: None,
             process_edit: None,
             layout_proposal: None,
+            reload_preview: None,
             busy: true,
             active_operation: false,
             picker_open: false,
@@ -226,6 +235,7 @@ pub enum Command {
     CancelSection,
     CancelReview,
     DiscardAlternative,
+    ClearReloadPreview,
     PinAlternativeReference { nonce: u64 },
     Diagnostic,
 }
@@ -238,6 +248,7 @@ pub enum Picker {
     Recover,
     Save,
     Import,
+    Reload,
     Intent,
     Material,
     MaterialCatalog,
@@ -254,6 +265,7 @@ impl Picker {
             Self::Recover => "Recover previous save from a Spiling project (.spil)",
             Self::Save => "Save Spiling project to a new .spil file",
             Self::Import => "Import STEP, STL or 3MF",
+            Self::Reload => "Reload CAD revision (STEP, STL or 3MF)",
             Self::Image => "Import height image PNG or canonical PGM",
             Self::Intent => "Load inert manufacturing intent JSON",
             Self::Material => "Select material and setup profile JSON",
@@ -277,6 +289,10 @@ enum Action {
         target: Option<NativePath>,
     },
     Import(NativePath),
+    ReloadPreview {
+        definition_id: spiling_contracts::geometry::DefinitionId,
+        source: NativePath,
+    },
     ImportWithOptions {
         source: NativePath,
         options: spiling_contracts::geometry::ModelImportOptions,
@@ -303,6 +319,7 @@ impl Action {
             Self::Open { .. } => "Open another project",
             Self::Save { .. } => "Save project",
             Self::Import(_) | Self::ImportWithOptions { .. } => "Import part",
+            Self::ReloadPreview { .. } => "Reload CAD revision",
             Self::ImportImage { .. } => "Import image and apply relief",
             Self::SetLibraryLocation(_) => "Choose My library",
             Self::LoadIntent(_) => "Load manufacturing intent",
@@ -392,6 +409,7 @@ impl Host {
             dialog: None,
             nonce: 0,
             executing: false,
+            pending_reload: None,
             section_task: None,
             section_cancel: Arc::new(AtomicBool::new(false)),
             optical_task: None,
@@ -508,7 +526,7 @@ impl Host {
         ctx: &egui::Context,
         picker: Picker,
     ) -> Result<(), String> {
-        self.choose_native(parent, ctx, picker, None, None)
+        self.choose_native(parent, ctx, picker, None, None, None)
     }
     pub fn choose_image(
         &mut self,
@@ -517,7 +535,7 @@ impl Host {
         request: crate::assets::ImageRequest,
     ) -> Result<(), String> {
         request.parameters.validate().map_err(|e| e.to_string())?;
-        self.choose_native(parent, ctx, Picker::Image, Some(request), None)
+        self.choose_native(parent, ctx, Picker::Image, Some(request), None, None)
     }
     pub fn choose_model(
         &mut self,
@@ -525,7 +543,15 @@ impl Host {
         ctx: &egui::Context,
         options: spiling_contracts::geometry::ModelImportOptions,
     ) -> Result<(), String> {
-        self.choose_native(parent, ctx, Picker::Import, None, Some(options))
+        self.choose_native(parent, ctx, Picker::Import, None, Some(options), None)
+    }
+    pub fn choose_reload(
+        &mut self,
+        parent: &eframe::Frame,
+        ctx: &egui::Context,
+        definition_id: spiling_contracts::geometry::DefinitionId,
+    ) -> Result<(), String> {
+        self.choose_native(parent, ctx, Picker::Reload, None, None, Some(definition_id))
     }
     fn choose_native(
         &mut self,
@@ -534,6 +560,7 @@ impl Host {
         picker: Picker,
         image: Option<crate::assets::ImageRequest>,
         import_options: Option<spiling_contracts::geometry::ModelImportOptions>,
+        reload_definition: Option<spiling_contracts::geometry::DefinitionId>,
     ) -> Result<(), String> {
         self.next_picker += 1;
         let id = self.next_picker;
@@ -550,6 +577,7 @@ impl Host {
             picker,
             Picker::AnalysisModel
                 | Picker::Import
+                | Picker::Reload
                 | Picker::Intent
                 | Picker::Material
                 | Picker::MaterialCatalog
@@ -561,7 +589,7 @@ impl Host {
                     .add_filter(
                         if picker == Picker::AnalysisModel {
                             "Analysis model JSON"
-                        } else if picker == Picker::Import {
+                        } else if matches!(picker, Picker::Import | Picker::Reload) {
                             "Model · STEP / STL / 3MF"
                         } else if picker == Picker::Image {
                             "Height image PNG / PGM"
@@ -572,7 +600,7 @@ impl Host {
                         } else {
                             "Manufacturing intent JSON"
                         },
-                        if picker == Picker::Import {
+                        if matches!(picker, Picker::Import | Picker::Reload) {
                             &["step", "stp", "stl", "3mf", "STEP", "STP", "STL", "3MF"][..]
                         } else if picker == Picker::Image {
                             &["png", "pgm"][..]
@@ -609,6 +637,13 @@ impl Host {
                                 .map(|source| Action::ImportImage {
                                     source,
                                     request: Box::new(request),
+                                })
+                                .map_err(|e| e.to_string())
+                        } else if let Some(definition_id) = reload_definition.clone() {
+                            NativePath::from_os_str(file.path().as_os_str())
+                                .map(|source| Action::ReloadPreview {
+                                    definition_id,
+                                    source,
                                 })
                                 .map_err(|e| e.to_string())
                         } else if let Some(options) = import_options {
@@ -653,6 +688,9 @@ fn selected_action(picker: Picker, path: &std::path::Path) -> Result<Action, Str
         Picker::Library => Action::SetLibraryLocation(path),
         Picker::Save => Action::Save { target: Some(path) },
         Picker::Import => Action::Import(path),
+        Picker::Reload => {
+            return Err("CAD reload requires a target definition".into());
+        }
         Picker::Intent => Action::LoadIntent(path),
         Picker::Material => Action::LoadMaterial(path),
         Picker::MaterialCatalog => Action::LoadMaterialCatalog(path),
@@ -712,6 +750,7 @@ struct Actor {
     dialog: Option<u64>,
     nonce: u64,
     executing: bool,
+    pending_reload: Option<(spiling_contracts::geometry::DefinitionId, NativePath)>,
     optical_task: Option<JoinHandle<Result<Arc<crate::assets::OpticalCapture>, ClientError>>>,
     mechanics_task: Option<JoinHandle<Result<Arc<crate::assets::MechanicsCapture>, ClientError>>>,
     mechanics_restore_key: Option<(ProjectId, spiling_contracts::geometry::SourceHash)>,
@@ -1577,6 +1616,15 @@ impl Actor {
                     self.problem("Engine is disconnected");
                     return;
                 };
+                if let GeometryCommand::ReloadDefinition {
+                    definition_id,
+                    source,
+                    preview_only: true,
+                    ..
+                } = &*command
+                {
+                    self.pending_reload = Some((definition_id.clone(), source.clone()));
+                }
                 match client.geometry(*command).await {
                     Ok(GeometryResponse::FaceInspection { inspection }) => {
                         self.state.inspection = Some(Arc::new(inspection))
@@ -1631,6 +1679,10 @@ impl Actor {
             Request::Command(Command::CancelReview) => {
                 self.clear_review();
                 self.state.message = "Review transfer cancelled; verify again to reload".into();
+            }
+            Request::Command(Command::ClearReloadPreview) => {
+                self.state.reload_preview = None;
+                self.pending_reload = None;
             }
             Request::Command(Command::DiscardAlternative) => {
                 if self.pending.is_some() {
@@ -1966,6 +2018,42 @@ impl Actor {
                 }
                 return;
             }
+            Action::ReloadPreview {
+                definition_id,
+                source,
+            } => {
+                let Some(project_revision) = self.state.project.as_ref().map(|p| p.revision) else {
+                    self.problem("No active project for CAD reload");
+                    return;
+                };
+                self.pending_reload = Some((definition_id.clone(), source.clone()));
+                let result = client
+                    .geometry(GeometryCommand::ReloadDefinition {
+                        session_id,
+                        base_revision,
+                        project_revision,
+                        definition_id,
+                        source,
+                        options: import_options,
+                        display: spiling_contracts::geometry::SourceDisplayDemand::Preview,
+                        preview_only: true,
+                        confirm_ambiguous: false,
+                    })
+                    .await;
+                match result {
+                    Ok(GeometryResponse::OperationAccepted { operation }) => {
+                        self.accept(operation, Receipt::Geometry, "CAD reload preview")
+                            .await
+                    }
+                    Ok(_) => self.problem("CAD reload preview returned an unexpected native reply"),
+                    Err(error) => {
+                        self.pending_reload = None;
+                        self.failure(error).await;
+                        self.refresh_after_failure().await;
+                    }
+                }
+                return;
+            }
             Action::Close
             | Action::Restart
             | Action::LoadAnalysisModel(_)
@@ -2207,6 +2295,24 @@ impl Actor {
                 if placement.outcome == spiling_contracts::geometry::BedGroupOutcome::DoesNotFit {
                     refusal =
                         Some("Doesn't fit the printer's build volume, even centred; nothing moved");
+                }
+            }
+            (Receipt::Geometry, Some(JobResult::DefinitionReloaded { diff, applied, .. }))
+                if completed =>
+            {
+                if *applied {
+                    self.state.reload_preview = None;
+                    self.pending_reload = None;
+                    self.state.message = format!(
+                        "Reloaded CAD revision ({} preserved · {} confirm · {} removed)",
+                        diff.preserved_count, diff.needs_confirm_count, diff.removed_count
+                    );
+                } else if let Some((definition_id, source)) = self.pending_reload.take() {
+                    self.state.reload_preview = Some(Arc::new(ReloadPreview {
+                        definition_id,
+                        source,
+                        diff: diff.clone(),
+                    }));
                 }
             }
             (

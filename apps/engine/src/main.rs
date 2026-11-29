@@ -375,6 +375,29 @@ impl geometry_server::Geometry for Service {
             self.jobs.start_native(self.native.clone(), input).await?,
         ))
     }
+    async fn reload_definition(
+        &self,
+        req: Request<ReloadDefinitionRequest>,
+    ) -> Result<Response<Operation>, Status> {
+        let mut req = req.into_inner();
+        let id = std::mem::take(&mut req.request_id);
+        let parent = req.parent.clone();
+        let preview_only = req.preview_only;
+        let digest = native_digest("Geometry.ReloadDefinition", &req);
+        let command = req.try_into().map_err(|e: String| {
+            request_error(spiling_contracts::native::geometry_request_status(&e))
+        })?;
+        let input = jobs::NativeAdmission {
+            parent,
+            request_id: id,
+            digest,
+            command: Control::Geometry(command),
+            reservation: if preview_only { 0 } else { 64 * 1024 * 1024 },
+        };
+        Ok(Response::new(
+            self.jobs.start_native(self.native.clone(), input).await?,
+        ))
+    }
 }
 #[tonic::async_trait]
 impl projects_server::Projects for Service {

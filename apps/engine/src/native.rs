@@ -583,6 +583,7 @@ fn publish_terminal(
         geometry::JobResult::ManufacturingPreflight { .. }
             | geometry::JobResult::LayoutPrepared { .. }
             | geometry::JobResult::BedPlaced { .. }
+            | geometry::JobResult::DefinitionReloaded { applied: false, .. }
             | geometry::JobResult::AnalysisFacePrepared { .. }
             | geometry::JobResult::AnalysisFastenerPrepared { .. }
             | geometry::JobResult::OpticalConstructionApplied { .. }
@@ -841,6 +842,15 @@ fn public_result(
         geometry::JobResult::BedPlaced { summary, placement } => {
             Public::BedPlaced { summary, placement }
         }
+        geometry::JobResult::DefinitionReloaded {
+            summary,
+            diff,
+            applied,
+        } => Public::DefinitionReloaded {
+            summary,
+            diff,
+            applied,
+        },
         geometry::JobResult::AnalysisFastenerPrepared { preparation } => {
             Public::AnalysisFastenerPrepared { preparation }
         }

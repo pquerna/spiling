@@ -148,6 +148,90 @@ impl Workbench {
                             {
                                 self.choose_occurrence(occurrence.occurrence_id);
                             }
+                            let writable = self
+                                .state
+                                .project
+                                .as_ref()
+                                .is_some_and(|p| !p.read_only);
+                            if ui
+                                .add_enabled(writable, egui::Button::new("Reload CAD…"))
+                                .on_hover_text(
+                                    "Reload this part from an updated STEP/STL/3MF revision and remap preserved BREP face rules",
+                                )
+                                .clicked()
+                            {
+                                self.queued_reload = Some(definition.record.definition_id.clone());
+                            }
+                            if let Some(preview) = self.state.reload_preview.clone()
+                                && preview.definition_id == definition.record.definition_id
+                            {
+                                ui.group(|ui| {
+                                    ui.strong("CAD reload preview");
+                                    ui.label(format!(
+                                        "{} preserved · {} confirm · {} removed",
+                                        preview.diff.preserved_count,
+                                        preview.diff.needs_confirm_count,
+                                        preview.diff.removed_count,
+                                    ));
+                                    if let (Some(hello), Some(project)) =
+                                        (self.state.hello.clone(), self.state.project.clone())
+                                    {
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    writable,
+                                                    egui::Button::new("Apply reload"),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.queued_geometry =
+                                                    Some(GeometryCommand::ReloadDefinition {
+                                                        session_id: hello.session_id.clone(),
+                                                        base_revision: scene.summary.revision,
+                                                        project_revision: project.revision,
+                                                        definition_id: preview
+                                                            .definition_id
+                                                            .clone(),
+                                                        source: preview.source.clone(),
+                                                        options: ModelImportOptions::default(),
+                                                        display: SourceDisplayDemand::Preview,
+                                                        preview_only: false,
+                                                        confirm_ambiguous: false,
+                                                    });
+                                            }
+                                            if preview.diff.needs_confirm_count > 0
+                                                && ui
+                                                    .add_enabled(
+                                                        writable,
+                                                        egui::Button::new(
+                                                            "Accept ambiguous & apply",
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                self.queued_geometry =
+                                                    Some(GeometryCommand::ReloadDefinition {
+                                                        session_id: hello.session_id.clone(),
+                                                        base_revision: scene.summary.revision,
+                                                        project_revision: project.revision,
+                                                        definition_id: preview
+                                                            .definition_id
+                                                            .clone(),
+                                                        source: preview.source.clone(),
+                                                        options: ModelImportOptions::default(),
+                                                        display: SourceDisplayDemand::Preview,
+                                                        preview_only: false,
+                                                        confirm_ambiguous: true,
+                                                    });
+                                            }
+                                            if ui.button("Cancel").clicked() {
+                                                self.queued_host =
+                                                    Some(crate::host::Command::ClearReloadPreview);
+                                            }
+                                        });
+                                    }
+                                });
+                            }
                             if let DefinitionDisplay::Unavailable { error } =
                                 &definition.record.display
                             {

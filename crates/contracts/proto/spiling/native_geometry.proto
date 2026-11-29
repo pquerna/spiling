@@ -23,6 +23,9 @@ service Geometry {
   rpc PlaceOnBed(PlaceOnBedRequest) returns (google.longrunning.Operation) {
     option (google.longrunning.operation_info) = { response_type: "NativeOperationResult" metadata_type: "NativeOperationMetadata" };
   }
+  rpc ReloadDefinition(ReloadDefinitionRequest) returns (google.longrunning.Operation) {
+    option (google.longrunning.operation_info) = { response_type: "NativeOperationResult" metadata_type: "NativeOperationMetadata" };
+  }
 }
 message ImportPartRequest {
   string parent = 1;
@@ -62,6 +65,45 @@ message BedGroupPlacement {
   BedGroupOutcome outcome = 1;
   AabbMm placed_bounds_mm = 2;
   AabbMm build_envelope_mm = 3;
+}
+message ReloadDefinitionRequest {
+  string parent = 1;
+  string request_id = 2;
+  uint32 base_revision = 3;
+  uint32 project_revision = 4;
+  string definition_id = 5;
+  NativePath source = 6;
+  ModelImportOptions options = 7;
+  SourceDisplayDemand display = 8;
+  bool preview_only = 9;
+  bool confirm_ambiguous = 10;
+}
+message FaceMatchPreserved {
+  string new_face_id = 1;
+  double confidence = 2;
+}
+message FaceMatchNeedsConfirm {
+  string candidate_face_id = 1;
+  string reason = 2;
+}
+message FaceMatchRemoved {
+  string reason = 1;
+}
+message FaceCorrespondence {
+  string old_face_id = 1;
+  oneof status {
+    FaceMatchPreserved preserved = 2;
+    FaceMatchNeedsConfirm needs_confirm = 3;
+    FaceMatchRemoved removed = 4;
+  }
+}
+message CadRevisionDiff {
+  string old_definition_id = 1;
+  string new_definition_id = 2;
+  repeated FaceCorrespondence correspondences = 3;
+  uint32 preserved_count = 4;
+  uint32 needs_confirm_count = 5;
+  uint32 removed_count = 6;
 }
 message GeometryRequest {
   oneof command {

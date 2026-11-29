@@ -1064,6 +1064,7 @@ pub enum GeometryCall {
     ImportPart(rpc::ImportPartRequest),
     StartSection(rpc::StartSectionRequest),
     PlaceOnBed(rpc::PlaceOnBedRequest),
+    ReloadDefinition(rpc::ReloadDefinitionRequest),
     PrepareLayout(rpc::PrepareLayoutRequest),
 }
 impl TryFrom<rpc::AddInstanceRequest> for GeometryCommand {
@@ -1299,6 +1300,38 @@ pub fn geometry_call(command: GeometryCommand, id: &str) -> Result<GeometryCall,
                 occurrence_id: occurrence_id.map(OccurrenceId::get),
                 auto_orient,
             }));
+        }
+        GeometryCommand::ReloadDefinition {
+            session_id,
+            base_revision,
+            project_revision,
+            definition_id,
+            source,
+            options,
+            display,
+            preview_only,
+            confirm_ambiguous,
+        } => {
+            return Ok(GeometryCall::ReloadDefinition(
+                rpc::ReloadDefinitionRequest {
+                    parent: format!("sessions/{}", session_id.as_str()),
+                    request_id: id.into(),
+                    base_revision: base_revision.get(),
+                    project_revision: project_revision.0,
+                    definition_id: definition_id.into(),
+                    source: Some(source.try_into()?),
+                    options: Some(rpc::ModelImportOptions {
+                        stl_unit: options
+                            .stl_unit
+                            .map(|u| rpc::SourceUnit::try_from(u).map(|u| u as i32))
+                            .transpose()?,
+                        source_plate: options.source_plate,
+                    }),
+                    display: rpc::SourceDisplayDemand::from(display) as i32,
+                    preview_only,
+                    confirm_ambiguous,
+                },
+            ));
         }
         GeometryCommand::AddInstance {
             session_id,
@@ -2076,6 +2109,10 @@ mod tests {
                 }
                 GeometryCall::PrepareLayout(request) => request.try_into().unwrap(),
                 GeometryCall::PlaceOnBed(request) => {
+                    assert_eq!(request.request_id, id.as_str());
+                    GeometryCommand::try_from(request).unwrap()
+                }
+                GeometryCall::ReloadDefinition(request) => {
                     assert_eq!(request.request_id, id.as_str());
                     GeometryCommand::try_from(request).unwrap()
                 }

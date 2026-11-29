@@ -163,12 +163,18 @@ message NativeOperationResult {
     // control frame: an immutable operation output read through ByteStream.
     Artifact staged = 23;
     BedPlacedResult bed_placed = 24;
+    DefinitionReloadedResult definition_reloaded = 25;
   }
   reserved 9;
 }
 message BedPlacedResult {
   SceneSummary summary = 1;
   BedGroupPlacement placement = 2;
+}
+message DefinitionReloadedResult {
+  SceneSummary summary = 1;
+  CadRevisionDiff diff = 2;
+  bool applied = 3;
 }
 
 // Presentation-only names. No project mutation, material assignment or color calibration.

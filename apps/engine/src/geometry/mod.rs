@@ -131,6 +131,7 @@ enum Purpose {
     },
     Section,
     PlaceOnBed,
+    ReloadDefinition,
     PrepareLayout,
     Open,
     Save,
@@ -210,6 +211,12 @@ enum PublicationKind {
     BedPlaced {
         edit: Option<(PreparedEdit, SceneRevision)>,
         placement: BedGroupPlacement,
+    },
+    DefinitionReloaded {
+        edit: Option<(PreparedEdit, SceneRevision)>,
+        definition: Option<DefinitionState>,
+        artifact: Option<(ArtifactId, Artifact)>,
+        diff: CadRevisionDiff,
     },
     LayoutPrepared(LayoutProposal),
     Verified {
@@ -517,6 +524,7 @@ impl Runtime {
                                 | Purpose::GetSurfaceImage
                                 | Purpose::PrepareLayout
                                 | Purpose::PlaceOnBed
+                                | Purpose::ReloadDefinition
                                 | Purpose::ImportAppearancePalette
                                 | Purpose::CompareAppearance
                                 | Purpose::RunAnalysis { .. }
@@ -895,6 +903,33 @@ impl Runtime {
                             Some(JobResult::BedPlaced {
                                 summary: self.summary(),
                                 placement,
+                            })
+                        }
+                        PublicationKind::DefinitionReloaded {
+                            edit,
+                            definition,
+                            artifact,
+                            diff,
+                        } => {
+                            let applied = edit.is_some();
+                            if let Some((edit, revision)) = edit {
+                                self.project.commit(edit).map_err(|e| {
+                                    format!("core definition reload ACK invariant: {e}")
+                                })?;
+                                if let Some(def) = definition {
+                                    self.definitions
+                                        .insert(def.record.definition_id.clone(), def);
+                                }
+                                if let Some((id, art)) = artifact {
+                                    self.artifacts.insert(id, art);
+                                }
+                                self.revision = revision;
+                                self.synchronize_native_pins();
+                            }
+                            Some(JobResult::DefinitionReloaded {
+                                summary: self.summary(),
+                                diff,
+                                applied,
                             })
                         }
                         PublicationKind::Verified {
@@ -1285,6 +1320,72 @@ impl Runtime {
                 };
                 Ok(Publication {
                     kind: PublicationKind::BedPlaced { edit, placement },
+                    artifact: None,
+                })
+            }
+            (
+                Purpose::ReloadDefinition,
+                Product::Reloaded {
+                    imported,
+                    diff,
+                    preview_only,
+                    confirm_ambiguous,
+                },
+            ) => {
+                if preview_only {
+                    return Ok(Publication {
+                        kind: PublicationKind::DefinitionReloaded {
+                            edit: None,
+                            definition: None,
+                            artifact: None,
+                            diff,
+                        },
+                        artifact: None,
+                    });
+                }
+                let imported = imported.ok_or_else(|| {
+                    error(
+                        GeometryErrorCode::KernelFailure,
+                        "reload commit missing imported source",
+                    )
+                })?;
+                let revision = self.revision.next()?;
+                let new_source = imported.source.clone();
+                let new_bounds = imported.bounds;
+                let snapshot = self.project.snapshot();
+                for occ in snapshot.occurrences.values() {
+                    if occ.definition_id == diff.old_definition_id {
+                        placement::scene_bounds(occ.pose, new_bounds)?;
+                    }
+                }
+                let face_remapping = diff.accepted_remapping(confirm_ambiguous);
+                let edit = self.project.prepare(Edit::ReloadDefinition {
+                    old_definition_id: diff.old_definition_id.clone(),
+                    new_source,
+                    face_remapping,
+                })?;
+                let artifact_id = active.artifact;
+                let (definition, artifact) = self.prepare_definition(imported, artifact_id, 0)?;
+                if let Some(def) = &definition
+                    && (self.definitions.len()
+                        + usize::from(!self.definitions.contains_key(&def.record.definition_id))
+                        > MAX_DEFINITIONS as usize
+                        || self.definitions.values().map(|d| d.vertices).sum::<u32>()
+                            + def.vertices
+                            > MAX_DISPLAY_VERTICES
+                        || self.definitions.values().map(|d| d.triangles).sum::<u32>()
+                            + def.triangles
+                            > MAX_DISPLAY_TRIANGLES)
+                {
+                    return Err(resource("reload exceeds retained/staged scene budget").into());
+                }
+                Ok(Publication {
+                    kind: PublicationKind::DefinitionReloaded {
+                        edit: Some((edit, revision)),
+                        definition,
+                        artifact: artifact.map(|a| (artifact_id, a)),
+                        diff,
+                    },
                     artifact: None,
                 })
             }
@@ -1789,6 +1890,74 @@ impl Runtime {
                     center_xy,
                     auto_orient,
                 })
+            }
+            GeometryCommand::ReloadDefinition {
+                session_id,
+                base_revision,
+                project_revision,
+                definition_id,
+                source,
+                options,
+                display,
+                preview_only,
+                confirm_ambiguous,
+            } => {
+                self.base(&session_id, base_revision)?;
+                source.validate()?;
+                if project_revision != self.project.info().revision {
+                    return Err(stale());
+                }
+                if self.active.is_some() {
+                    return Err(busy());
+                }
+                if !preview_only && self.project.info().read_only {
+                    return Ok(Reply::Geometry(GeometryResponse::ProjectError {
+                        error: project_error(ProjectErrorCode::ReadOnly, "project is read-only"),
+                    }));
+                }
+                if !self.project.snapshot().sources.contains_key(&definition_id) {
+                    return Err(unknown());
+                }
+                let vertices = self.definitions.values().map(|d| d.vertices).sum::<u32>();
+                let triangles = self.definitions.values().map(|d| d.triangles).sum::<u32>();
+                let bytes = self.definitions.values().map(|d| d.bytes).sum::<u32>();
+                let allowed_reuse = self.definitions.keys().cloned().collect();
+                let retained_source_bytes = match self.project.retained_source_bytes() {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        return Ok(Reply::Geometry(GeometryResponse::ProjectError { error }));
+                    }
+                };
+                let effective_display = if preview_only {
+                    SourceDisplayDemand::None
+                } else {
+                    display
+                };
+                self.start(
+                    Purpose::ReloadDefinition,
+                    if preview_only {
+                        0
+                    } else {
+                        MAX_SCENE_MESH_BYTES
+                    },
+                    move |_, _, _| Work::ReloadDefinition {
+                        old_definition_id: definition_id,
+                        import: worker::ImportRequest {
+                            display: effective_display,
+                            source,
+                            options,
+                            allowed_reuse,
+                            retained_source_bytes,
+                            budget: worker::MeshBudget {
+                                vertices: MAX_DISPLAY_VERTICES - vertices,
+                                triangles: MAX_DISPLAY_TRIANGLES - triangles,
+                                bytes: MAX_SCENE_MESH_BYTES - bytes,
+                            },
+                        },
+                        preview_only,
+                        confirm_ambiguous,
+                    },
+                )
             }
             GeometryCommand::AddInstance {
                 session_id,
@@ -2923,6 +3092,7 @@ impl Runtime {
             Purpose::Section => "sectioning",
             Purpose::PrepareLayout => "finding_and_verifying_layout",
             Purpose::PlaceOnBed => "placing_parts_on_bed",
+            Purpose::ReloadDefinition => "reloading_cad_definition",
             Purpose::Open => "opening",
             Purpose::Save => "saving",
             Purpose::StorageMaintenance => "maintaining_storage",

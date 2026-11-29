@@ -333,6 +333,7 @@ fn test_actor(root: &std::path::Path) -> Actor {
         dialog: None,
         nonce: 0,
         executing: false,
+        pending_reload: None,
         optical_task: None,
         stock_task: None,
         diagnostic_task: None,
