@@ -1741,6 +1741,7 @@ impl TryFrom<rpc::PlanarPrintRecipe> for PlanarPrintRecipe {
                             {
                                 rpc::BrimPlacement::Always => BrimPlacement::Always,
                                 rpc::BrimPlacement::NarrowTall => BrimPlacement::NarrowTall,
+                                rpc::BrimPlacement::AutoCorners => BrimPlacement::AutoCorners,
                                 rpc::BrimPlacement::Unspecified => {
                                     return Err("unspecified brim placement".into());
                                 }
@@ -1794,6 +1795,16 @@ impl TryFrom<rpc::PlanarPrintRecipe> for PlanarPrintRecipe {
                             length_mm: s.length_mm,
                             start_height_fraction: s.start_height_fraction,
                         }
+                    }
+                },
+                compensation: {
+                    let c = required(value.compensation, "dimensional compensation")?;
+                    DimensionalCompensation {
+                        elephant_foot_mm: c.elephant_foot_mm,
+                        hole_compensation_mm: c.hole_compensation_mm,
+                        small_hole_max_diameter_mm: c.small_hole_max_diameter_mm,
+                        xy_scale_factor: c.xy_scale_factor,
+                        z_scale_factor: c.z_scale_factor,
                     }
                 },
             },
@@ -1850,6 +1861,7 @@ impl TryFrom<PlanarPrintRecipe> for rpc::PlanarPrintRecipe {
                 placement: match b.placement {
                     BrimPlacement::Always => rpc::BrimPlacement::Always,
                     BrimPlacement::NarrowTall => rpc::BrimPlacement::NarrowTall,
+                    BrimPlacement::AutoCorners => rpc::BrimPlacement::AutoCorners,
                 } as i32,
             }),
             road_tolerances: Some(rpc::RoadTolerances {
@@ -1893,6 +1905,13 @@ impl TryFrom<PlanarPrintRecipe> for rpc::PlanarPrintRecipe {
                         start_height_fraction,
                     }),
                 }),
+            }),
+            compensation: Some(rpc::DimensionalCompensation {
+                elephant_foot_mm: value.compensation.elephant_foot_mm,
+                hole_compensation_mm: value.compensation.hole_compensation_mm,
+                small_hole_max_diameter_mm: value.compensation.small_hole_max_diameter_mm,
+                xy_scale_factor: value.compensation.xy_scale_factor,
+                z_scale_factor: value.compensation.z_scale_factor,
             }),
         })
     }

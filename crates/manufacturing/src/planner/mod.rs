@@ -16,6 +16,7 @@ use neighborhood::SkinNeighborhoods;
 mod bonds;
 pub(crate) mod cathedral;
 mod combined;
+mod compensation;
 mod exposure;
 mod native;
 mod partition;
@@ -532,6 +533,7 @@ fn admit_schedule<'model>(
     {
         startup_wall = None;
     }
+    let compensated_prefix_len = sections.len();
     let mut index = sections.last().map_or(0, |section| section.end);
     let mut native_slab_end = index;
     let mut native_slab_start = 0u32;
@@ -958,6 +960,13 @@ fn admit_schedule<'model>(
         index = end;
     }
     *source_sections = tolerant::SectionStore::default();
+    compensation::apply(
+        &mut sections,
+        compensated_prefix_len,
+        input.intent,
+        &native_surfaces,
+        cancel,
+    )?;
     timing.mark("source_sections_and_domains");
     let native_retained_points = retained_points;
     let retained_support_native_bytes = void_memo.retained_bytes();
@@ -2763,6 +2772,7 @@ fn admit_schedule<'model>(
     }
 }
 
+#[derive(Clone)]
 struct SectionSpan {
     start: u32,
     end: u32,
@@ -2774,7 +2784,7 @@ struct SectionSpan {
     source_area_mm2: f64,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct ProcessDomain {
     material: Arc<MultiPolygon<f64>>,
     coverage: ProcessRegionCoverage,

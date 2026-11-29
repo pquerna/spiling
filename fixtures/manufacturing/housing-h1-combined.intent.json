@@ -276,6 +276,13 @@
     },
     "scarf_seam": {
       "kind": "disabled"
+    },
+    "compensation": {
+      "elephant_foot_mm": 0.0,
+      "hole_compensation_mm": 0.0,
+      "small_hole_max_diameter_mm": 12.0,
+      "xy_scale_factor": 1.0,
+      "z_scale_factor": 1.0
     }
   }
 }

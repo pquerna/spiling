@@ -1,0 +1,289 @@
+// SPDX-FileCopyrightText: 2026 Spiling contributors
+// SPDX-License-Identifier: OSL-3.0
+
+//! Deterministic dimensional fit & thermal shrinkage compensation applied to
+//! sliced material sections before wall, skin, infill, support and adhesion
+//! construction:
+//!
+//! 1. Uniform XY polymer shrinkage scaling around the plate footprint centroid
+//!    (refused if scaling would leave the printer build envelope).
+//! 2. Radial small-bore compensation on interior hole rings up to
+//!    `small_hole_max_diameter_mm` (guarded against breaching the outer wall).
+//! 3. Layer-0 elephant's foot inward inset on outer boundaries, protected by a
+//!    thin-feature survival guard so narrow features never disappear.
+
+use super::region::offset_admitted;
+use super::{NativeSurfaceSpan, SectionSpan, boolean_budget};
+use crate::{check_cancel, error};
+use geo::{Area, BooleanOps, BoundingRect, Coord, LineString, MultiPolygon, Polygon};
+use spiling_contracts::manufacturing::*;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+pub(super) fn apply(
+    sections: &mut Vec<SectionSpan>,
+    already_compensated: usize,
+    intent: &ManufacturingIntent,
+    native_surfaces: &[NativeSurfaceSpan],
+    cancel: &AtomicBool,
+) -> Result<(), ManufacturingError> {
+    let comp = intent.recipe.compensation;
+    if comp.is_identity()
+        || already_compensated >= sections.len()
+        || matches!(intent.printer.workflow, JobWorkflow::FixedDualMarlin { .. })
+        || !native_surfaces.is_empty()
+    {
+        return Ok(());
+    }
+
+    // 1. Uniform XY polymer shrinkage scaling around global material centroid.
+    if (comp.xy_scale_factor - 1.0).abs() > 1e-12 {
+        scale_xy(
+            sections,
+            already_compensated,
+            comp.xy_scale_factor,
+            &intent.printer,
+            cancel,
+        )?;
+    }
+
+    // 2. Small vertical bore radial compensation on interior hole rings.
+    if comp.hole_compensation_mm.abs() > 1e-12 {
+        for span in sections[already_compensated..].iter_mut() {
+            check_cancel(cancel)?;
+            if span.material.0.is_empty() {
+                continue;
+            }
+            if !span.material.0.iter().any(|p| !p.interiors().is_empty()) {
+                continue;
+            }
+            let updated = compensate_holes(
+                &span.material,
+                comp.hole_compensation_mm,
+                comp.small_hole_max_diameter_mm,
+                cancel,
+            )?;
+            span.material = Arc::new(updated);
+        }
+    }
+
+    // 3. Layer-0 elephant's foot inward inset with thin-feature survival guard.
+    if already_compensated == 0
+        && comp.elephant_foot_mm > 0.0
+        && let Some(first_idx) = sections.iter().position(|s| s.start == 0)
+        && !sections[first_idx].material.0.is_empty()
+    {
+        if sections[first_idx].end > 1 {
+            let mut rest = sections[first_idx].clone();
+            rest.start = 1;
+            sections[first_idx].end = 1;
+            sections.insert(first_idx + 1, rest);
+        }
+        let eroded =
+            apply_elephant_foot(&sections[first_idx].material, comp.elephant_foot_mm, cancel)?;
+        sections[first_idx].material = Arc::new(eroded);
+    }
+
+    // Keep source_area_mm2 and process_domains consistent with the compensated
+    // material sections so regional ownership accounting remains exact.
+    for span in sections[already_compensated..].iter_mut() {
+        check_cancel(cancel)?;
+        let mat = span.material.as_ref();
+        span.source_area_mm2 = mat.unsigned_area();
+        if span.process_domains.len() == 1 {
+            span.process_domains[0].material = Arc::clone(&span.material);
+        } else {
+            for domain in &mut span.process_domains {
+                boolean_budget(domain.material.as_ref(), mat, cancel)?;
+                domain.material = Arc::new(domain.material.as_ref().intersection(mat));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn scale_xy(
+    sections: &mut [SectionSpan],
+    start: usize,
+    factor: f64,
+    printer: &PrinterSpecification,
+    cancel: &AtomicBool,
+) -> Result<(), ManufacturingError> {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for span in sections.iter() {
+        if let Some(rect) = span.material.bounding_rect() {
+            min_x = min_x.min(rect.min().x);
+            max_x = max_x.max(rect.max().x);
+            min_y = min_y.min(rect.min().y);
+            max_y = max_y.max(rect.max().y);
+        }
+    }
+    if !min_x.is_finite() {
+        return Ok(());
+    }
+    let cx = 0.5 * (min_x + max_x);
+    let cy = 0.5 * (min_y + max_y);
+    let sx_min = cx + (min_x - cx) * factor;
+    let sx_max = cx + (max_x - cx) * factor;
+    let sy_min = cy + (min_y - cy) * factor;
+    let sy_max = cy + (max_y - cy) * factor;
+    let env = &printer.build_envelope;
+    if sx_min < env.min[0] || sx_max > env.max[0] || sy_min < env.min[1] || sy_max > env.max[1] {
+        return Err(error(
+            ManufacturingErrorCode::UnsupportedGeometry,
+            "XY shrinkage compensation scales material outside the printer build envelope",
+        ));
+    }
+    let map_ring = |ring: &LineString<f64>| {
+        LineString(
+            ring.0
+                .iter()
+                .map(|c| Coord {
+                    x: cx + (c.x - cx) * factor,
+                    y: cy + (c.y - cy) * factor,
+                })
+                .collect(),
+        )
+    };
+    for span in sections[start..].iter_mut() {
+        check_cancel(cancel)?;
+        if span.material.0.is_empty() {
+            continue;
+        }
+        let scaled = MultiPolygon(
+            span.material
+                .0
+                .iter()
+                .map(|poly| {
+                    Polygon::new(
+                        map_ring(poly.exterior()),
+                        poly.interiors().iter().map(map_ring).collect(),
+                    )
+                })
+                .collect(),
+        );
+        span.material = Arc::new(scaled);
+        for domain in &mut span.process_domains {
+            let scaled_dom = MultiPolygon(
+                domain
+                    .material
+                    .0
+                    .iter()
+                    .map(|poly| {
+                        Polygon::new(
+                            map_ring(poly.exterior()),
+                            poly.interiors().iter().map(map_ring).collect(),
+                        )
+                    })
+                    .collect(),
+            );
+            domain.material = Arc::new(scaled_dom);
+        }
+    }
+    Ok(())
+}
+
+fn compensate_holes(
+    material: &MultiPolygon<f64>,
+    delta_mm: f64,
+    max_diameter_mm: f64,
+    cancel: &AtomicBool,
+) -> Result<MultiPolygon<f64>, ManufacturingError> {
+    let mut out = Vec::with_capacity(material.0.len());
+    for poly in &material.0 {
+        check_cancel(cancel)?;
+        if poly.interiors().is_empty() {
+            out.push(poly.clone());
+            continue;
+        }
+        let base_area = poly.unsigned_area();
+        let mut current = MultiPolygon(vec![poly.clone()]);
+        for hole in poly.interiors() {
+            check_cancel(cancel)?;
+            let Some(rect) = hole.bounding_rect() else {
+                continue;
+            };
+            let diameter = rect.width().max(rect.height());
+            if max_diameter_mm > 0.0 && diameter > max_diameter_mm {
+                continue;
+            }
+            let hole_poly = MultiPolygon(vec![Polygon::new(hole.clone(), Vec::new())]);
+            let adjusted = offset_admitted(
+                &hole_poly,
+                delta_mm,
+                |_, bytes, overlay| {
+                    if let Some((a, b)) = overlay {
+                        boolean_budget(a, b, cancel)?;
+                    }
+                    if bytes > crate::working_set::bytes() {
+                        return Err(error(
+                            ManufacturingErrorCode::ResourceLimit,
+                            "hole compensation offset exceeds working set",
+                        ));
+                    }
+                    Ok(())
+                },
+                cancel,
+            )?;
+            let candidate = if delta_mm > 0.0 {
+                boolean_budget(&current, &adjusted, cancel)?;
+                current.difference(&adjusted)
+            } else {
+                // Shrinking a hole adds material inside the original hole ring
+                // outside the smaller adjusted hole.
+                boolean_budget(&hole_poly, &adjusted, cancel)?;
+                let fill_back = hole_poly.difference(&adjusted);
+                boolean_budget(&current, &fill_back, cancel)?;
+                current.union(&fill_back)
+            };
+            // Guard: never collapse the owning solid island.
+            if !candidate.0.is_empty() && candidate.unsigned_area() >= 0.5 * base_area {
+                current = candidate;
+            }
+        }
+        out.extend(current.0);
+    }
+    Ok(MultiPolygon(out))
+}
+
+fn apply_elephant_foot(
+    material: &MultiPolygon<f64>,
+    inset_mm: f64,
+    cancel: &AtomicBool,
+) -> Result<MultiPolygon<f64>, ManufacturingError> {
+    let mut out = Vec::with_capacity(material.0.len());
+    for poly in &material.0 {
+        check_cancel(cancel)?;
+        let base_area = poly.unsigned_area();
+        let single = MultiPolygon(vec![poly.clone()]);
+        let eroded = offset_admitted(
+            &single,
+            -inset_mm,
+            |_, bytes, overlay| {
+                if let Some((a, b)) = overlay {
+                    boolean_budget(a, b, cancel)?;
+                }
+                if bytes > crate::working_set::bytes() {
+                    return Err(error(
+                        ManufacturingErrorCode::ResourceLimit,
+                        "elephant foot offset exceeds working set",
+                    ));
+                }
+                Ok(())
+            },
+            cancel,
+        )?;
+        // Thin-feature survival guard: keep the eroded polygon only if it
+        // survives with at least half its area so thin walls/fins never vanish.
+        if !eroded.0.is_empty() && eroded.unsigned_area() >= 0.5 * base_area {
+            out.extend(eroded.0);
+        } else {
+            out.push(poly.clone());
+        }
+    }
+    Ok(MultiPolygon(out))
+}

@@ -232,7 +232,7 @@ homes: boolean, position: PositionEffect, levelling: LevellingEffect, bed: Therm
  */
 motors_off: boolean, };
 
-export type BrimPlacement = "always" | "narrow_tall";
+export type BrimPlacement = "always" | "narrow_tall" | "auto_corners";
 
 export type BrimPolicy = {
 /**
@@ -411,6 +411,34 @@ connectors?: Array<ConnectorRun>,
 overhangs?: Array<OverhangRun>, };
 
 export type DiaphragmPolygonMm = { outer: Array<[number, number]>, holes: Array<Array<[number, number]>>, };
+
+export type DimensionalCompensation = {
+/**
+ * Inward inset of layer-0 outer boundaries (mm, 0.0..=0.5) to cancel
+ * first-layer build-plate squish ("elephant's foot"). Guarded against
+ * collapsing thin features.
+ */
+elephant_foot_mm: number,
+/**
+ * Radial expansion of small interior vertical bores (mm, -0.5..=0.5) to
+ * cancel inward chord/thermal shrinkage on holes.
+ */
+hole_compensation_mm: number,
+/**
+ * Maximum interior hole diameter (mm, 0.0..=50.0) receiving automatic
+ * `hole_compensation_mm` (0.0 applies to all interior holes).
+ */
+small_hole_max_diameter_mm: number,
+/**
+ * Uniform XY polymer shrinkage scale compensation factor (0.98..=1.05;
+ * 1.0 = unscaled, e.g. 1.006 compensates 0.6% ABS/ASA XY shrinkage).
+ */
+xy_scale_factor: number,
+/**
+ * Uniform Z polymer shrinkage scale compensation factor (0.98..=1.05;
+ * 1.0 = unscaled).
+ */
+z_scale_factor: number, };
 
 export type DisplayProfile = "mesh-trimmed-mm-0.05-v2" | "mesh-tolerant-mm-0.05-v1" | "mesh-tolerant-mm-0.2-v1" | "mesh-tolerant-mm-1-v1";
 
@@ -1127,7 +1155,12 @@ top_surface: TopSurfacePolicy,
 /**
  * Gradual Z-ramp / complementary-flow scarf seam for smooth closed outer walls.
  */
-scarf_seam: ScarfSeamPolicy, };
+scarf_seam: ScarfSeamPolicy,
+/**
+ * Dimensional fit & thermal shrinkage compensation (elephant's foot, small
+ * vertical bores, XY/Z polymer shrinkage scale).
+ */
+compensation: DimensionalCompensation, };
 
 export type PlanarRegionCoverage = { section_area_mm2: number, source_section_area_mm2: number, surface_added_area_mm2: number, wall_area_mm2: number, bottom_skin_area_mm2: number, top_skin_area_mm2: number, solid_interior_area_mm2: number, sparse_interior_area_mm2: number, intentional_void_area_mm2: number, protected_hole_area_mm2: number, nominal_deposition_volume_mm3: number,
 /**

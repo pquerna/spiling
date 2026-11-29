@@ -219,6 +219,7 @@ pub(super) fn fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
             role_accelerations: None,
             top_surface: TopSurfacePolicy::default(),
             scarf_seam: ScarfSeamPolicy::Disabled,
+            compensation: DimensionalCompensation::default(),
             first_layer_height_mm: None,
             skirt: None,
             brim: None,

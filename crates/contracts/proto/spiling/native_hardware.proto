@@ -53,6 +53,14 @@ message PlanarPrintRecipe {
   RoleAccelerations role_accelerations = 31;
   TopSurfacePolicy top_surface = 32;
   ScarfSeamPolicy scarf_seam = 33;
+  DimensionalCompensation compensation = 34;
+}
+message DimensionalCompensation {
+  double elephant_foot_mm = 1;
+  double hole_compensation_mm = 2;
+  double small_hole_max_diameter_mm = 3;
+  double xy_scale_factor = 4;
+  double z_scale_factor = 5;
 }
 message IroningPolicy {
   double flow_fraction = 1;
@@ -117,6 +125,7 @@ enum BrimPlacement {
   BRIM_PLACEMENT_UNSPECIFIED = 0;
   BRIM_PLACEMENT_ALWAYS = 1;
   BRIM_PLACEMENT_NARROW_TALL = 2;
+  BRIM_PLACEMENT_AUTO_CORNERS = 3;
 }
 message BrimPolicy {
   double width_mm = 1;

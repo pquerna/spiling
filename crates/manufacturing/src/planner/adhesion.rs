@@ -151,6 +151,17 @@ pub(super) fn plan(
             if summary.brim_paths > 0 {
                 summary.brim_islands = islands.len() as u32;
             }
+        } else if brim.placement == BrimPlacement::AutoCorners {
+            // Circular mouse-ear brim tabs on sharp (<= 105°) convex bed-contact
+            // corners for islands that did not trigger full NarrowTall brim.
+            let (ear_paths, ear_islands, dropped) =
+                plan_mouse_ears(material, &support, brim, spacing, &fits, &loop_path, cancel)?;
+            summary.brim_loops_outside_envelope = dropped;
+            summary.brim_paths = ear_paths.len() as u32;
+            if summary.brim_paths > 0 {
+                summary.brim_islands = ear_islands;
+            }
+            added.extend(ear_paths);
         }
     }
 
@@ -447,7 +458,7 @@ fn brimmed_islands(
     }
     let mut selected: Vec<bool> = match brim.placement {
         BrimPlacement::Always => vec![true; bounds.len()],
-        BrimPlacement::NarrowTall => {
+        BrimPlacement::NarrowTall | BrimPlacement::AutoCorners => {
             // An island's base is its first-layer outline grown by the
             // material above it within the bottom skin thickness, so a part
             // touching the bed along a fillet or chamfer is measured by the
@@ -515,4 +526,138 @@ fn overlaps(a: &Rect<f64>, b: &Rect<f64>, margin: f64) -> bool {
         && b.min().x - margin <= a.max().x
         && a.min().y - margin <= b.max().y
         && b.min().y - margin <= a.max().y
+}
+
+/// Plan circular mouse-ear brim loops around sharp (<= 105°) convex bed-contact
+/// corners of first-layer islands. Each loop stays strictly outside the part
+/// and support footprint while attaching cleanly at `brim.separation_mm`.
+fn plan_mouse_ears(
+    material: &MultiPolygon<f64>,
+    support: &MultiPolygon<f64>,
+    brim: &BrimPolicy,
+    spacing: f64,
+    fits: &impl Fn(&LineString<f64>) -> bool,
+    loop_path: &impl Fn(DepositionKind, &LineString<f64>) -> DepositionPath,
+    cancel: &AtomicBool,
+) -> Result<(Vec<DepositionPath>, u32, u32), ManufacturingError> {
+    let ear_radius = brim.width_mm.max(2.0 * spacing);
+    let mut discs: Vec<Polygon<f64>> = Vec::new();
+    let mut island_has_corner = 0u32;
+    for poly in &material.0 {
+        check_cancel(cancel)?;
+        let pts = &poly.exterior().0;
+        if pts.len() < 4 {
+            continue;
+        }
+        let n = pts.len() - 1;
+        let mut area2 = 0.0;
+        for i in 0..n {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            area2 += a.x * b.y - b.x * a.y;
+        }
+        if area2.abs() <= 1e-9 {
+            continue;
+        }
+        let mut found = false;
+        for i in 0..n {
+            let prev = pts[(i + n - 1) % n];
+            let curr = pts[i];
+            let next = pts[(i + 1) % n];
+            let (ux, uy) = (curr.x - prev.x, curr.y - prev.y);
+            let (vx, vy) = (next.x - curr.x, next.y - curr.y);
+            let lu = ux.hypot(uy);
+            let lv = vx.hypot(vy);
+            if lu < 1.0 || lv < 1.0 {
+                continue;
+            }
+            let (ux, uy) = (ux / lu, uy / lu);
+            let (vx, vy) = (vx / lv, vy / lv);
+            let cross = ux * vy - uy * vx;
+            let cos_turn = (ux * vx + uy * vy).clamp(-1.0, 1.0);
+            // Convex corner with interior angle <= ~105° (exterior turn >= 75°, cos <= 0.26).
+            if cross * area2 > 1e-6 && cos_turn <= 0.26 {
+                found = true;
+                let mut ring = Vec::with_capacity(25);
+                for s in 0..24 {
+                    let a = std::f64::consts::TAU * (s as f64) / 24.0;
+                    ring.push(geo::coord! {
+                        x: curr.x + ear_radius * a.cos(),
+                        y: curr.y + ear_radius * a.sin(),
+                    });
+                }
+                ring.push(ring[0]);
+                discs.push(Polygon::new(LineString(ring), Vec::new()));
+            }
+        }
+        if found {
+            island_has_corner += 1;
+        }
+    }
+    if discs.is_empty() {
+        return Ok((Vec::new(), 0, 0));
+    }
+    let ears_union = geo::unary_union(discs.iter());
+    let mut obstacle = MultiPolygon(
+        material
+            .0
+            .iter()
+            .map(|p| Polygon::new(p.exterior().clone(), Vec::new()))
+            .collect(),
+    );
+    if !support.0.is_empty() {
+        boolean_budget(&obstacle, support, cancel)?;
+        obstacle = geo::BooleanOps::union(&obstacle, support);
+    }
+    let clearance = brim.separation_mm + 0.5 * spacing;
+    let inflated = offset_admitted(
+        &obstacle,
+        clearance,
+        |_, bytes, overlay| {
+            if let Some((a, b)) = overlay {
+                boolean_budget(a, b, cancel)?;
+            }
+            if bytes > crate::working_set::bytes() {
+                return Err(error(
+                    ManufacturingErrorCode::ResourceLimit,
+                    "mouse-ear clearance offset exceeds working set",
+                ));
+            }
+            Ok(())
+        },
+        cancel,
+    )?;
+    boolean_budget(&ears_union, &inflated, cancel)?;
+    let ears = geo::BooleanOps::difference(&ears_union, &inflated);
+    if ears.0.is_empty() {
+        return Ok((Vec::new(), 0, 0));
+    }
+    let max_rings = ((ear_radius / spacing).ceil() as u32).max(1);
+    let mut out = Vec::new();
+    let mut dropped = 0u32;
+    for k in 0..max_rings {
+        check_cancel(cancel)?;
+        let rings: Vec<LineString<f64>> = if k == 0 {
+            ears.0
+                .iter()
+                .flat_map(|p| {
+                    std::iter::once(p.exterior().clone()).chain(p.interiors().iter().cloned())
+                })
+                .map(printable_ring)
+                .filter(|r| r.0.len() >= 4)
+                .collect()
+        } else {
+            offset_rings(&ears, -(f64::from(k) * spacing), cancel)?
+        };
+        if rings.is_empty() {
+            break;
+        }
+        for ring in rings {
+            if fits(&ring) {
+                out.push(loop_path(DepositionKind::Brim, &ring));
+            } else {
+                dropped += 1;
+            }
+        }
+    }
+    Ok((out, island_has_corner, dropped))
 }

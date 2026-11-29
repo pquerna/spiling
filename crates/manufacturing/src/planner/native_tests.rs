@@ -5649,3 +5649,126 @@ fn native_gyroid_curves_and_bore_survive_fresh_replay_and_reject_wrong_phase() {
         );
     }
 }
+
+#[test]
+fn dimensional_compensation_and_corner_mouse_ears_verify_independently() {
+    use spiling_contracts::hardware::{ProjectHardwareCapture, builtin_catalog};
+    let cancel = AtomicBool::new(false);
+    let catalog = builtin_catalog().unwrap();
+    let setup = catalog
+        .setups
+        .iter()
+        .find(|s| s.id == "bambulab.x1c.04")
+        .expect("Bambu X1C setup")
+        .clone();
+    let plate = catalog
+        .plates
+        .iter()
+        .find(|p| p.mounting_interface == setup.model.mounting_interface)
+        .unwrap()
+        .clone();
+    let face = plate.faces[0].key.clone();
+    let hardware = Arc::new(ProjectHardwareCapture {
+        setup: setup.clone(),
+        plate,
+        face,
+        accessories: Vec::new(),
+    });
+    // ABS + Precision: elephant's foot 0.15 mm, bore +0.10 mm, XY scale 1.006, AutoCorners mouse ears!
+    let abs = crate::generic_selection(&setup, "ABS").unwrap();
+    let intent = crate::material::create_default_intent_with_priority(
+        hardware,
+        abs,
+        crate::QualityPreset::Standard,
+        crate::SupportChoice::Off,
+        PrintPriority::Precision,
+    )
+    .unwrap();
+    assert_eq!(
+        intent.recipe.brim.map(|b| b.placement),
+        Some(BrimPlacement::AutoCorners)
+    );
+    assert_eq!(intent.recipe.compensation.elephant_foot_mm, 0.15);
+    assert_eq!(intent.recipe.compensation.hole_compensation_mm, 0.10);
+    assert!((intent.recipe.compensation.xy_scale_factor - 1.006).abs() < 1e-9);
+
+    // Compile a real 20x10x5 mm box with ABS + Precision + AutoCorners mouse ears.
+    let scene = NativeScene::new(BOX, &[translated(100.0, 100.0, 0.0)]);
+    let bundle = compile(scene.input(&intent), &cancel).unwrap();
+    let report = crate::verify_bundle(&bundle, &cancel).unwrap();
+    assert!(report.verified);
+    // Mouse ears must be planned around the 4 sharp 90° box corners and verified by adhesion verifier!
+    assert!(
+        bundle.plan.adhesion.brim_paths >= 4,
+        "expected corner mouse ears, got {:?}",
+        bundle.plan.adhesion
+    );
+    assert_eq!(bundle.plan.adhesion.brim_islands, 1);
+
+    // Measure layer 0 vs layer 1 outer wall X span:
+    // Layer 1 has XY shrinkage scale 1.006 -> ~20.12 - 0.45 = 19.67 mm;
+    // Layer 0 additionally has -0.15 mm elephant's foot inset on both sides -> ~0.30 mm narrower than layer 1!
+    let wall_span_x = |layer: &PrintLayer| -> f64 {
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        for p in layer
+            .paths
+            .iter()
+            .filter(|p| p.owner == Some(DepositionOwner::Wall) && p.exposed)
+        {
+            for pt in &p.points_mm {
+                min_x = min_x.min(pt[0]);
+                max_x = max_x.max(pt[0]);
+            }
+        }
+        max_x - min_x
+    };
+    let span_l0 = wall_span_x(&bundle.plan.layers[0]);
+    let span_l1 = wall_span_x(&bundle.plan.layers[1]);
+    assert!(
+        (span_l1 - span_l0 - 0.30).abs() < 0.03,
+        "expected layer 0 inset by 2*0.15=0.30 mm vs layer 1; got L0={span_l0:.4}, L1={span_l1:.4}"
+    );
+    // Verify XY 1.006 scaling expanded layer 1 beyond unscaled (20.0 - 0.45 = 19.55 mm).
+    assert!(
+        span_l1 > 19.62,
+        "expected XY shrinkage scale > 19.62 mm, got {span_l1:.4}"
+    );
+
+    // Also test small vertical bore radial compensation on a real bored solid!
+    let bore_scene = NativeScene::new(HOLE, &[translated(100.0, 100.0, 0.0)]);
+    let mut base_intent = intent.clone();
+    base_intent.recipe.compensation.hole_compensation_mm = 0.0;
+    base_intent.recipe.compensation.xy_scale_factor = 1.0;
+    let base_bundle = compile(bore_scene.input(&base_intent), &cancel).unwrap();
+    let mut comp_intent = base_intent.clone();
+    comp_intent.recipe.compensation.hole_compensation_mm = 0.10;
+    let comp_bundle = compile(bore_scene.input(&comp_intent), &cancel).unwrap();
+    assert!(
+        crate::verify_bundle(&comp_bundle, &cancel)
+            .unwrap()
+            .verified
+    );
+    // Inner hole loop on layer 2 must have a strictly larger diameter after +0.10 mm bore compensation!
+    let min_wall_loop_span = |layer: &PrintLayer| -> f64 {
+        layer
+            .paths
+            .iter()
+            .filter(|p| p.owner == Some(DepositionOwner::Wall) && p.exposed)
+            .map(|p| {
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                for pt in &p.points_mm {
+                    lo = lo.min(pt[0]);
+                    hi = hi.max(pt[0]);
+                }
+                hi - lo
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let base_hole = min_wall_loop_span(&base_bundle.plan.layers[2]);
+    let comp_hole = min_wall_loop_span(&comp_bundle.plan.layers[2]);
+    assert!(
+        (comp_hole - base_hole - 0.20).abs() < 0.04,
+        "expected +0.20 mm bore diameter growth, got base={base_hole:.4}, comp={comp_hole:.4}"
+    );
+}

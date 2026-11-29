@@ -1486,6 +1486,69 @@ pub struct PlanarPrintRecipe {
     pub top_surface: TopSurfacePolicy,
     /// Gradual Z-ramp / complementary-flow scarf seam for smooth closed outer walls.
     pub scarf_seam: ScarfSeamPolicy,
+    /// Dimensional fit & thermal shrinkage compensation (elephant's foot, small
+    /// vertical bores, XY/Z polymer shrinkage scale).
+    pub compensation: DimensionalCompensation,
+}
+
+/// Dimensional fit & thermal shrinkage compensation applied to sliced material
+/// sections before wall and infill construction.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DimensionalCompensation {
+    /// Inward inset of layer-0 outer boundaries (mm, 0.0..=0.5) to cancel
+    /// first-layer build-plate squish ("elephant's foot"). Guarded against
+    /// collapsing thin features.
+    pub elephant_foot_mm: f64,
+    /// Radial expansion of small interior vertical bores (mm, -0.5..=0.5) to
+    /// cancel inward chord/thermal shrinkage on holes.
+    pub hole_compensation_mm: f64,
+    /// Maximum interior hole diameter (mm, 0.0..=50.0) receiving automatic
+    /// `hole_compensation_mm` (0.0 applies to all interior holes).
+    pub small_hole_max_diameter_mm: f64,
+    /// Uniform XY polymer shrinkage scale compensation factor (0.98..=1.05;
+    /// 1.0 = unscaled, e.g. 1.006 compensates 0.6% ABS/ASA XY shrinkage).
+    pub xy_scale_factor: f64,
+    /// Uniform Z polymer shrinkage scale compensation factor (0.98..=1.05;
+    /// 1.0 = unscaled).
+    pub z_scale_factor: f64,
+}
+impl Default for DimensionalCompensation {
+    fn default() -> Self {
+        Self {
+            elephant_foot_mm: 0.0,
+            hole_compensation_mm: 0.0,
+            small_hole_max_diameter_mm: 12.0,
+            xy_scale_factor: 1.0,
+            z_scale_factor: 1.0,
+        }
+    }
+}
+impl DimensionalCompensation {
+    pub fn is_identity(&self) -> bool {
+        self.elephant_foot_mm == 0.0
+            && self.hole_compensation_mm == 0.0
+            && self.xy_scale_factor == 1.0
+            && self.z_scale_factor == 1.0
+    }
+    pub fn validate(&self) -> Result<(), ManufacturingError> {
+        if !self.elephant_foot_mm.is_finite()
+            || !(0.0..=0.5).contains(&self.elephant_foot_mm)
+            || !self.hole_compensation_mm.is_finite()
+            || !(-0.5..=0.5).contains(&self.hole_compensation_mm)
+            || !self.small_hole_max_diameter_mm.is_finite()
+            || !(0.0..=50.0).contains(&self.small_hole_max_diameter_mm)
+            || !self.xy_scale_factor.is_finite()
+            || !(0.98..=1.05).contains(&self.xy_scale_factor)
+            || !self.z_scale_factor.is_finite()
+            || !(0.98..=1.05).contains(&self.z_scale_factor)
+        {
+            return Err(invalid(
+                "dimensional compensation requires elephant_foot_mm in [0, 0.5], hole_compensation_mm in [-0.5, 0.5], small_hole_max_diameter_mm in [0, 50], and xy/z scale factors in [0.98, 1.05]",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Micro-extrusion nozzle-ironing pass over exposed top surfaces at 45°.
@@ -1844,6 +1907,9 @@ pub enum BrimPlacement {
     /// above it within the bottom skin thickness). The brim then surrounds
     /// that island and every island within reach of it.
     NarrowTall,
+    /// Circular mouse-ear brim tabs placed automatically at sharp (<= 105°)
+    /// convex bed-contact corners (plus full brim on narrow/tall islands).
+    AutoCorners,
 }
 /// Height over narrowest footprint extent from which [`BrimPlacement::NarrowTall`]
 /// plans a brim.
@@ -2073,6 +2139,7 @@ impl PlanarPrintRecipe {
         self.sparse_infill.validate()?;
         self.top_surface.validate()?;
         self.scarf_seam.validate()?;
+        self.compensation.validate()?;
         if matches!(self.sparse_infill, SparseInfillPolicy::WebRoof { .. })
             && (self.web_roof_spacing_mm() < self.bead_width_mm
                 || self.web_roof_spacing_mm() > self.automatic_web_roof_spacing_mm())
@@ -2229,10 +2296,11 @@ impl ManufacturingIntent {
                 || r.brim.is_some()
                 || r.top_surface.one_wall_top
                 || r.top_surface.ironing.is_some()
-                || !matches!(r.scarf_seam, ScarfSeamPolicy::Disabled))
+                || !matches!(r.scarf_seam, ScarfSeamPolicy::Disabled)
+                || !r.compensation.is_identity())
         {
             return Err(invalid(
-                "role speeds, role accelerations, first-layer height, cooling slowdown, skirt, brim, one-wall top, ironing and scarf seams currently require a single-tool workflow",
+                "role speeds, role accelerations, first-layer height, cooling slowdown, skirt, brim, one-wall top, ironing, scarf seams and dimensional compensation currently require a single-tool workflow",
             ));
         }
         if let JobWorkflow::FixedDualMarlin { job } = &p.workflow {

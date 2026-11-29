@@ -210,6 +210,34 @@ pub(super) fn details(ui: &mut egui::Ui, review: &crate::manufacture::Review) {
             &scarf_label,
             &format!("Derived from {}", recipe.priority.label()),
         );
+        let comp = &recipe.compensation;
+        let fit_label = if comp.is_identity() {
+            "Uncompensated (1:1)".into()
+        } else {
+            format!(
+                "L0 -{:.2} mm · Bore {:+.2} mm · XY {:.2}% · Z {:.2}%",
+                comp.elephant_foot_mm,
+                comp.hole_compensation_mm,
+                (comp.xy_scale_factor - 1.0) * 100.0,
+                (comp.z_scale_factor - 1.0) * 100.0,
+            )
+        };
+        crate::ui::resolved_value(
+            ui,
+            "Dimensional fit",
+            &fit_label,
+            &format!("Derived from {} + material", recipe.priority.label()),
+        );
+        if let Some(brim) = &recipe.brim {
+            let brim_label = match brim.placement {
+                BrimPlacement::Always => format!("Full brim ({:.1} mm)", brim.width_mm),
+                BrimPlacement::NarrowTall => format!("Auto narrow/tall ({:.1} mm)", brim.width_mm),
+                BrimPlacement::AutoCorners => {
+                    format!("Auto corner mouse ears ({:.1} mm)", brim.width_mm)
+                }
+            };
+            crate::ui::resolved_value(ui, "Adhesion", &brim_label, "Material + geometry");
+        }
     });
     ui.collapsing("Actual accounting",|ui|{
         ui.label(format!("Object: {} strokes · {:.4} mm³ · {:.4} mm filament",report.deposition_segments,report.deposited_volume_mm3,report.filament_length_mm));

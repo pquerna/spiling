@@ -361,6 +361,7 @@ pub fn create_default_intent_with_priority(
             } else {
                 ScarfSeamPolicy::Disabled
             },
+            compensation: default_compensation(priority, &material.polymer_family),
         },
         printer,
     };
@@ -517,12 +518,48 @@ pub const DEFAULT_SKIRT_MINIMUM_LENGTH_MM: f64 = 100.0;
 /// Default brim width from the part outline.
 pub const DEFAULT_BRIM_WIDTH_MM: f64 = 5.0;
 
-/// Shrinking, warping and flexible polymers (ABS, ASA, TPU) always get a
-/// brim; PLA and PETG only under a narrow, tall first-layer island.
+/// Warp-prone engineering polymers (ABS, ASA, PC, PA) get automatic corner
+/// mouse ears (and full brim on narrow/tall islands); flexible TPU gets a full
+/// brim; PLA and PETG wait for a narrow, tall first-layer island.
 pub fn default_brim_placement(polymer_family: &str) -> BrimPlacement {
     match spiling_contracts::manufacturing::generic_polymer_family(polymer_family) {
-        Some("ABS" | "ASA" | "TPU") => BrimPlacement::Always,
+        Some("ABS" | "ASA" | "PC" | "PA" | "PA-CF") => BrimPlacement::AutoCorners,
+        Some("TPU") => BrimPlacement::Always,
         _ => BrimPlacement::NarrowTall,
+    }
+}
+
+/// Physics-derived dimensional fit & thermal shrinkage compensation.
+pub fn default_compensation(
+    priority: PrintPriority,
+    polymer_family: &str,
+) -> DimensionalCompensation {
+    let family = spiling_contracts::manufacturing::generic_polymer_family(polymer_family);
+    let is_tpu = family == Some("TPU");
+    let elephant_foot_mm = if is_tpu || priority == PrintPriority::Fast {
+        0.0
+    } else if priority == PrintPriority::Precision {
+        0.15
+    } else {
+        0.10
+    };
+    let hole_compensation_mm = match priority {
+        PrintPriority::Precision => 0.10,
+        PrintPriority::Balanced | PrintPriority::Strength => 0.05,
+        PrintPriority::Fast | PrintPriority::Surface => 0.0,
+    };
+    let (xy_scale_factor, z_scale_factor) = match family {
+        Some("ABS" | "ASA") => (1.006, 1.002),
+        Some("PA" | "PC") => (1.008, 1.003),
+        Some("PA-CF" | "PETG-CF") => (1.002, 1.001),
+        _ => (1.0, 1.0),
+    };
+    DimensionalCompensation {
+        elephant_foot_mm,
+        hole_compensation_mm,
+        small_hole_max_diameter_mm: 12.0,
+        xy_scale_factor,
+        z_scale_factor,
     }
 }
 

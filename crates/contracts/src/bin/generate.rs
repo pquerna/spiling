@@ -467,6 +467,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Declarations::visit::<IroningPolicy>,
         Declarations::visit::<TopSurfacePolicy>,
         Declarations::visit::<ScarfSeamPolicy>,
+        Declarations::visit::<DimensionalCompensation>,
         Declarations::visit::<SupportChoice>,
         Declarations::visit::<DefaultMaterialChoice>,
         Declarations::visit::<DefaultIntentRequest>,
