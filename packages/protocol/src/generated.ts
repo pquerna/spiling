@@ -220,6 +220,32 @@ flush_into_infill: boolean,
  */
 flush_into_support: boolean, };
 
+export type BambuLanTarget = {
+/**
+ * Printer LAN IP address (RFC 1918 / ULA / link-local / loopback) or `.local` hostname.
+ */
+host: string,
+/**
+ * Printer serial number (used in MQTT topic `device/<serial>/request`).
+ */
+serial: string,
+/**
+ * Explicit FTPS port (default 990).
+ */
+ftps_port: number,
+/**
+ * Explicit MQTTS port (default 8883).
+ */
+mqtt_port: number,
+/**
+ * Start printing immediately after upload; false uploads only.
+ */
+start_print: boolean, bed_leveling: boolean, flow_cali: boolean, vibration_cali: boolean, timelapse: boolean,
+/**
+ * Optional lowercase 64-hex SHA-256 fingerprint pin of the printer's self-signed TLS cert.
+ */
+tls_cert_sha256?: string | null, };
+
 export type BambuPlate = "cool_plate" | "engineering_plate" | "high_temp_plate" | "textured_pei_plate";
 
 export type BambuSeries = "a1" | "p1_x1";
@@ -690,6 +716,8 @@ export type JobWorkflow = { "kind": "diagnostic_body_only" } | { "kind": "comple
 
 export type KernelIdentity = { name: string, version: string, revision: string, };
 
+export type LanDeliveryProtocol = "bambu_lan_ftps_mqtt" | "klipper_moonraker_http";
+
 export type LayerCycle = { slots: Array<OpticalSlot>, phase_slot: number, origin_z_mm: number, };
 
 export type LayerHeightAssessment = { policy: LayerHeightPolicy, requested_mm: number, selected_mm: number, reason: LayerHeightReason, realized_min_mm: number, realized_max_mm: number, layer_count: number, differing_layer_count: number, first_differing_layer: number | null, };
@@ -1042,6 +1070,20 @@ export type MeshSourceFormat = "stl" | "three_mf";
 export type ModeEffect = "preserved" | "unknown";
 
 export type ModelImportOptions = { stl_unit: SourceUnit | null, source_plate: number | null, };
+
+export type MoonrakerTarget = {
+/**
+ * Moonraker LAN IP address (RFC 1918 / ULA / link-local / loopback) or `.local` hostname.
+ */
+host: string,
+/**
+ * Moonraker HTTP port (typically 7125 or 80).
+ */
+port: number,
+/**
+ * Start printing immediately after upload (`print=true`).
+ */
+start_print: boolean, };
 
 export type MotionResolution = { xy_mm: number, z_mm: number, };
 
@@ -1715,6 +1757,10 @@ export type StockState = "on_hand" | "ordered" | "empty" | "archived";
 export type StorageMaintenanceAction = "stats" | "collect_unreachable" | "compact_to_new";
 
 export type StoredDefinition = { definition_id: DefinitionId, provenance: SourceProvenance, };
+
+export type SubmissionOutcome = "confirmed" | "refused" | "uncertain";
+
+export type SubmissionReceipt = { protocol: LanDeliveryProtocol, outcome: SubmissionOutcome, endpoint: string, filename: string, artifact_sha256: SourceHash, artifact_md5: string, payload_bytes: bigint, submitted_at_unix_s: bigint, print_started: boolean, replay_on_restart: boolean, transport_status: string, };
 
 export type SupportChoice = "automatic" | "off";
 

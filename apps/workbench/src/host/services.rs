@@ -125,6 +125,7 @@ impl Actor {
         if let Some(task) = self.review_task.take() {
             task.abort();
         }
+        self.state.last_submission = None;
         Arc::make_mut(&mut self.state.manufacturing).invalidate();
     }
     fn control_ready(&mut self) -> bool {

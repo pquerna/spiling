@@ -27,6 +27,8 @@ boostvoronoi.workspace = true
 zip.workspace = true
 png.workspace = true
 quick-xml.workspace = true
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "=1.15.1"
 
 [[bench]]
 name = "pipeline"

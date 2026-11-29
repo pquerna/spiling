@@ -981,6 +981,105 @@ impl manufacturing_server::Manufacturing for Service {
             self.jobs.start_native(self.native.clone(), input).await?,
         ))
     }
+    async fn send_to_printer(
+        &self,
+        req: Request<SendToPrinterRequest>,
+    ) -> Result<Response<SendToPrinterReply>, Status> {
+        let cmd = spiling_contracts::native::SendToPrinterCommand::try_from(req.into_inner())
+            .map_err(|e| {
+                request_error(spiling_contracts::native::manufacturing_request_status(&e))
+            })?;
+        let asset = self
+            .native
+            .delivery_asset(
+                cmd.session_id.clone(),
+                cmd.layout_id.clone(),
+                cmd.base_revision,
+            )
+            .await?;
+        let timeout = Duration::from_secs(u64::from(cmd.timeout_seconds));
+        let receipt = tokio::task::spawn_blocking(move || -> Result<_, spiling_contracts::manufacturing::ManufacturingError> {
+            use spiling_contracts::native::PrinterDeliveryTarget;
+            use spiling_manufacturing::delivery::network::*;
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let working_set = resources::manufacturing_working_set()?;
+            let receipt = spiling_manufacturing::working_set::scope(working_set, || -> Result<_, spiling_contracts::manufacturing::ManufacturingError> {
+                let bundle = asset.decode()?;
+                let result =
+                    spiling_manufacturing::ManufacturingResult::new(bundle, asset.program.clone())?;
+                let inspection = spiling_manufacturing::inspect_bundle(
+                    &result,
+                    &asset.record.hash,
+                    spiling_contracts::manufacturing::VerificationOutput::ReportOnly,
+                    &cancel,
+                )?;
+                if !inspection.report.verified {
+                    return Err(spiling_contracts::manufacturing::ManufacturingError::new(
+                        spiling_contracts::manufacturing::ManufacturingErrorCode::VerificationFailed,
+                        "cannot deliver an unverified manufacturing artifact to a printer",
+                    ));
+                }
+                let receipt = match cmd.target {
+                    PrinterDeliveryTarget::Moonraker(target) => {
+                        let program_bytes = asset.program.to_vec().map_err(|error| {
+                            spiling_contracts::manufacturing::ManufacturingError::new(
+                                spiling_contracts::manufacturing::ManufacturingErrorCode::Io,
+                                format!("could not decode program stream for LAN delivery: {error}"),
+                            )
+                        })?;
+                        let sub = prepare_moonraker_submission(
+                            &target,
+                            &inspection.report,
+                            &cmd.filename,
+                            &program_bytes,
+                        )?;
+                        execute_moonraker_submission(&target, &sub, timeout)
+                    }
+                    PrinterDeliveryTarget::BambuLan {
+                        target,
+                        access_code,
+                    } => {
+                        let pkg = spiling_manufacturing::delivery_package(
+                            &result,
+                            &asset.record.hash,
+                            &inspection.report,
+                            &[],
+                            &cancel,
+                        )?
+                        .ok_or_else(|| {
+                            spiling_contracts::manufacturing::ManufacturingError::new(
+                                spiling_contracts::manufacturing::ManufacturingErrorCode::InvalidSpecification,
+                                "active printer workflow does not produce a Bambu .gcode.3mf package",
+                            )
+                        })?;
+                        let package_bytes = pkg.bytes.to_vec().map_err(|error| {
+                            spiling_contracts::manufacturing::ManufacturingError::new(
+                                spiling_contracts::manufacturing::ManufacturingErrorCode::Io,
+                                format!("could not read Bambu .gcode.3mf package for LAN delivery: {error}"),
+                            )
+                        })?;
+                        let sub = prepare_bambu_lan_submission(
+                            &target,
+                            &result.bundle.provenance.intent,
+                            &inspection.report,
+                            &cmd.filename,
+                            &package_bytes,
+                        )?;
+                        execute_bambu_lan_submission(&target, &sub, &package_bytes, &access_code, timeout)
+                    }
+                };
+                receipt.validate()?;
+                Ok(receipt)
+            })?;
+            Ok(receipt)
+        })
+        .await
+        .map_err(jobs::internal)?
+        .map_err(|error| native::domain_tonic(error.into()))?;
+        Ok(Response::new(SendToPrinterReply {
+            receipt: Some(receipt.try_into().map_err(jobs::internal)?),
+        }))
+    }
 }
 
 #[derive(Clone, Copy)]

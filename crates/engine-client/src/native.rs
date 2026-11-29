@@ -751,6 +751,26 @@ impl EngineRpc {
     ) -> Result<ManufacturingResponse, ClientError> {
         Box::pin(self.manufacturing_with_request_id(command, &Uuid::new_v4().to_string())).await
     }
+    pub async fn send_to_printer(
+        &self,
+        command: native::SendToPrinterCommand,
+    ) -> Result<spiling_contracts::manufacturing::SubmissionReceipt, ClientError> {
+        let request: rpc::SendToPrinterRequest =
+            command.try_into().map_err(ClientError::InvalidRequest)?;
+        let mut client = rpc::manufacturing_client::ManufacturingClient::new(self.channel.clone())
+            .max_decoding_message_size(MAX_CONTROL_BYTES as usize)
+            .max_encoding_message_size(MAX_CONTROL_BYTES as usize);
+        let reply = client
+            .send_to_printer(self.request(bounded(request)?))
+            .await
+            .map_err(rpc_error)?
+            .into_inner();
+        let receipt = reply
+            .receipt
+            .ok_or_else(|| ClientError::Protocol("missing printer submission receipt".into()))?;
+        spiling_contracts::manufacturing::SubmissionReceipt::try_from(receipt)
+            .map_err(ClientError::Protocol)
+    }
     pub async fn manufacturing_with_request_id(
         &self,
         command: ManufacturingCommand,
@@ -1649,6 +1669,13 @@ impl EngineClient {
         command: ManufacturingCommand,
     ) -> Result<ManufacturingResponse, ClientError> {
         self.rpc.manufacturing(command).await
+    }
+    /// Deliver an independently verified manufacturing artifact over the LAN.
+    pub async fn send_to_printer(
+        &self,
+        command: native::SendToPrinterCommand,
+    ) -> Result<spiling_contracts::manufacturing::SubmissionReceipt, ClientError> {
+        self.rpc.send_to_printer(command).await
     }
     pub async fn native_operation(
         &self,

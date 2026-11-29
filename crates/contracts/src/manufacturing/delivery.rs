@@ -111,3 +111,179 @@ impl DeliveryPackageDescriptor {
         Ok(())
     }
 }
+
+/// Supported direct LAN printer delivery protocols.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LanDeliveryProtocol {
+    BambuLanFtpsMqtt,
+    KlipperMoonrakerHttp,
+}
+
+/// Transport delivery outcome for an explicit LAN print submission.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmissionOutcome {
+    /// Printer acknowledged receipt (HTTP 2xx or FTPS 226 + optional MQTT PUBACK).
+    Confirmed,
+    /// Printer refused auth/request or connection failed before bytes were sent.
+    Refused,
+    /// Timeout or disconnect occurred AFTER payload bytes were written;
+    /// physical printer state is uncertain and must NEVER be auto-replayed.
+    Uncertain,
+}
+
+/// Explicit Bambu Lab LAN-mode printer endpoint (FTPS port 990 + MQTTS port 8883).
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BambuLanTarget {
+    /// Printer LAN IP address (RFC 1918 / ULA / link-local / loopback) or `.local` hostname.
+    pub host: String,
+    /// Printer serial number (used in MQTT topic `device/<serial>/request`).
+    pub serial: String,
+    /// Explicit FTPS port (default 990).
+    pub ftps_port: u16,
+    /// Explicit MQTTS port (default 8883).
+    pub mqtt_port: u16,
+    /// Start printing immediately after upload; false uploads only.
+    pub start_print: bool,
+    pub bed_leveling: bool,
+    pub flow_cali: bool,
+    pub vibration_cali: bool,
+    pub timelapse: bool,
+    /// Optional lowercase 64-hex SHA-256 fingerprint pin of the printer's self-signed TLS cert.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert_sha256: Option<String>,
+}
+
+impl BambuLanTarget {
+    pub fn validate(&self) -> Result<(), ManufacturingError> {
+        validate_lan_host(&self.host)?;
+        let serial = self.serial.trim();
+        if serial.is_empty()
+            || serial != self.serial
+            || serial.len() > 32
+            || !serial
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(invalid(
+                "Bambu LAN target requires an alphanumeric printer serial number",
+            ));
+        }
+        if self.ftps_port == 0 || self.mqtt_port == 0 {
+            return Err(invalid("Bambu LAN ports must be non-zero"));
+        }
+        if let Some(pin) = &self.tls_cert_sha256
+            && (pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(invalid(
+                "Bambu LAN TLS certificate pin must be 64 hexadecimal SHA-256 characters",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Explicit Klipper / Moonraker LAN HTTP upload endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MoonrakerTarget {
+    /// Moonraker LAN IP address (RFC 1918 / ULA / link-local / loopback) or `.local` hostname.
+    pub host: String,
+    /// Moonraker HTTP port (typically 7125 or 80).
+    pub port: u16,
+    /// Start printing immediately after upload (`print=true`).
+    pub start_print: bool,
+}
+
+impl MoonrakerTarget {
+    pub fn validate(&self) -> Result<(), ManufacturingError> {
+        validate_lan_host(&self.host)?;
+        if self.port == 0 {
+            return Err(invalid("Moonraker port must be non-zero"));
+        }
+        Ok(())
+    }
+}
+
+/// Durable receipt recorded for an explicit user-triggered LAN print submission.
+/// Never auto-replayed on restart.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SubmissionReceipt {
+    pub protocol: LanDeliveryProtocol,
+    pub outcome: SubmissionOutcome,
+    pub endpoint: String,
+    pub filename: String,
+    pub artifact_sha256: SourceHash,
+    pub artifact_md5: String,
+    pub payload_bytes: u64,
+    pub submitted_at_unix_s: u64,
+    pub print_started: bool,
+    pub replay_on_restart: bool,
+    pub transport_status: String,
+}
+
+impl SubmissionReceipt {
+    pub fn validate(&self) -> Result<(), ManufacturingError> {
+        if self.replay_on_restart {
+            return Err(invalid(
+                "printer submissions must never replay automatically on restart",
+            ));
+        }
+        if self.endpoint.trim().is_empty()
+            || self.filename.trim().is_empty()
+            || self.artifact_md5.len() != 32
+            || !self.artifact_md5.bytes().all(|b| b.is_ascii_hexdigit())
+            || self.payload_bytes == 0
+        {
+            return Err(invalid(
+                "incomplete or malformed printer submission receipt",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Validate that a resolved IP address stays strictly on a private/link-local/loopback LAN.
+pub fn validate_lan_ip(ip: std::net::IpAddr) -> Result<(), ManufacturingError> {
+    let allowed = match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    };
+    if !allowed {
+        return Err(invalid(
+            "direct LAN delivery accepts only private RFC1918/ULA, link-local, or loopback addresses",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a user-supplied LAN printer host string (private IP, `localhost`, or `.local`).
+pub fn validate_lan_host(host: &str) -> Result<(), ManufacturingError> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed != host || trimmed.len() > 253 {
+        return Err(invalid(
+            "LAN printer host must be a non-empty trimmed IP or .local hostname",
+        ));
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return validate_lan_ip(ip);
+    }
+    if trimmed.eq_ignore_ascii_case("localhost")
+        || (trimmed.ends_with(".local")
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
+    {
+        return Ok(());
+    }
+    Err(invalid(
+        "direct LAN delivery host must be a private LAN IP, localhost, or .local mDNS hostname",
+    ))
+}

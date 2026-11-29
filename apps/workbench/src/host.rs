@@ -133,6 +133,8 @@ pub struct Snapshot {
             Vec<spiling_contracts::geometry::OrientationProposal>,
         )>,
     >,
+    pub last_submission: Option<Arc<spiling_contracts::manufacturing::SubmissionReceipt>>,
+    pub submission_in_flight: bool,
     pub busy: bool,
     pub active_operation: bool,
     pub picker_open: bool,
@@ -178,6 +180,8 @@ impl Default for Snapshot {
             layout_proposal: None,
             reload_preview: None,
             orientation_proposals: None,
+            last_submission: None,
+            submission_in_flight: false,
             busy: true,
             active_operation: false,
             picker_open: false,
@@ -354,6 +358,7 @@ enum Request {
     InspectImportFailure,
     DismissImportFailure,
     Manufacturing(Box<ManufacturingCommand>),
+    SendToPrinter(Box<spiling_contracts::native::SendToPrinterCommand>),
     Project(Box<ProjectCommand>),
     Command(Command),
     #[cfg(test)]
@@ -464,6 +469,12 @@ impl Host {
     }
     pub fn geometry(&self, command: GeometryCommand) -> Result<(), String> {
         self.send(Request::Geometry(Box::new(command)))
+    }
+    pub fn send_to_printer(
+        &self,
+        command: spiling_contracts::native::SendToPrinterCommand,
+    ) -> Result<(), String> {
+        self.send(Request::SendToPrinter(Box::new(command)))
     }
     pub fn manufacturing(&self, command: ManufacturingCommand) -> Result<(), String> {
         // Validate variable-sized controls before bounded host admission; the engine
@@ -1598,6 +1609,26 @@ impl Actor {
                 self.admit(action).await
             }
             Request::Manufacturing(command) => self.manufacturing(*command).await,
+            Request::SendToPrinter(command) => {
+                let Some(rpc) = self.client.as_ref().map(EngineClient::rpc) else {
+                    self.problem("Engine is disconnected");
+                    return;
+                };
+                self.state.submission_in_flight = true;
+                self.publish();
+                let outcome = rpc.send_to_printer(*command).await;
+                self.state.submission_in_flight = false;
+                match outcome {
+                    Ok(receipt) => {
+                        self.state.message = format!(
+                            "LAN delivery {:?}: {}",
+                            receipt.outcome, receipt.transport_status
+                        );
+                        self.state.last_submission = Some(Arc::new(receipt));
+                    }
+                    Err(error) => self.failure(error).await,
+                }
+            }
             Request::Library(action) => self.library_action(*action).await,
             Request::Project(command) => {
                 self.project_edit(*command).await;

@@ -30,6 +30,12 @@ pub(crate) struct StartGateForTest {
 enum Command {
     Capture(Option<Control>, oneshot::Sender<Result<Capture, Status>>),
     Execute(Control, oneshot::Sender<Result<Reply, Status>>),
+    DeliveryAsset {
+        session_id: SessionId,
+        layout_id: spiling_contracts::project::PrintLayoutId,
+        base_revision: ProjectRevision,
+        reply: oneshot::Sender<Result<std::sync::Arc<spiling_core::ManufacturingAsset>, Status>>,
+    },
     Start {
         name: String,
         command: Control,
@@ -107,6 +113,17 @@ impl NativeHost {
                         let mut reply=runtime.execute(command);
                         let result=decorate(&mut reply,&resources).map(|_|reply);
                         let _=tx.send(result);
+                    }
+                    Command::DeliveryAsset {
+                        session_id,
+                        layout_id,
+                        base_revision,
+                        reply: tx,
+                    } => {
+                        let result = runtime
+                            .manufacturing_asset_for_delivery(&session_id, &layout_id, base_revision)
+                            .map_err(|error| domain_tonic(error.into()));
+                        let _ = tx.send(result);
                     }
                     Command::Start { name, command, captured_project, reply: tx, #[cfg(test)] gate } => {
                         let initially_cancelled = jobs.with_sync(|s| {
@@ -188,6 +205,21 @@ impl NativeHost {
     pub async fn capture(&self) -> Result<Capture, Status> {
         let (tx, rx) = oneshot::channel();
         self.send(Command::Capture(None, tx))?;
+        rx.await.map_err(crate::jobs::internal)?
+    }
+    pub async fn delivery_asset(
+        &self,
+        session_id: SessionId,
+        layout_id: spiling_contracts::project::PrintLayoutId,
+        base_revision: ProjectRevision,
+    ) -> Result<std::sync::Arc<spiling_core::ManufacturingAsset>, Status> {
+        let (tx, rx) = oneshot::channel();
+        self.send(Command::DeliveryAsset {
+            session_id,
+            layout_id,
+            base_revision,
+            reply: tx,
+        })?;
         rx.await.map_err(crate::jobs::internal)?
     }
     pub async fn capture_admission(&self, command: &Control) -> Result<Capture, Status> {

@@ -3545,3 +3545,88 @@ async fn create_default_intent_wires_bambu_ams_support_interface_and_respects_pl
     );
     client.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn direct_lan_moonraker_delivery_verifies_uploads_and_never_replays_on_restart() {
+    use spiling_contracts::manufacturing::{MoonrakerTarget, SubmissionOutcome};
+    use spiling_contracts::native::{PrinterDeliveryTarget, SendToPrinterCommand};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let store = tempfile::tempdir().unwrap();
+    let ws = Workspace::new();
+    let part = ws.source("box-mm.step");
+    let mut client = EngineClient::spawn_in(ENGINE, store.path()).await.unwrap();
+    import(&mut client, &part).await;
+    let mut spec = intent();
+    spec.recipe.infill_fraction = 0.25;
+    set_intent(&mut client, spec).await;
+    let _compiled = compile(&mut client).await;
+    let (info, _) = status(&mut client).await;
+    let session_id = client.hello().session_id.clone();
+    let layout_id = info.layout_id.clone();
+    let rev = info.revision;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests_received = Arc::new(AtomicUsize::new(0));
+    let counter = requests_received.clone();
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(false).unwrap();
+        if let Ok((mut sock, _)) = listener.accept() {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            loop {
+                match sock.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"--\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = sock.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}");
+            let _ = sock.flush();
+            return String::from_utf8_lossy(&buf).into_owned();
+        }
+        String::new()
+    });
+
+    let receipt = client
+        .send_to_printer(SendToPrinterCommand {
+            session_id,
+            layout_id,
+            base_revision: rev,
+            filename: "box-verified.gcode".into(),
+            timeout_seconds: 10,
+            target: PrinterDeliveryTarget::Moonraker(MoonrakerTarget {
+                host: "127.0.0.1".into(),
+                port,
+                start_print: true,
+            }),
+        })
+        .await
+        .unwrap();
+    let body = server.join().unwrap();
+    assert_eq!(receipt.outcome, SubmissionOutcome::Confirmed);
+    assert!(receipt.print_started);
+    assert!(!receipt.replay_on_restart);
+    assert!(receipt.payload_bytes > 100);
+    assert_eq!(requests_received.load(Ordering::SeqCst), 1);
+    assert!(body.contains("filename=\"box-verified.gcode\""));
+    assert!(body.contains("G1 "));
+
+    // Restart engine in the exact same store: printer operations MUST NEVER replay.
+    client.shutdown().await.unwrap();
+    let mut restarted = EngineClient::spawn_in(ENGINE, store.path()).await.unwrap();
+    restarted.ping().await.unwrap();
+    assert_eq!(requests_received.load(Ordering::SeqCst), 1);
+    restarted.shutdown().await.unwrap();
+}

@@ -45,6 +45,17 @@ struct BeadStatistics {
     value: Option<crate::replay::beads::Statistics>,
 }
 #[derive(Default)]
+struct LanDeliveryForm {
+    protocol: u8, // 0 = Moonraker HTTP, 1 = Bambu LAN FTPS + MQTT
+    host: String,
+    port: String,
+    serial: String,
+    access_code: String,
+    filename: String,
+    start_print: bool,
+}
+
+#[derive(Default)]
 pub(super) struct ManufacturingUi {
     pub(super) draft: Option<IntentDraft>,
     ignored_nonce: Option<u64>,
@@ -59,6 +70,7 @@ pub(super) struct ManufacturingUi {
     pub(super) trial: Option<super::alternative::Trial>,
     pub(super) inspected_option: Option<spiling_contracts::geometry::SourceHash>,
     pub(super) comparison_no_height_match: bool,
+    lan_form: LanDeliveryForm,
 }
 impl ManufacturingUi {
     fn sync_replay_review(&mut self, review: &crate::manufacture::Review) {
@@ -459,6 +471,154 @@ impl Workbench {
             });
         }
     }
+
+    fn lan_delivery_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &spiling_contracts::project::ProjectInfo,
+    ) {
+        use spiling_contracts::manufacturing::{
+            BambuLanTarget, MoonrakerTarget, SubmissionOutcome,
+        };
+        use spiling_contracts::native::{PrinterDeliveryTarget, SendToPrinterCommand};
+        let Some(hello) = self.state.hello.clone() else {
+            return;
+        };
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new("Send to LAN printer")
+            .id_salt("review-lan-delivery")
+            .show(ui, |ui| {
+                ui.weak(
+                    "Opt-in private LAN delivery only. Credentials are never saved; transfers never replay on restart.",
+                );
+                let f = &mut self.manufacturing.lan_form;
+                if f.host.is_empty() {
+                    f.host = "192.168.1.100".into();
+                }
+                if f.port.is_empty() {
+                    f.port = if f.protocol == 0 {
+                        "7125".into()
+                    } else {
+                        "990".into()
+                    };
+                }
+                if f.filename.is_empty() {
+                    f.filename = if f.protocol == 0 {
+                        "spiling-plate.gcode".into()
+                    } else {
+                        "spiling-plate.gcode.3mf".into()
+                    };
+                }
+                let prev_proto = f.protocol;
+                egui::ComboBox::from_id_salt("lan-delivery-protocol")
+                    .selected_text(if f.protocol == 0 {
+                        "Klipper / Moonraker (HTTP)"
+                    } else {
+                        "Bambu Lab LAN (FTPS + MQTTS)"
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut f.protocol, 0, "Klipper / Moonraker (HTTP)");
+                        ui.selectable_value(&mut f.protocol, 1, "Bambu Lab LAN (FTPS + MQTTS)");
+                    });
+                if f.protocol != prev_proto {
+                    f.port = if f.protocol == 0 {
+                        "7125".into()
+                    } else {
+                        "990".into()
+                    };
+                    f.filename = if f.protocol == 0 {
+                        "spiling-plate.gcode".into()
+                    } else {
+                        "spiling-plate.gcode.3mf".into()
+                    };
+                }
+                ui.horizontal(|ui| {
+                    ui.label("LAN host");
+                    ui.text_edit_singleline(&mut f.host);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(if f.protocol == 0 { "Port" } else { "FTPS port" });
+                    ui.text_edit_singleline(&mut f.port);
+                });
+                if f.protocol == 1 {
+                    ui.horizontal(|ui| {
+                        ui.label("Serial");
+                        ui.text_edit_singleline(&mut f.serial);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Access code");
+                        ui.add(egui::TextEdit::singleline(&mut f.access_code).password(true));
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Filename");
+                    ui.text_edit_singleline(&mut f.filename);
+                });
+                ui.checkbox(&mut f.start_print, "Start print immediately after upload");
+                let sending = self.state.submission_in_flight;
+                if ui
+                    .add_enabled(!sending, egui::Button::new("Send verified program"))
+                    .clicked()
+                {
+                    let port: Result<u16, _> = f.port.trim().parse();
+                    match port {
+                        Err(_) => {
+                            self.local_problem = Some("Port must be a valid integer (1..=65535)".into());
+                        }
+                        Ok(port) => {
+                            let target = if f.protocol == 0 {
+                                PrinterDeliveryTarget::Moonraker(MoonrakerTarget {
+                                    host: f.host.trim().to_owned(),
+                                    port,
+                                    start_print: f.start_print,
+                                })
+                            } else {
+                                PrinterDeliveryTarget::BambuLan {
+                                    target: BambuLanTarget {
+                                        host: f.host.trim().to_owned(),
+                                        serial: f.serial.trim().to_owned(),
+                                        ftps_port: port,
+                                        mqtt_port: 8883,
+                                        start_print: f.start_print,
+                                        bed_leveling: true,
+                                        flow_cali: false,
+                                        vibration_cali: false,
+                                        timelapse: false,
+                                        tls_cert_sha256: None,
+                                    },
+                                    access_code: f.access_code.clone(),
+                                }
+                            };
+                            self.queued_send = Some(SendToPrinterCommand {
+                                session_id: hello.session_id.clone(),
+                                layout_id: project.layout_id.clone(),
+                                base_revision: project.revision,
+                                filename: f.filename.trim().to_owned(),
+                                timeout_seconds: 30,
+                                target,
+                            });
+                        }
+                    }
+                }
+                if sending {
+                    ui.spinner();
+                }
+                if let Some(receipt) = &self.state.last_submission {
+                    let badge = match receipt.outcome {
+                        SubmissionOutcome::Confirmed => "Confirmed",
+                        SubmissionOutcome::Refused => "Refused",
+                        SubmissionOutcome::Uncertain => "Uncertain — check printer before retrying",
+                    };
+                    ui.separator();
+                    ui.strong(format!("Last transfer: {badge}"));
+                    ui.weak(format!(
+                        "{} · {} bytes · MD5 {}",
+                        receipt.endpoint, receipt.payload_bytes, receipt.artifact_md5
+                    ));
+                    ui.weak(&receipt.transport_status);
+                }
+            });
+    }
     pub(super) fn manufacturing_ui(&mut self, ui: &mut egui::Ui) {
         let Some(project) = self.state.project.clone() else {
             return;
@@ -681,6 +841,9 @@ impl Workbench {
                             .wrap()
                             .selectable(true),
                     );
+                }
+                if report.verified {
+                    self.lan_delivery_ui(ui, &project);
                 }
                 if let Some(index) = self.manufacturing.replay.layer
                     && let Some(layer) = review.bundle.plan.layers.get(index as usize)

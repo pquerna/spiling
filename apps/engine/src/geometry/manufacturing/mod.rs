@@ -537,6 +537,46 @@ impl Runtime {
             .filter_map(|layout| layout.manufacturing_artifact.clone())
             .collect()
     }
+    pub fn manufacturing_asset_for_delivery(
+        &self,
+        session_id: &SessionId,
+        layout_id: &PrintLayoutId,
+        base_revision: ProjectRevision,
+    ) -> Result<Arc<spiling_core::ManufacturingAsset>, ManufacturingError> {
+        if *session_id != self.session_id {
+            return Err(ManufacturingError::new(
+                ManufacturingErrorCode::StaleRevision,
+                "manufacturing delivery session does not match active engine session",
+            ));
+        }
+        let info = self.project.info();
+        if info.revision != base_revision {
+            return Err(ManufacturingError::new(
+                ManufacturingErrorCode::StaleRevision,
+                "project revision changed before printer delivery",
+            ));
+        }
+        let snapshot = self.project.snapshot();
+        if snapshot.layout_id == *layout_id {
+            return snapshot.manufacturing_artifact.clone().ok_or_else(|| {
+                ManufacturingError::new(
+                    ManufacturingErrorCode::NoIntent,
+                    "active plate has no compiled manufacturing artifact to deliver",
+                )
+            });
+        }
+        snapshot
+            .layouts
+            .iter()
+            .find(|l| l.layout_id == *layout_id)
+            .and_then(|l| l.manufacturing_artifact.clone())
+            .ok_or_else(|| {
+                ManufacturingError::new(
+                    ManufacturingErrorCode::NoIntent,
+                    "selected plate has no compiled manufacturing artifact to deliver",
+                )
+            })
+    }
 }
 
 #[cfg(test)]

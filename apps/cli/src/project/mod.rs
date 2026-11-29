@@ -203,6 +203,10 @@ enum Operation {
     Compile,
     Verify,
     ExportManufacturing,
+    SendToPrinter {
+        target: spiling_contracts::native::PrinterDeliveryTarget,
+        filename: String,
+    },
     VerifyAndExportManufacturing,
     ExportReplay,
     Undo,
@@ -380,6 +384,11 @@ pub fn parse(
     let mut import_options = ModelImportOptions::default();
     let mut confirm_ambiguous = false;
     let mut load_axis_local: Option<[f64; 3]> = None;
+    let mut send_start_print = false;
+    let mut send_filename: Option<String> = None;
+    let mut bambu_access_code: Option<String> = None;
+    let mut bambu_ftps_port: u16 = 990;
+    let mut bambu_mqtt_port: u16 = 8883;
     let mut layout_style = LayoutStyle::Balanced;
     let mut plane = None;
     let mut output = None;
@@ -1049,6 +1058,75 @@ pub fn parse(
             }
             Some("--compile") => operations.push(Operation::Compile),
             Some("--verify") => operations.push(Operation::Verify),
+            Some("--start-print") => send_start_print = true,
+            Some("--send-filename") => {
+                send_filename = Some(text(&mut args, "--send-filename")?);
+            }
+            Some("--access-code") => {
+                let raw = text(&mut args, "--access-code")?;
+                let resolved = if let Some(var) = raw.strip_prefix("env:") {
+                    env::var(var).map_err(|_| format!("environment variable {var:?} is not set"))?
+                } else {
+                    raw
+                };
+                bambu_access_code = Some(resolved);
+            }
+            Some("--ftps-port") => {
+                bambu_ftps_port = text(&mut args, "--ftps-port")?.parse()?;
+            }
+            Some("--mqtt-port") => {
+                bambu_mqtt_port = text(&mut args, "--mqtt-port")?.parse()?;
+            }
+            Some("--send-moonraker") => {
+                let spec = text(&mut args, "--send-moonraker <host[:port]>")?;
+                let (host, port) = if let Some((h, p)) = spec.rsplit_once(':') {
+                    (h.to_owned(), p.parse::<u16>()?)
+                } else {
+                    (spec, 7125u16)
+                };
+                let target = MoonrakerTarget {
+                    host,
+                    port,
+                    start_print: send_start_print,
+                };
+                target.validate()?;
+                let filename = send_filename
+                    .clone()
+                    .unwrap_or_else(|| "spiling-plate.gcode".to_owned());
+                operations.push(Operation::SendToPrinter {
+                    target: spiling_contracts::native::PrinterDeliveryTarget::Moonraker(target),
+                    filename,
+                });
+            }
+            Some("--send-bambu-lan") => {
+                let spec = text(&mut args, "--send-bambu-lan <host:serial>")?;
+                let (host, serial) = spec
+                    .split_once(':')
+                    .ok_or("--send-bambu-lan expects <host:serial>")?;
+                let target = BambuLanTarget {
+                    host: host.to_owned(),
+                    serial: serial.to_owned(),
+                    ftps_port: bambu_ftps_port,
+                    mqtt_port: bambu_mqtt_port,
+                    start_print: send_start_print,
+                    bed_leveling: true,
+                    flow_cali: false,
+                    vibration_cali: false,
+                    timelapse: false,
+                    tls_cert_sha256: None,
+                };
+                target.validate()?;
+                let filename = send_filename
+                    .clone()
+                    .unwrap_or_else(|| "spiling-plate.gcode.3mf".to_owned());
+                operations.push(Operation::SendToPrinter {
+                    target: spiling_contracts::native::PrinterDeliveryTarget::BambuLan {
+                        target,
+                        access_code: String::new(),
+                    },
+                    filename,
+                });
+            }
             Some("--manufacturing-out") => {
                 let value = args
                     .next()
@@ -1170,6 +1248,31 @@ pub fn parse(
         {
             *axis = load_axis_local;
         }
+        if let Operation::SendToPrinter { target, filename } = operation {
+            if let Some(name) = &send_filename {
+                *filename = name.clone();
+            }
+            match target {
+                spiling_contracts::native::PrinterDeliveryTarget::Moonraker(m) => {
+                    m.start_print = send_start_print;
+                }
+                spiling_contracts::native::PrinterDeliveryTarget::BambuLan {
+                    target: b,
+                    access_code,
+                } => {
+                    b.ftps_port = bambu_ftps_port;
+                    b.mqtt_port = bambu_mqtt_port;
+                    b.start_print = send_start_print;
+                    let code = bambu_access_code
+                        .clone()
+                        .or_else(|| env::var("SPILING_BAMBU_ACCESS_CODE").ok())
+                        .ok_or(
+                            "--send-bambu-lan requires --access-code <code|env:VAR> or SPILING_BAMBU_ACCESS_CODE",
+                        )?;
+                    *access_code = code;
+                }
+            }
+        }
         if let Operation::Defaults(_, q, s, si, p) = operation {
             defaults_ops += 1;
             *q = quality.unwrap_or(QualityPreset::Standard);
@@ -1200,6 +1303,7 @@ pub fn parse(
                             ..
                         }
                         | Operation::ProposeOrientations(..)
+                        | Operation::SendToPrinter { .. }
                         | Operation::Analysis(analysis::Action::Run(..))
                         | Operation::Analysis(analysis::Action::Return(..))
                         | Operation::Analysis(analysis::Action::Saved(..))
@@ -3244,6 +3348,24 @@ async fn execute(
                     }
                     _ => return Err("unexpected manufacturing compile response".into()),
                 }
+            }
+            Operation::SendToPrinter { target, filename } => {
+                label = "send_to_printer";
+                let project_revision = info(client).await?.revision;
+                let receipt = client
+                    .send_to_printer(spiling_contracts::native::SendToPrinterCommand {
+                        session_id: session.clone(),
+                        layout_id: current_layout.clone(),
+                        base_revision: project_revision,
+                        filename,
+                        timeout_seconds: 30,
+                        target,
+                    })
+                    .await?;
+                history.push(serde_json::json!({
+                    "step": "send_to_printer",
+                    "receipt": receipt,
+                }));
             }
             Operation::Verify
             | Operation::ExportManufacturing

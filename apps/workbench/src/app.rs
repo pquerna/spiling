@@ -106,6 +106,7 @@ pub struct Workbench {
     queued_reload: Option<DefinitionId>,
     import_options: ModelImportOptions,
     queued_manufacturing: Option<spiling_contracts::manufacturing::ManufacturingCommand>,
+    queued_send: Option<spiling_contracts::native::SendToPrinterCommand>,
     queued_project: Option<spiling_contracts::project::ProjectCommand>,
     work_area: WorkArea,
     manufacturing: manufacturing::ManufacturingUi,
@@ -196,6 +197,7 @@ impl Workbench {
             queued_reload: None,
             import_options: ModelImportOptions::default(),
             queued_manufacturing: None,
+            queued_send: None,
             queued_project: None,
             work_area: WorkArea::default(),
             manufacturing: manufacturing::ManufacturingUi::default(),
@@ -836,6 +838,14 @@ impl eframe::App for Workbench {
             && let Some(host) = &self.host
         {
             match host.manufacturing(command) {
+                Ok(()) => self.awaiting_serial = Some(self.state.serial),
+                Err(error) => self.local_problem = Some(error),
+            }
+        }
+        if let Some(command) = self.queued_send.take()
+            && let Some(host) = &self.host
+        {
+            match host.send_to_printer(command) {
                 Ok(()) => self.awaiting_serial = Some(self.state.serial),
                 Err(error) => self.local_problem = Some(error),
             }
