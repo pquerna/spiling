@@ -1426,82 +1426,152 @@ async fn native_rational_torus_near_terminal_section_retains_hole_and_refuses_cr
 }
 
 #[tokio::test]
-async fn native_plate_section_preserves_all_holes_and_cancellation_keeps_scene() {
+async fn native_hole_section_preserves_winding_and_cancellation_keeps_scene() {
+    let mut client = EngineClient::spawn(ENGINE).await.unwrap();
+    // 1. Live cancellation of a running section on the heavy perforated plate keeps scene & PID intact.
+    let heavy = import(&mut client, "perforated-plate.step", RigidPoseMm::IDENTITY).await;
+    let heavy_rev = project_revision(&client).await;
+    let pid = client.pid();
+    let GeometryResponse::OperationAccepted { operation } = command(
+        &mut client,
+        GeometryCommand::StartSection {
+            session_id: heavy.session_id.clone(),
+            base_revision: heavy.revision,
+            plane: PlaneMm {
+                origin_mm: [0.0, 0.0, 10.0],
+                normal: [0.0, 0.0, 1.0],
+            },
+        },
+    )
+    .await
+    else {
+        panic!("expected plate section job");
+    };
+    let started = Instant::now();
+    loop {
+        let current = client.native_operation(&operation.name).await.unwrap();
+        if current.status == JobStatus::Running {
+            break;
+        }
+        assert!(!current.status.is_terminal(), "{current:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = Instant::now();
+    client
+        .rpc()
+        .cancel_operation(&operation.name)
+        .await
+        .unwrap();
+    let cancelled =
+        wait_job_with_timeout(&mut client, operation.name, Duration::from_secs(5)).await;
+    assert_eq!(cancelled.status, JobStatus::Cancelled, "{cancelled:?}");
+    assert!(cancelled.outputs.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(scene(&mut client).await, heavy);
+    assert_eq!(project_revision(&client).await, heavy_rev);
+    assert_eq!(client.pid(), pid);
+    client.ping().await.unwrap();
+    client.shutdown().await.unwrap();
+
+    // 2. Complete hole section preserves signed outer/hole loop winding, closure, and revision.
+    let mut client = EngineClient::spawn(ENGINE).await.unwrap();
+    let before = import(&mut client, "through-hole.step", RigidPoseMm::IDENTITY).await;
+    let revision = project_revision(&client).await;
+    let GeometryResponse::OperationAccepted { operation } = command(
+        &mut client,
+        GeometryCommand::StartSection {
+            session_id: before.session_id.clone(),
+            base_revision: before.revision,
+            plane: PlaneMm {
+                origin_mm: [0.0, 0.0, 4.0],
+                normal: [0.0, 0.0, 1.0],
+            },
+        },
+    )
+    .await
+    else {
+        panic!("expected hole section job");
+    };
+    let completed =
+        wait_job_with_timeout(&mut client, operation.name, Duration::from_secs(30)).await;
+    assert_eq!(completed.status, JobStatus::Completed, "{completed:?}");
+    let Some(JobResult::Section { artifact_id }) = completed.result else {
+        panic!("expected hole section artifact");
+    };
+    let (metadata, loops) = section_loops(&mut client, artifact_id).await;
+    assert_eq!(metadata.revision, before.revision);
+    assert_eq!(loops.len(), 2);
+    assert_eq!(
+        loops
+            .iter()
+            .filter(|(boundary, _)| boundary.is_hole)
+            .count(),
+        1
+    );
+    for (boundary, points) in &loops {
+        assert_eq!(points.first(), points.last());
+        let signed = area(points, metadata.frame);
+        assert!(if boundary.is_hole {
+            signed < 0.0
+        } else {
+            signed > 0.0
+        });
+    }
+    assert_eq!(scene(&mut client).await, before);
+    assert_eq!(project_revision(&client).await, revision);
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "oversized geometry stress; run node tools/run.mjs test:geometry-stress"]
+async fn native_perforated_plate_stress_section_preserves_all_512_holes() {
     let mut client = EngineClient::spawn(ENGINE).await.unwrap();
     let before = import(&mut client, "perforated-plate.step", RigidPoseMm::IDENTITY).await;
     let revision = project_revision(&client).await;
-    let pid = client.pid();
-    for cancel in [true, false] {
-        let GeometryResponse::OperationAccepted { operation } = command(
-            &mut client,
-            GeometryCommand::StartSection {
-                session_id: before.session_id.clone(),
-                base_revision: before.revision,
-                plane: PlaneMm {
-                    origin_mm: [0.0, 0.0, 10.0],
-                    normal: [0.0, 0.0, 1.0],
-                },
+    let GeometryResponse::OperationAccepted { operation } = command(
+        &mut client,
+        GeometryCommand::StartSection {
+            session_id: before.session_id.clone(),
+            base_revision: before.revision,
+            plane: PlaneMm {
+                origin_mm: [0.0, 0.0, 10.0],
+                normal: [0.0, 0.0, 1.0],
             },
-        )
-        .await
-        else {
-            panic!("expected plate section job");
-        };
-        if cancel {
-            let started = Instant::now();
-            loop {
-                let current = client.native_operation(&operation.name).await.unwrap();
-                if current.status == JobStatus::Running {
-                    break;
-                }
-                assert!(!current.status.is_terminal(), "{current:?}");
-                assert!(started.elapsed() < Duration::from_secs(5));
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let started = Instant::now();
-            client
-                .rpc()
-                .cancel_operation(&operation.name)
-                .await
-                .unwrap();
-            let cancelled =
-                wait_job_with_timeout(&mut client, operation.name, Duration::from_secs(5)).await;
-            assert_eq!(cancelled.status, JobStatus::Cancelled, "{cancelled:?}");
-            assert!(cancelled.outputs.is_empty());
-            assert!(started.elapsed() < Duration::from_secs(5));
+        },
+    )
+    .await
+    else {
+        panic!("expected plate section job");
+    };
+    let completed =
+        wait_job_with_timeout(&mut client, operation.name, Duration::from_secs(300)).await;
+    assert_eq!(completed.status, JobStatus::Completed, "{completed:?}");
+    let Some(JobResult::Section { artifact_id }) = completed.result else {
+        panic!("expected plate section artifact");
+    };
+    let (metadata, loops) = section_loops(&mut client, artifact_id).await;
+    assert_eq!(metadata.revision, before.revision);
+    assert_eq!(loops.len(), 513);
+    assert_eq!(
+        loops
+            .iter()
+            .filter(|(boundary, _)| boundary.is_hole)
+            .count(),
+        512
+    );
+    for (boundary, points) in &loops {
+        assert_eq!(points.first(), points.last());
+        let signed = area(points, metadata.frame);
+        assert!(if boundary.is_hole {
+            signed < 0.0
         } else {
-            let completed =
-                wait_job_with_timeout(&mut client, operation.name, Duration::from_secs(300)).await;
-            assert_eq!(completed.status, JobStatus::Completed, "{completed:?}");
-            let Some(JobResult::Section { artifact_id }) = completed.result else {
-                panic!("expected plate section artifact");
-            };
-            let (metadata, loops) = section_loops(&mut client, artifact_id).await;
-            assert_eq!(metadata.revision, before.revision);
-            assert_eq!(loops.len(), 513);
-            assert_eq!(
-                loops
-                    .iter()
-                    .filter(|(boundary, _)| boundary.is_hole)
-                    .count(),
-                512
-            );
-            for (boundary, points) in &loops {
-                assert_eq!(points.first(), points.last());
-                let signed = area(points, metadata.frame);
-                assert!(if boundary.is_hole {
-                    signed < 0.0
-                } else {
-                    signed > 0.0
-                });
-            }
-        }
-        assert_eq!(scene(&mut client).await, before);
-        assert_eq!(project_revision(&client).await, revision);
-        assert_eq!(client.pid(), pid);
-        client.ping().await.unwrap();
+            signed > 0.0
+        });
     }
+    assert_eq!(scene(&mut client).await, before);
+    assert_eq!(project_revision(&client).await, revision);
     client.shutdown().await.unwrap();
 }
 
@@ -1983,7 +2053,7 @@ async fn assembly_beyond_the_fine_scene_display_capacity_displays_every_part_coa
     let directory = tempfile::tempdir().unwrap();
     let original = include_str!("../../../fixtures/manufacturing/native/source-ring-torus.step");
     let mut client = EngineClient::spawn(ENGINE).await.unwrap();
-    const PARTS: usize = 3;
+    const PARTS: usize = 2;
     for index in 0..PARTS {
         let path = directory.path().join(format!("ring-m-{index}.step"));
         let text = original

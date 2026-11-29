@@ -240,15 +240,11 @@ fn intent(args: &mut impl Iterator<Item = OsString>) -> Result<ManufacturingInte
 }
 
 fn parse_face_rule(spec: &str) -> Result<SemanticFaceRule, Error> {
-    let mut parts = spec.splitn(3, ':');
-    let occ_raw = parts
-        .next()
+    let (occ_raw, rest) = spec
+        .split_once(':')
         .ok_or("--face-rule expects <occurrence_id>:<face_id>:<rule>")?;
-    let face_raw = parts
-        .next()
-        .ok_or("--face-rule expects <occurrence_id>:<face_id>:<rule>")?;
-    let kind_raw = parts
-        .next()
+    let (face_raw, kind_raw) = rest
+        .rsplit_once(':')
         .ok_or("--face-rule expects <occurrence_id>:<face_id>:<rule>")?;
     let occurrence_id = OccurrenceId::new(occ_raw.parse()?)?;
     let face_id = FaceId::parse(face_raw)?;
@@ -4939,5 +4935,127 @@ mod tests {
             .is_ok()
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parse_reload_face_rules_auto_orient_and_lan_delivery_flags_and_rejects_malformed() {
+        let parse_args = |args: &[&str]| parse(args.iter().map(OsString::from), None, None);
+        let def_hex = "a".repeat(64);
+        let face_42 = FaceId::from_step_entity(42).unwrap();
+        let face_43 = FaceId::from_step_entity(43).unwrap();
+        let parsed = parse_args(&[
+            "edit",
+            "part.spil",
+            "--reload-preview",
+            &format!("{def_hex}=v2.step"),
+            "--confirm-ambiguous",
+            "--face-rule",
+            &format!("1:{}:cosmetic", face_42.as_str()),
+            "--face-rule",
+            &format!("1:{}:reinforce=5", face_43.as_str()),
+            "--clear-face-rules",
+            "--load-axis",
+            "0,1,0",
+            "--propose-orientations",
+            "1",
+            "--orient-goal",
+            "1:strongest",
+            "--start-print",
+            "--send-filename",
+            "bracket.gcode",
+            "--send-moonraker",
+            "192.168.1.50:7125",
+        ])
+        .unwrap()
+        .unwrap();
+        let Command::Project { workflow, .. } = parsed.command else {
+            panic!("project expected");
+        };
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::ReloadDefinition {
+                definition_id: Some(_),
+                preview_only: true,
+                confirm_ambiguous: true,
+                ..
+            }
+        )));
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::AddFaceRule(rule) if rule.kind == FaceRuleKind::CosmeticNoSeam
+        )));
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::AddFaceRule(rule) if rule.kind == FaceRuleKind::Reinforce { extra_perimeters: 5 }
+        )));
+        assert!(
+            workflow
+                .operations
+                .iter()
+                .any(|op| matches!(op, Operation::ClearFaceRules))
+        );
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::ProposeOrientations(occ, Some([0.0, 1.0, 0.0])) if occ.get() == 1
+        )));
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::OrientGoal(occ, OrientationGoal::StrongestLoadAxis, Some([0.0, 1.0, 0.0]))
+                if occ.get() == 1
+        )));
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::SendToPrinter {
+                target: spiling_contracts::native::PrinterDeliveryTarget::Moonraker(t),
+                filename,
+            } if t.host == "192.168.1.50" && t.port == 7125 && t.start_print && filename == "bracket.gcode"
+        )));
+
+        // Bambu LAN delivery with explicit access code & custom ports.
+        let bambu = parse_args(&[
+            "open",
+            "part.spil",
+            "--access-code",
+            "12345678",
+            "--ftps-port",
+            "9990",
+            "--mqtt-port",
+            "8884",
+            "--send-bambu-lan",
+            "192.168.1.60:01P00A000000001",
+        ])
+        .unwrap()
+        .unwrap();
+        let Command::Project { workflow, .. } = bambu.command else {
+            panic!("project expected");
+        };
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::SendToPrinter {
+                target: spiling_contracts::native::PrinterDeliveryTarget::BambuLan {
+                    target,
+                    access_code,
+                },
+                ..
+            } if target.host == "192.168.1.60"
+                && target.serial == "01P00A000000001"
+                && target.ftps_port == 9990
+                && target.mqtt_port == 8884
+                && access_code == "12345678"
+        )));
+
+        // Reject malformed goals, load axes, face rules, missing Bambu serial, and non-LAN public IPs.
+        for bad in [
+            &["edit", "p.spil", "--orient-goal", "1:invalid"][..],
+            &["edit", "p.spil", "--load-axis", "1,2"][..],
+            &["edit", "p.spil", "--face-rule", "bad-spec"][..],
+            &["open", "p.spil", "--send-bambu-lan", "192.168.1.60"][..],
+            &["open", "p.spil", "--send-moonraker", "8.8.8.8:7125"][..],
+        ] {
+            assert!(
+                parse_args(bad).is_err(),
+                "expected CLI rejection for {bad:?}"
+            );
+        }
     }
 }

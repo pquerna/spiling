@@ -3630,3 +3630,173 @@ async fn direct_lan_moonraker_delivery_verifies_uploads_and_never_replays_on_res
     assert_eq!(requests_received.load(Ordering::SeqCst), 1);
     restarted.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn direct_lan_bambu_refuses_non_bambu_workflow_and_gates_bambu_package_with_tls_pin() {
+    use spiling_contracts::manufacturing::{BambuLanTarget, SubmissionOutcome};
+    use spiling_contracts::native::{PrinterDeliveryTarget, SendToPrinterCommand};
+    use std::net::TcpListener;
+
+    let store = tempfile::tempdir().unwrap();
+    let ws = Workspace::new();
+    let part = ws.source("box-mm.step");
+    let mut cmd = tokio::process::Command::new(ENGINE);
+    cmd.env("TOKIO_WORKER_THREADS", "2");
+    let mut client = EngineClient::spawn_command_with_compute(
+        cmd,
+        store.path(),
+        spiling_contracts::compute::ComputeSettings {
+            default_backend: spiling_contracts::compute::ComputeBackend::Cpu,
+            fea_backend: None,
+        },
+    )
+    .await
+    .unwrap();
+    import(&mut client, &part).await;
+
+    // 1. Before compile, SendToPrinter must refuse cleanly.
+    let (before_info, _) = status(&mut client).await;
+    let uncompiled_err = client
+        .send_to_printer(SendToPrinterCommand {
+            session_id: client.hello().session_id.clone(),
+            layout_id: before_info.layout_id.clone(),
+            base_revision: before_info.revision,
+            filename: "uncompiled.gcode.3mf".into(),
+            timeout_seconds: 5,
+            target: PrinterDeliveryTarget::BambuLan {
+                target: BambuLanTarget {
+                    host: "127.0.0.1".into(),
+                    serial: "01P00A000000001".into(),
+                    ftps_port: 1990,
+                    mqtt_port: 18883,
+                    start_print: false,
+                    bed_leveling: true,
+                    flow_cali: false,
+                    vibration_cali: false,
+                    timelapse: false,
+                    tls_cert_sha256: None,
+                },
+                access_code: "12345678".into(),
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(uncompiled_err, ClientError::Manufacturing(_)),
+        "expected manufacturing refusal before compile, got {uncompiled_err:?}"
+    );
+
+    // 2. Non-Bambu workflow compiles, then Bambu LAN delivery refuses clearly before touching network.
+    set_intent(&mut client, intent()).await;
+    let _ = compile(&mut client).await;
+    let (info_marlin, _) = status(&mut client).await;
+    let wrong_workflow = client
+        .send_to_printer(SendToPrinterCommand {
+            session_id: client.hello().session_id.clone(),
+            layout_id: info_marlin.layout_id.clone(),
+            base_revision: info_marlin.revision,
+            filename: "wrong-workflow.gcode.3mf".into(),
+            timeout_seconds: 5,
+            target: PrinterDeliveryTarget::BambuLan {
+                target: BambuLanTarget {
+                    host: "127.0.0.1".into(),
+                    serial: "01P00A000000001".into(),
+                    ftps_port: 1990,
+                    mqtt_port: 18883,
+                    start_print: false,
+                    bed_leveling: true,
+                    flow_cali: false,
+                    vibration_cali: false,
+                    timelapse: false,
+                    tls_cert_sha256: None,
+                },
+                access_code: "12345678".into(),
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &wrong_workflow,
+            ClientError::Manufacturing(e) if e.code == ManufacturingErrorCode::InvalidSpecification
+        ),
+        "expected InvalidSpecification for non-Bambu workflow, got {wrong_workflow:?}"
+    );
+
+    // 3. Switch to real Bambu A1 workflow, compile, and verify .gcode.3mf packaging runs
+    // and produces a typed Refused receipt when the loopback FTPS port rejects/closes.
+    let catalog = spiling_contracts::hardware::builtin_catalog().unwrap();
+    let a1 = catalog
+        .stock_capture(catalog.find_setup("bambulab.a1.04").unwrap())
+        .unwrap();
+    let rev = status(&mut client).await.0.revision;
+    client
+        .project(ProjectCommand::SetHardware {
+            layout_id: info_marlin.layout_id.clone(),
+            session_id: client.hello().session_id.clone(),
+            base_revision: rev,
+            capture: Some(std::sync::Arc::new(a1)),
+        })
+        .await
+        .unwrap();
+    let rev = status(&mut client).await.0.revision;
+    let _ = client
+        .manufacturing(ManufacturingCommand::CreateDefaultIntent {
+            layout_id: info_marlin.layout_id.clone(),
+            session_id: client.hello().session_id.clone(),
+            base_revision: rev,
+            request: DefaultIntentRequest {
+                material: DefaultMaterialChoice::Generic {
+                    polymer_family: "PLA".into(),
+                },
+                quality: QualityPreset::Draft,
+                priority: PrintPriority::Balanced,
+                supports: SupportChoice::Off,
+                support_interface_material: None,
+            },
+        })
+        .await
+        .unwrap();
+    let _ = compile(&mut client).await;
+    let (info_bambu, _) = status(&mut client).await;
+
+    // Bind an ephemeral port and immediately drop it so FTPS connect fails deterministically -> Refused.
+    let closed_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let receipt = client
+        .send_to_printer(SendToPrinterCommand {
+            session_id: client.hello().session_id.clone(),
+            layout_id: info_bambu.layout_id.clone(),
+            base_revision: info_bambu.revision,
+            filename: "a1-box.gcode.3mf".into(),
+            timeout_seconds: 5,
+            target: PrinterDeliveryTarget::BambuLan {
+                target: BambuLanTarget {
+                    host: "127.0.0.1".into(),
+                    serial: "01P00A000000001".into(),
+                    ftps_port: closed_port,
+                    mqtt_port: closed_port,
+                    start_print: false,
+                    bed_leveling: true,
+                    flow_cali: false,
+                    vibration_cali: false,
+                    timelapse: false,
+                    tls_cert_sha256: Some("0".repeat(64)),
+                },
+                access_code: "12345678".into(),
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.outcome, SubmissionOutcome::Refused);
+    assert!(!receipt.print_started);
+    assert!(!receipt.replay_on_restart);
+    assert!(
+        receipt.payload_bytes > 500,
+        "engine must have packaged a real Bambu .gcode.3mf before FTPS dial: {receipt:?}"
+    );
+    assert_eq!(receipt.artifact_sha256.as_str().len(), 64);
+    client.shutdown().await.unwrap();
+}

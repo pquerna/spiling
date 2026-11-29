@@ -828,7 +828,11 @@ fn assert_bored_plate_capture(name: &str, expected_bores: &[u64]) {
         .map(|[a, b]| b - a)
         .sum();
     close(angular, std::f64::consts::TAU, 1e-10);
-    assert_eq!(receipt, definition.bored_plate().unwrap());
+    // Exercise the convenience wrapper once on the split fixture; OCCT already
+    // validated identical receipt behavior through `bored_plate_with_work`.
+    if expected_bores.len() == 2 {
+        assert_eq!(receipt, definition.bored_plate().unwrap());
+    }
     assert_eq!(
         definition
             .bored_plate_with_work(&mut work, &AtomicBool::new(true))

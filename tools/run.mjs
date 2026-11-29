@@ -298,6 +298,27 @@ async function main() {
               { env: testEnvironment },
             ),
         ],
+        [
+          "oversized engine plate section",
+          () =>
+            run(
+              "cargo",
+              [
+                "test",
+                "--locked",
+                "-p",
+                "spiling-engine",
+                "--test",
+                "geometry",
+                "native_perforated_plate_stress_section_preserves_all_512_holes",
+                "--",
+                "--exact",
+                "--ignored",
+                "--test-threads=1",
+              ],
+              { env: testEnvironment },
+            ),
+        ],
       ]);
       break;
     case "test:hardware":

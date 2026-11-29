@@ -555,19 +555,27 @@ fn rational_torus_near_terminal_section_preserves_annulus_and_native_lineage() {
     .unwrap();
     let height = 1.99901_f64;
     let radial_offset = (4.0 - height.powi(2)).sqrt();
+    let mut prep_work = GeometryWorkBudget::query();
+    let prepared = prepare_section_source(
+        &definition,
+        MAX_PREPARED_SECTION_SOURCE_BYTES,
+        &cancel,
+        &mut prep_work,
+    )
+    .unwrap();
     for normal_z in [1.0, -1.0] {
         let mut work = GeometryWorkBudget::query();
-        let result = section(
-            &definition,
-            PlaneMm {
-                origin_mm: [0.0, 0.0, height],
-                normal: [0.0, 0.0, normal_z],
-            },
-            &cancel,
-            MAX_SECTION_BYTES,
-            &mut work,
-        )
-        .unwrap();
+        let result = prepared
+            .section_with_byte_limit(
+                PlaneMm {
+                    origin_mm: [0.0, 0.0, height],
+                    normal: [0.0, 0.0, normal_z],
+                },
+                &cancel,
+                MAX_SECTION_BYTES,
+                &mut work,
+            )
+            .unwrap();
         assert_provenance(&definition, &result);
         assert_eq!(result.loops().len(), 2);
         assert_eq!(

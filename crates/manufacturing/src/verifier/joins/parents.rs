@@ -182,16 +182,66 @@ fn connect(
     work: &mut usize,
     cancel: &AtomicBool,
 ) -> Result<(), ManufacturingError> {
-    for index in 0..strokes.len() {
-        for other in 0..index {
+    #[derive(Clone, Copy)]
+    struct SweepEntry {
+        index: usize,
+        min_x_lo: f64,
+        max_x_hi: f64,
+        min_y_lo: f64,
+        max_y_hi: f64,
+    }
+    const AABB_SLACK_MM: f64 = 1e-9;
+    let mut by_role: [Vec<SweepEntry>; 2] = [Vec::new(), Vec::new()];
+    for (index, stroke) in strokes.iter().enumerate() {
+        let bucket = match stroke.role {
+            MaterialConstructionRole::FunctionalBase => 0,
+            MaterialConstructionRole::FunctionalRegion => 1,
+            _ => continue,
+        };
+        if !stroke.radius.is_finite() || stroke.radius <= 0.0 {
+            continue;
+        }
+        let r = stroke.radius;
+        let min_x = stroke.points[0][0].min(stroke.points[1][0]);
+        let max_x = stroke.points[0][0].max(stroke.points[1][0]);
+        let min_y = stroke.points[0][1].min(stroke.points[1][1]);
+        let max_y = stroke.points[0][1].max(stroke.points[1][1]);
+        by_role[bucket].push(SweepEntry {
+            index,
+            min_x_lo: min_x - r,
+            max_x_hi: max_x + r,
+            min_y_lo: min_y - r,
+            max_y_hi: max_y + r,
+        });
+    }
+    for entries in &mut by_role {
+        entries.sort_by(|a, b| a.min_x_lo.total_cmp(&b.min_x_lo));
+        for i in 0..entries.len() {
             cancelled(cancel)?;
-            charge(work, 1)?;
-            if !connected(&strokes[index], &strokes[other])? {
-                continue;
-            }
-            let left = root(strokes, index, work)?;
-            let right = root(strokes, other, work)?;
-            if left != right {
+            let a = entries[i];
+            let a_max_x = a.max_x_hi + AABB_SLACK_MM;
+            for b in &entries[i + 1..] {
+                if b.min_x_lo > a_max_x {
+                    break;
+                }
+                if a.max_y_hi + AABB_SLACK_MM < b.min_y_lo
+                    || b.max_y_hi + AABB_SLACK_MM < a.min_y_lo
+                {
+                    continue;
+                }
+                if strokes[a.index].layer.abs_diff(strokes[b.index].layer) > 1 {
+                    continue;
+                }
+                let left = root(strokes, a.index, work)?;
+                let right = root(strokes, b.index, work)?;
+                if left == right {
+                    continue;
+                }
+                cancelled(cancel)?;
+                charge(work, 1)?;
+                if !connected(&strokes[a.index], &strokes[b.index])? {
+                    continue;
+                }
                 strokes[right].parent = left;
                 strokes[left].seeds |= strokes[right].seeds;
             }

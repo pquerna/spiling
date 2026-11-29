@@ -30,9 +30,16 @@ fn native(p: &Path) -> NativePath {
 async fn spawn(root: &Path, store: &str, library: &str) -> EngineClient {
     let mut cmd = tokio::process::Command::new(ENGINE);
     cmd.arg("--library").arg(root.join(library));
-    EngineClient::spawn_command(cmd, root.join(store))
-        .await
-        .unwrap()
+    EngineClient::spawn_command_with_compute(
+        cmd,
+        root.join(store),
+        spiling_contracts::compute::ComputeSettings {
+            default_backend: spiling_contracts::compute::ComputeBackend::Cpu,
+            fea_backend: None,
+        },
+    )
+    .await
+    .unwrap()
 }
 async fn info(c: &EngineClient) -> ProjectInfo {
     let ProjectResponse::Status { info } = c

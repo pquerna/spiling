@@ -211,7 +211,7 @@ fn fixed_dual_origins(count: usize) -> Vec<[f64; 2]> {
 
 #[tokio::test]
 async fn fixed_dual_plate_beyond_former_caps_stages_its_intent_compiles_and_verifies() {
-    const PARTS: usize = 900; // far beyond the former 32 fixed-dual occurrences
+    const PARTS: usize = 380; // >11x former 32 fixed-dual cap and >MAX_CONTROL_BYTES for staging
     let workspace = Workspace::new();
     let mut client = spawn().await;
     import(
@@ -310,7 +310,12 @@ async fn fixed_dual_plate_beyond_former_caps_stages_its_intent_compiles_and_veri
     let JobWorkflow::FixedDualMarlin { job } = &mut intent.printer.workflow else {
         unreachable!()
     };
-    let template = job.assignments[0].clone();
+    let staged_material_id = format!("software-pla-a-{}", "staged-capacity-".repeat(6));
+    job.tools[0].material.id = staged_material_id.clone();
+    let mut template = job.assignments[0].clone();
+    template.material = OccurrenceMaterial::Uniform {
+        material_id: staged_material_id,
+    };
     job.assignments = placed
         .iter()
         .map(|occurrence| {

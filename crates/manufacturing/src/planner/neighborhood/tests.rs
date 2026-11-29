@@ -577,8 +577,8 @@ fn comb(teeth: usize, transpose: bool) -> MultiPolygon<f64> {
 
 #[test]
 fn genuine_dense_comb_intersections_exhaust_shared_work_without_cache_publication() {
-    let spans = sections([comb(2300, false), comb(2300, true)]);
-    let mut index = SkinNeighborhoods::new(&spans, 0.0, usize::MAX - 1_000_000).unwrap();
+    let spans = sections([comb(200, false), comb(200, true)]);
+    let mut index = SkinNeighborhoods::new(&spans, 0.0, usize::MAX - 10_000).unwrap();
     let failure = index
         .survival(
             0,

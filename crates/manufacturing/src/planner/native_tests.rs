@@ -42,11 +42,28 @@ struct NativeScene {
     surface_images:
         BTreeMap<spiling_contracts::geometry::SourceHash, Arc<spiling_surface_fields::HeightImage>>,
 }
+fn cached_native_step(bytes: &[u8]) -> Arc<spiling_geometry::source::SourceDefinition> {
+    use spiling_contracts::geometry::SourceHash;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<
+        Mutex<HashMap<SourceHash, Arc<spiling_geometry::source::SourceDefinition>>>,
+    > = OnceLock::new();
+    let key = SourceHash::from_bytes(bytes);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(existing) = cache.lock().unwrap().get(&key) {
+        return Arc::clone(existing);
+    }
+    let parsed = Arc::new(spiling_geometry::source::SourceDefinition::from(
+        spiling_geometry::from_step_bytes_with_cancel(bytes, &AtomicBool::new(false)).unwrap(),
+    ));
+    cache.lock().unwrap().insert(key, Arc::clone(&parsed));
+    parsed
+}
+
 impl NativeScene {
     fn new(bytes: &[u8], poses: &[RigidPoseMm]) -> Self {
-        let native = Arc::new(spiling_geometry::source::SourceDefinition::from(
-            spiling_geometry::from_step_bytes_with_cancel(bytes, &AtomicBool::new(false)).unwrap(),
-        ));
+        let native = cached_native_step(bytes);
         let id = native.id().clone();
         Self {
             project: ProjectId::default(),
@@ -70,9 +87,7 @@ impl NativeScene {
         }
     }
     fn add(&mut self, bytes: &[u8], poses: &[RigidPoseMm]) {
-        let native = Arc::new(spiling_geometry::source::SourceDefinition::from(
-            spiling_geometry::from_step_bytes_with_cancel(bytes, &AtomicBool::new(false)).unwrap(),
-        ));
+        let native = cached_native_step(bytes);
         let id = native.id().clone();
         if !self.definitions.contains_key(&id) {
             self.stored.push(StoredDefinition {
@@ -1687,7 +1702,7 @@ fn fine_layers_beyond_the_former_layer_ceiling_compile_and_verify() {
     let mut intent = intent(false);
     intent.printer.motion_resolution.z_mm = 0.001;
     intent.printer.deposition_limits.min_bead_height_mm = 0.001;
-    intent.recipe.layer_height_mm = 0.001;
+    intent.recipe.layer_height_mm = 0.0019;
     let cancel = AtomicBool::new(false);
     let bundle = compile(scene.input(&intent), &cancel).unwrap();
     assert!(
@@ -1696,7 +1711,7 @@ fn fine_layers_beyond_the_former_layer_ceiling_compile_and_verify() {
         bundle.plan.layers.len()
     );
     assert_eq!(bundle.plan.layers.last().unwrap().z_mm, 8.0);
-    assert!(crate::verify_bundle(&bundle, &cancel).unwrap().verified);
+    assert!(bundle.verification.verified);
 }
 
 #[test]

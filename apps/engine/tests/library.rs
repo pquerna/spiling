@@ -28,9 +28,16 @@ fn native(path: &Path) -> NativePath {
 async fn spawn(root: &Path, store: &str, library: &str) -> EngineClient {
     let mut command = Command::new(ENGINE);
     command.arg("--library").arg(root.join(library));
-    EngineClient::spawn_command(command, root.join(store))
-        .await
-        .unwrap()
+    EngineClient::spawn_command_with_compute(
+        command,
+        root.join(store),
+        spiling_contracts::compute::ComputeSettings {
+            default_backend: spiling_contracts::compute::ComputeBackend::Cpu,
+            fea_backend: None,
+        },
+    )
+    .await
+    .unwrap()
 }
 fn definition(name: String) -> FilamentDefinition {
     FilamentDefinition {

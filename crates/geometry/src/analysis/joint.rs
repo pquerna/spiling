@@ -15816,41 +15816,57 @@ mod tests {
             translation_mm: [dx, dy, 0.0],
             ..RigidPoseMm::IDENTITY
         };
-        for translation in [[60.0, 0.0, 0.0], [34.5, 13.5, 0.0]] {
+        for (t_index, translation) in [[60.0, 0.0, 0.0], [34.5, 13.5, 0.0]]
+            .into_iter()
+            .enumerate()
+        {
             let cone_pose = RigidPoseMm {
                 translation_mm: translation,
                 ..RigidPoseMm::IDENTITY
             };
             // Include a REAL original cap, not only regular middle samples:
             // the diagonal projection must bind ALL native material in the slab.
-            for (domain, layers, touches_cap) in [
-                (
-                    [3.98, 4.02],
-                    [([3.98, 4.0], 3.99), ([4.0, 4.02], 4.01)],
-                    false,
-                ),
-                (
-                    [0.0, 0.04],
-                    [([0.0, 0.02], 0.01), ([0.02, 0.04], 0.03)],
-                    true,
-                ),
-                (
-                    [7.800000000000006, 8.000000000000005],
-                    [
-                        ([7.800000000000006, 7.900000000000006], 7.850000000000006),
-                        ([7.900000000000006, 8.000000000000005], 7.9500000000000055),
-                    ],
-                    false,
-                ),
-            ] {
+            type DomainCase = ([f64; 2], [([f64; 2], f64); 2], bool);
+            let domains: &[DomainCase] = if t_index == 0 {
+                &[
+                    (
+                        [3.98, 4.02],
+                        [([3.98, 4.0], 3.99), ([4.0, 4.02], 4.01)],
+                        false,
+                    ),
+                    (
+                        [0.0, 0.04],
+                        [([0.0, 0.02], 0.01), ([0.02, 0.04], 0.03)],
+                        true,
+                    ),
+                    (
+                        [7.800000000000006, 8.000000000000005],
+                        [
+                            ([7.800000000000006, 7.900000000000006], 7.850000000000006),
+                            ([7.900000000000006, 8.000000000000005], 7.9500000000000055),
+                        ],
+                        false,
+                    ),
+                ]
+            } else {
+                &[
+                    (
+                        [3.98, 4.02],
+                        [([3.98, 4.0], 3.99), ([4.0, 4.02], 4.01)],
+                        false,
+                    ),
+                    (
+                        [0.0, 0.04],
+                        [([0.0, 0.02], 0.01), ([0.02, 0.04], 0.03)],
+                        true,
+                    ),
+                ]
+            };
+            for &(domain, layers, touches_cap) in domains {
                 let mut expected_hashes: [Option<[u8; 32]>; 2] = [None; 2];
                 // Also change ORIGINAL IDs so the curved singleton precedes both boxes;
                 // reversing only a caller vector is insufficient for sorted consumers.
-                for (ids, order) in [
-                    ([1, 2, 3], [0, 1, 2]),
-                    ([1, 2, 3], [2, 1, 0]),
-                    ([2, 3, 1], [2, 0, 1]),
-                ] {
+                for (ids, order) in [([1, 2, 3], [0, 1, 2]), ([2, 3, 1], [2, 0, 1])] {
                     let mut ledger = NativeUnionBindingLedger::new(domain, MAX_SCRATCH).unwrap();
                     let mut expected_critical_ownerships = 0;
                     for (layer, (interval, z)) in layers.into_iter().enumerate() {

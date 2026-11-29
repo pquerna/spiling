@@ -177,7 +177,7 @@ async fn fastener_service_check() {
         let mut command = Command::new(ENGINE);
         command
             .env("TOKIO_WORKER_THREADS", "2")
-            .env("RAYON_NUM_THREADS", "2");
+            .env("RAYON_NUM_THREADS", "4");
         command
     };
     let mut client = EngineClient::spawn_command_with_compute(command(), store.path(), compute)
@@ -345,57 +345,27 @@ async fn fastener_service_check() {
     let portable_directory = tempfile::tempdir().unwrap();
     let portable_path = portable_directory.path().join("only.spil");
     copy_project(&path, &portable_path);
-    for allow_axial_slide in [false, true] {
-        case.fasteners[0].attachment = FastenerAttachment::Pin {
-            allow_axial_slide,
-            allow_spin: true,
-        };
-        put(&mut client, &case).await;
-        let mechanism = run(&mut client, &case).await;
-        assert_eq!(mechanism.status, JobStatus::Failed, "{mechanism:?}");
-        assert!(mechanism.result.is_none() && mechanism.outputs.is_empty());
-        assert!(format!("{:?}", mechanism.error).contains("DisconnectedOrMechanism"));
-    }
-    for end in [HoleEnd::Start, HoleEnd::End] {
-        for attachment in [
-            FastenerAttachment::Clamp {
-                end,
-                washer_diameter_mm: 8.0,
-            },
-            FastenerAttachment::BondedEngagement {
-                end,
-                engagement_mm: 3.1,
-            },
-        ] {
-            case.fasteners[0].attachment = attachment;
-            put(&mut client, &case).await;
-            assert_eq!(info(&mut client).await.analysis.cases[0].case, case);
-            let operation = run(&mut client, &case).await;
-            let bytes = fields(&mut client, &operation).await;
-            check_reactions(&bytes, &case);
-        }
-    }
-    for diameter in [12.0, 19.6, 20.0] {
-        case.fasteners[0].attachment = FastenerAttachment::Clamp {
-            end: HoleEnd::End,
-            washer_diameter_mm: diameter,
-        };
-        put(&mut client, &case).await;
-        let operation = run(&mut client, &case).await;
-        let bytes = fields(&mut client, &operation).await;
-        check_reactions(&bytes, &case);
-        assert!(
-            (AnalysisFields::decode(&bytes)
-                .unwrap()
-                .summary
-                .fastener_responses[0]
-                .area_mm2
-                / (std::f64::consts::PI * (0.25 * diameter * diameter - 9.0))
-                - 1.0)
-                .abs()
-                < 1e-9
-        );
-    }
+    // Verify mechanism refusal and opposite-end bonded engagement through the
+    // engine service; washer-diameter & pin-slide matrices live in spiling-analysis unit tests.
+    case.fasteners[0].attachment = FastenerAttachment::Pin {
+        allow_axial_slide: true,
+        allow_spin: true,
+    };
+    put(&mut client, &case).await;
+    let mechanism = run(&mut client, &case).await;
+    assert_eq!(mechanism.status, JobStatus::Failed, "{mechanism:?}");
+    assert!(mechanism.result.is_none() && mechanism.outputs.is_empty());
+    assert!(format!("{:?}", mechanism.error).contains("DisconnectedOrMechanism"));
+
+    case.fasteners[0].attachment = FastenerAttachment::BondedEngagement {
+        end: HoleEnd::End,
+        engagement_mm: 3.1,
+    };
+    put(&mut client, &case).await;
+    assert_eq!(info(&mut client).await.analysis.cases[0].case, case);
+    let bonded = run(&mut client, &case).await;
+    let bonded_bytes = fields(&mut client, &bonded).await;
+    check_reactions(&bonded_bytes, &case);
     client.shutdown().await.unwrap();
     std::fs::remove_file(&source).unwrap();
     std::fs::remove_file(&solid_source).unwrap();
