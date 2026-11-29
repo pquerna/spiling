@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Spiling contributors
 // SPDX-License-Identifier: OSL-3.0
 
-//! Descriptive index over the exact SPLR7 command stream, never new motion.
+//! Descriptive index over the exact SPLR8 integer-tick command stream, never new motion.
 use super::*;
 use std::io::Read;
 fn corrupt(message: &str) -> ManufacturingError {
@@ -81,9 +81,9 @@ pub fn index_replay(
     while first < u64::from(info.event_count) {
         let count = (u64::from(info.event_count) - first).min(u64::from(REPLAY_PAGE_EVENTS)) as u32;
         let mut hash = Sha256::new();
-        let mut min = [f64::INFINITY; 3];
-        let mut max = [f64::NEG_INFINITY; 3];
-        let mut z = [f64::INFINITY, f64::NEG_INFINITY];
+        let mut min_um = [i32::MAX; 3];
+        let mut max_um = [i32::MIN; 3];
+        let mut z_nm = [i64::MAX, i64::MIN];
         let mut first_line = 0;
         let mut last_line = 0;
         let mut first_layer = u32::MAX;
@@ -94,34 +94,42 @@ pub fn index_replay(
                 .read_exact(&mut r)
                 .map_err(|_| corrupt("replay page unavailable"))?;
             hash.update(r);
-            let number = |at| f64::from_le_bytes(r[at..at + 8].try_into().unwrap());
+            let rec = super::replay::ReplayRecord::decode(&r);
             for axis in 0..3 {
-                let p = number(axis * 8);
-                min[axis] = min[axis].min(p);
-                max[axis] = max[axis].max(p);
+                min_um[axis] = min_um[axis].min(rec.position_um[axis]);
+                max_um[axis] = max_um[axis].max(rec.position_um[axis]);
             }
-            let line = u32::from_le_bytes(r[40..44].try_into().unwrap());
             if i == 0 {
-                first_line = line;
+                first_line = rec.line;
             }
-            last_line = line;
-            let layer = super::replay::replay_record_layer(&r);
-            if layer != super::replay::REPLAY_LIFECYCLE_LAYER {
-                first_layer = first_layer.min(layer);
+            last_line = rec.line;
+            if rec.layer != super::replay::REPLAY_LIFECYCLE_LAYER {
+                first_layer = first_layer.min(rec.layer);
                 last_layer = if last_layer == u32::MAX {
-                    layer
+                    rec.layer
                 } else {
-                    last_layer.max(layer)
+                    last_layer.max(rec.layer)
                 };
             }
-            let span = if r[47] & 2 != 0 {
-                [number(56), number(64)]
+            let span_nm = if rec.has_association() {
+                rec.physical_z_nm()
             } else {
-                [number(16); 2]
+                [i64::from(rec.position_um[2]) * 1_000; 2]
             };
-            z[0] = z[0].min(span[0]);
-            z[1] = z[1].max(span[1]);
+            z_nm[0] = z_nm[0].min(span_nm[0]);
+            z_nm[1] = z_nm[1].max(span_nm[1]);
         }
+        let min = [
+            f64::from(min_um[0]) / 1_000.0,
+            f64::from(min_um[1]) / 1_000.0,
+            f64::from(min_um[2]) / 1_000.0,
+        ];
+        let max = [
+            f64::from(max_um[0]) / 1_000.0,
+            f64::from(max_um[1]) / 1_000.0,
+            f64::from(max_um[2]) / 1_000.0,
+        ];
+        let z = [z_nm[0] as f64 / 1_000_000.0, z_nm[1] as f64 / 1_000_000.0];
         pages.push(ReplayPage {
             first_event: first,
             event_count: count,

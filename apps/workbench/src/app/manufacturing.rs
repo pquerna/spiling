@@ -1318,38 +1318,29 @@ fn event_controls(
             ui.weak("Command detail unavailable");
             return;
         }
-        let number = |offset| {
-            f64::from_le_bytes(
-                r[offset..offset + 8]
-                    .try_into()
-                    .expect("checked SPLR7 record"),
-            )
-        };
-        let tool = u16::from_le_bytes(
-            r[REPLAY_TOOL_OFFSET..REPLAY_TOOL_OFFSET + 2]
-                .try_into()
-                .expect("checked active tool"),
-        );
+        let rec = ReplayRecord::decode(&r);
+        let pos = rec.position_mm();
         ui.add(
             egui::Label::new(format!(
                 "{} · tool {} · XYZ {:.6}, {:.6}, {:.6} mm · E {:.8} mm · F {:.1} mm/min",
-                crate::replay::ROLES[r[46] as usize].label,
-                tool,
-                number(0),
-                number(8),
-                number(16),
-                number(24),
-                number(32)
+                crate::replay::ROLES[rec.kind as usize].label,
+                rec.tool,
+                pos[0],
+                pos[1],
+                pos[2],
+                rec.e_mm(),
+                rec.feed_mm_per_min(),
             ))
             .wrap(),
         );
-        if r[47] & 2 != 0 {
+        if rec.has_association() {
+            let pz = rec.physical_z_mm();
             ui.weak(format!(
                 "Nominal association: width {:.6} mm · physical Z {:.6}…{:.6} mm · height {:.6} mm",
-                number(48),
-                number(56),
-                number(64),
-                number(64) - number(56)
+                rec.width_mm(),
+                pz[0],
+                pz[1],
+                rec.height_mm()
             ));
         }
     }

@@ -10,6 +10,22 @@ import { decodeReplayDisplay, ReplayDecodeError } from "../src/replay.ts";
 import { REPLAY_HEADER_BYTES, REPLAY_RECORD_BYTES, REPLAY_PAGE_EVENTS } from "../src/generated.ts";
 import type { ReplayDisplayDescriptor } from "../src/generated.ts";
 
+const REC = REPLAY_RECORD_BYTES;
+const atRec = (index: number) => REPLAY_HEADER_BYTES + index * REC;
+const OFF_E = 12;
+const OFF_FEED = 20;
+const OFF_LINE = 24;
+const OFF_TOOL = 28;
+const OFF_KIND = 30;
+const OFF_FLAGS = 31;
+const OFF_WIDTH = 32;
+const OFF_Z_LO_DELTA = 36;
+const OFF_Z_HI_DELTA = 40;
+const OFF_OWNER = 44;
+const OFF_LAYER = 48;
+const e8 = (mm: number): bigint => BigInt(Math.round(mm * 100_000_000));
+const um = (mm: number): number => Math.round(mm * 1_000);
+
 // Produced by the native independent inspector, not a TypeScript invented verified model.
 const fixture: {
   encoding: string;
@@ -33,47 +49,51 @@ async function rehash(bytes: ArrayBuffer, base = descriptor): Promise<ReplayDisp
   result.pages = [];
   for (let first = 0; first < result.info.event_count; first += REPLAY_PAGE_EVENTS) {
     const count = Math.min(REPLAY_PAGE_EVENTS, result.info.event_count - first),
-      min: [number, number, number] = [Infinity, Infinity, Infinity],
-      max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
-    let lower = Infinity,
-      upper = -Infinity,
+      minUm: [number, number, number] = [Infinity, Infinity, Infinity],
+      maxUm: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+    let lowerNm = Infinity,
+      upperNm = -Infinity,
       firstLayer = 0xffffffff,
       lastLayer = 0xffffffff;
     for (let j = 0; j < count; j++) {
-      const at = REPLAY_HEADER_BYTES + (first + j) * REPLAY_RECORD_BYTES;
+      const at = atRec(first + j);
       for (let axis = 0; axis < 3; axis++) {
-        const v = data.getFloat64(at + axis * 8, true);
-        min[axis] = Math.min(min[axis]!, v);
-        max[axis] = Math.max(max[axis]!, v);
+        const v = data.getInt32(at + axis * 4, true);
+        minUm[axis] = Math.min(minUm[axis]!, v);
+        maxUm[axis] = Math.max(maxUm[axis]!, v);
       }
-      const layer = data.getUint32(at + 76, true);
+      const layer = data.getUint32(at + OFF_LAYER, true);
       if (layer !== 0xffffffff) {
         firstLayer = Math.min(firstLayer, layer);
         lastLayer = lastLayer === 0xffffffff ? layer : Math.max(lastLayer, layer);
       }
-      const associated = (data.getUint8(at + 47) & 2) !== 0;
-      lower = Math.min(lower, data.getFloat64(at + (associated ? 56 : 16), true));
-      upper = Math.max(upper, data.getFloat64(at + (associated ? 64 : 16), true));
+      const associated = (data.getUint8(at + OFF_FLAGS) & 2) !== 0;
+      const zNm = data.getInt32(at + 8, true) * 1_000;
+      lowerNm = Math.min(lowerNm, associated ? zNm + data.getInt32(at + OFF_Z_LO_DELTA, true) : zNm);
+      upperNm = Math.max(upperNm, associated ? zNm + data.getInt32(at + OFF_Z_HI_DELTA, true) : zNm);
     }
-    const at = REPLAY_HEADER_BYTES + first * REPLAY_RECORD_BYTES;
+    const at = atRec(first);
     result.pages.push({
       first_event: first,
       event_count: count,
       hash: Buffer.from(
-        await crypto.subtle.digest("SHA-256", bytes.slice(at, at + count * REPLAY_RECORD_BYTES)),
+        await crypto.subtle.digest("SHA-256", bytes.slice(at, at + count * REC)),
       ).toString("hex"),
-      first_line: data.getUint32(at + 40, true),
-      last_line: data.getUint32(at + (count - 1) * REPLAY_RECORD_BYTES + 40, true),
+      first_line: data.getUint32(at + OFF_LINE, true),
+      last_line: data.getUint32(at + (count - 1) * REC + OFF_LINE, true),
       first_layer: firstLayer,
       last_layer: lastLayer,
-      bounds_mm: { min, max },
-      physical_z_mm: [lower, upper],
+      bounds_mm: {
+        min: [minUm[0] / 1_000, minUm[1] / 1_000, minUm[2] / 1_000],
+        max: [maxUm[0] / 1_000, maxUm[1] / 1_000, maxUm[2] / 1_000],
+      },
+      physical_z_mm: [lowerNm / 1_000_000, upperNm / 1_000_000],
     });
   }
   return result;
 }
 
-test("native actual replay exposes borrowed strided f64 bytes and unknown first endpoint", async () => {
+test("native actual replay exposes borrowed strided SPLR8 integer-tick bytes and unknown first endpoint", async () => {
   const replay = await decodeReplayDisplay(golden, descriptor);
   assert.equal(replay.bytes, golden);
   assert.equal(replay.eventCount, descriptor.info.event_count);
@@ -100,7 +120,7 @@ test("native actual replay exposes borrowed strided f64 bytes and unknown first 
   for (let event = 0; event < replay.eventCount; event++) {
     assert.deepEqual(
       replay.position(event),
-      [0, 8, 16].map((axis) => data.getFloat64(96 + 80 * event + axis, true)),
+      [0, 4, 8].map((axis) => data.getInt32(atRec(event) + axis, true) / 1_000),
     );
     assert.equal(replay.knownStart(event), event > 0);
   }
@@ -183,30 +203,31 @@ test("native known coincident travel remains a valid event without invented move
 const corruptions: [string, (data: DataView) => void][] = [
   ["magic", (data) => data.setUint8(0, 0)],
   ["version", (data) => data.setUint16(4, 1, true)],
-  ["obsolete version five", (data) => data.setUint16(4, 5, true)],
-  ["unannounced tool jump", (data) => data.setUint16(176 + 44, 1, true)],
-  ["invalid active tool", (data) => data.setUint16(96 + 44, 2, true)],
+  ["obsolete version seven", (data) => data.setUint16(4, 7, true)],
+  ["unannounced tool jump", (data) => data.setUint16(atRec(1) + OFF_TOOL, 1, true)],
+  ["invalid active tool", (data) => data.setUint16(atRec(0) + OFF_TOOL, 2, true)],
   ["header stride", (data) => data.setUint16(6, 80, true)],
-  ["record stride", (data) => data.setUint32(12, 96, true)],
+  ["record stride", (data) => data.setUint32(12, 80, true)],
   ["header count", (data) => data.setUint32(8, 0xffffffff, true)],
   ["lifecycle header count", (data) => data.setUint32(28, 1, true)],
   ["reserved tail", (data) => data.setUint8(95, 1)],
-  ["unknown kind", (data) => data.setUint8(96 + 46, 0xff)],
-  ["unknown flags", (data) => data.setUint8(96 + 47, 2)],
-  ["invented first start", (data) => data.setUint8(96 + 47, 1)],
-  ["unknown later start", (data) => data.setUint8(176 + 47, 0)],
-  ["nonfinite coordinate", (data) => data.setFloat64(96, NaN, true)],
-  ["negative E", (data) => data.setFloat64(96 + 24, -1, true)],
-  ["nonfinite feed", (data) => data.setFloat64(96 + 32, Infinity, true)],
-  ["zero feed", (data) => data.setFloat64(96 + 32, 0, true)],
-  ["zero source line", (data) => data.setUint32(96 + 40, 0, true)],
+  ["unknown kind", (data) => data.setUint8(atRec(0) + OFF_KIND, 0xff)],
+  ["unknown flags", (data) => data.setUint8(atRec(0) + OFF_FLAGS, 2)],
+  ["invented first start", (data) => data.setUint8(atRec(0) + OFF_FLAGS, 1)],
+  ["unknown later start", (data) => data.setUint8(atRec(1) + OFF_FLAGS, 0)],
+  ["negative E", (data) => data.setBigInt64(atRec(0) + OFF_E, e8(-1), true)],
+  ["zero feed", (data) => data.setUint32(atRec(0) + OFF_FEED, 0, true)],
+  ["zero source line", (data) => data.setUint32(atRec(0) + OFF_LINE, 0, true)],
   [
     "reordered source line",
-    (data) => data.setUint32(176 + 40, data.getUint32(96 + 40, true), true),
+    (data) => data.setUint32(atRec(1) + OFF_LINE, data.getUint32(atRec(0) + OFF_LINE, true), true),
   ],
-  ["out of range layer", (data) => data.setUint32(96 + 76, descriptor.info.layer_count, true)],
-  ["nonzero initial layer", (data) => data.setUint32(96 + 76, 1, true)],
-  ["travel E change", (data) => data.setFloat64(96 + 24, 1, true)],
+  [
+    "out of range layer",
+    (data) => data.setUint32(atRec(0) + OFF_LAYER, descriptor.info.layer_count, true),
+  ],
+  ["nonzero initial layer", (data) => data.setUint32(atRec(0) + OFF_LAYER, 1, true)],
+  ["travel E change", (data) => data.setBigInt64(atRec(0) + OFF_E, e8(1), true)],
   ["header bound", (data) => data.setFloat64(32, data.getFloat64(32, true) - 1, true)],
 ];
 test("nominal associations are strict and separate from byte-derived coordinates", async () => {
@@ -222,17 +243,17 @@ test("nominal associations are strict and separate from byte-derived coordinates
   );
   assert.ok(association.physicalZMm[0] < association.physicalZMm[1]);
   for (const [event, offset, value] of [
-    [0, 72, 0],
-    [0, 48, 1],
-    [deposition, 48, 0],
-    [deposition, 56, Infinity],
-    [deposition, 64, 42],
+    [0, OFF_OWNER, 0],
+    [0, OFF_WIDTH, 1_000_000],
+    [deposition, OFF_WIDTH, 0],
+    [deposition, OFF_Z_LO_DELTA, 0],
+    [deposition, OFF_Z_HI_DELTA, 501],
   ]) {
     const bytes = golden.slice(0),
       data = new DataView(bytes);
-    const start = 96 + event! * 80 + offset!;
-    if (offset === 72) data.setUint32(start, value!, true);
-    else data.setFloat64(start, value!, true);
+    const start = atRec(event!) + offset!;
+    if (offset === OFF_Z_LO_DELTA || offset === OFF_Z_HI_DELTA) data.setInt32(start, value!, true);
+    else data.setUint32(start, value!, true);
     await assert.rejects(decodeReplayDisplay(bytes, await rehash(bytes)), ReplayDecodeError);
   }
 });
@@ -251,11 +272,11 @@ test("replay rejects zero-distance deposition and unchanged deposition E", async
   for (const mutation of ["position", "extrusion"]) {
     const bytes = golden.slice(0),
       data = new DataView(bytes),
-      start = 96 + deposition * 80;
+      start = atRec(deposition);
     if (mutation === "position") {
       for (let axis = 0; axis < 3; axis++)
-        data.setFloat64(start + axis * 8, data.getFloat64(start - 80 + axis * 8, true), true);
-    } else data.setFloat64(start + 24, data.getFloat64(start - 80 + 24, true), true);
+        data.setInt32(start + axis * 4, data.getInt32(start - REC + axis * 4, true), true);
+    } else data.setBigInt64(start + OFF_E, data.getBigInt64(start - REC + OFF_E, true), true);
     await assert.rejects(decodeReplayDisplay(bytes, await rehash(bytes)), ReplayDecodeError);
   }
 });
@@ -317,7 +338,7 @@ test("replay rejects loose bounds and attribution without printed layer endpoint
     layers = new DataView(bytes);
   const replay = await decodeReplayDisplay(golden, descriptor);
   for (let event = 1; event < replay.eventCount; event++)
-    layers.setUint32(96 + event * 80 + 76, 1, true);
+    layers.setUint32(atRec(event) + OFF_LAYER, 1, true);
   layers.setUint32(24, 2, true);
   const emptyLayer = await rehash(bytes);
   emptyLayer.info.layer_count = 2;
@@ -328,8 +349,8 @@ test("packed schedule may skip internal contact gaps without inventing events", 
   const bytes = golden.slice(0),
     data = new DataView(bytes);
   data.setUint32(24, 3, true);
-  data.setUint32(96 + 2 * 80 + 76, 2, true);
-  data.setUint32(96 + 3 * 80 + 76, 2, true);
+  data.setUint32(atRec(2) + OFF_LAYER, 2, true);
+  data.setUint32(atRec(3) + OFF_LAYER, 2, true);
   const value = structuredClone(descriptor);
   value.info.layer_count = 3;
   const replay = await decodeReplayDisplay(bytes, await rehash(bytes, value));
@@ -349,11 +370,11 @@ test("packed schedule may skip internal contact gaps without inventing events", 
 
 test("stationary extrusion and new deposition roles are independently admitted", async () => {
   const native = await decodeReplayDisplay(golden, descriptor);
-  const bytes = new ArrayBuffer(golden.byteLength + 160);
+  const bytes = new ArrayBuffer(golden.byteLength + 2 * REC);
   const raw = new Uint8Array(bytes),
     data = new DataView(bytes);
-  raw.set(new Uint8Array(golden, 0, 176));
-  raw.set(new Uint8Array(golden, 176), 336);
+  raw.set(new Uint8Array(golden, 0, atRec(1)));
+  raw.set(new Uint8Array(golden, atRec(1)), atRec(3));
   const value = structuredClone(descriptor);
   value.info.event_count += 2;
   value.info.process_count += 2;
@@ -361,33 +382,40 @@ test("stationary extrusion and new deposition roles are independently admitted",
   data.setUint32(8, value.info.event_count, true);
   data.setUint32(88, value.info.process_count, true);
   for (let event = 1; event <= 2; event++) {
-    const start = 96 + event * 80;
-    raw.set(new Uint8Array(golden, 96, 80), start);
-    data.setFloat64(
-      start + 24,
-      event === 1 ? native.extrusion(0) - 0.8 : native.extrusion(0),
+    const start = atRec(event);
+    raw.set(new Uint8Array(golden, atRec(0), REC), start);
+    data.setBigInt64(
+      start + OFF_E,
+      event === 1 ? e8(native.extrusion(0) - 0.8) : e8(native.extrusion(0)),
       true,
     );
-    data.setUint32(start + 40, native.sourceLine(0) + event, true);
-    data.setUint8(start + 46, event === 1 ? 11 : 12);
-    data.setUint8(start + 47, 1);
-    data.setUint32(start + 72, 0xffffffff, true);
+    data.setUint32(start + OFF_LINE, native.sourceLine(0) + event, true);
+    data.setUint8(start + OFF_KIND, event === 1 ? 11 : 12);
+    data.setUint8(start + OFF_FLAGS, 1);
+    data.setUint32(start + OFF_OWNER, 0xffffffff, true);
   }
   for (let event = 3; event < value.info.event_count; event++) {
-    const start = 96 + event * 80;
-    data.setUint32(start + 40, data.getUint32(start + 40, true) + 2, true);
+    const start = atRec(event);
+    data.setUint32(start + OFF_LINE, data.getUint32(start + OFF_LINE, true) + 2, true);
   }
   const admitted = await decodeReplayDisplay(bytes, await rehash(bytes, value));
   assert.equal(admitted.processCount, 2);
   assert.deepEqual(admitted.position(1), admitted.position(0));
   assert.deepEqual(admitted.position(2), admitted.position(1));
-  for (const [offset, mutation] of [
-    [176, 1.1], // retract must not move
-    [256 + 24, 0.1], // recovery cannot add deposited filament
-    [176 + 24, 0], // retract must decrease E
-  ]) {
+  {
     const corrupted = bytes.slice(0);
-    new DataView(corrupted).setFloat64(offset!, mutation!, true);
+    new DataView(corrupted).setInt32(atRec(1), um(1.1), true); // retract must not move
+    await assert.rejects(
+      decodeReplayDisplay(corrupted, await rehash(corrupted, value)),
+      ReplayDecodeError,
+    );
+  }
+  for (const [offset, mutation] of [
+    [atRec(2) + OFF_E, e8(0.1)], // recovery cannot add deposited filament
+    [atRec(1) + OFF_E, e8(0)], // retract must decrease E
+  ] as [number, bigint][]) {
+    const corrupted = bytes.slice(0);
+    new DataView(corrupted).setBigInt64(offset, mutation, true);
     await assert.rejects(
       decodeReplayDisplay(corrupted, await rehash(corrupted, value)),
       ReplayDecodeError,
@@ -395,7 +423,7 @@ test("stationary extrusion and new deposition roles are independently admitted",
   }
   for (const role of [8, 9, 10, 13]) {
     const roleBytes = bytes.slice(0);
-    new DataView(roleBytes).setUint8(336 + 46, role);
+    new DataView(roleBytes).setUint8(atRec(3) + OFF_KIND, role);
     const decoded = await decodeReplayDisplay(roleBytes, await rehash(roleBytes, value));
     assert.equal(decoded.kind(3), role);
   }
@@ -415,32 +443,32 @@ async function lifecycleCase(): Promise<{
 }> {
   const body = await decodeReplayDisplay(golden, descriptor);
   assert.equal(body.lifecycleCount, 0);
-  const bytes = new ArrayBuffer(golden.byteLength + 4 * 80);
+  const bytes = new ArrayBuffer(golden.byteLength + 4 * REC);
   const raw = new Uint8Array(bytes),
     data = new DataView(bytes);
-  raw.set(new Uint8Array(golden, 0, 96));
-  raw.set(new Uint8Array(golden, 96), 96 + 2 * 80);
+  raw.set(new Uint8Array(golden, 0, REPLAY_HEADER_BYTES));
+  raw.set(new Uint8Array(golden, REPLAY_HEADER_BYTES), atRec(2));
   const events = body.eventCount + 4;
   data.setUint32(8, events, true);
   data.setUint32(28, 4, true);
   const record = (event: number, point: number[], e: number, line: number, kind: number) => {
-    const start = 96 + event * 80;
-    point.forEach((coordinate, axis) => data.setFloat64(start + axis * 8, coordinate, true));
-    data.setFloat64(start + 24, e, true);
-    data.setFloat64(start + 32, 600, true);
-    data.setUint32(start + 40, line, true);
-    data.setUint32(start + 76, 0xffffffff, true);
-    data.setUint8(start + 46, kind);
-    data.setUint8(start + 47, event === 0 ? 0 : 1);
-    data.setUint32(start + 72, 0xffffffff, true);
+    const start = atRec(event);
+    point.forEach((coordinate, axis) => data.setInt32(start + axis * 4, um(coordinate), true));
+    data.setBigInt64(start + OFF_E, e8(e), true);
+    data.setUint32(start + OFF_FEED, 6_000, true);
+    data.setUint32(start + OFF_LINE, line, true);
+    data.setUint32(start + OFF_LAYER, 0xffffffff, true);
+    data.setUint8(start + OFF_KIND, kind);
+    data.setUint8(start + OFF_FLAGS, event === 0 ? 0 : 1);
+    data.setUint32(start + OFF_OWNER, 0xffffffff, true);
   };
   record(0, [0, 0, 0.2], 0, 1, 6);
   record(1, [0, 1, 0.2], 1, 2, 7);
   for (let event = 2; event < events - 2; event++) {
-    const start = 96 + event * 80;
-    data.setFloat64(start + 24, data.getFloat64(start + 24, true) + 1, true);
-    data.setUint32(start + 40, data.getUint32(start + 40, true) + 2, true);
-    data.setUint8(start + 47, data.getUint8(start + 47) | 1);
+    const start = atRec(event);
+    data.setBigInt64(start + OFF_E, data.getBigInt64(start + OFF_E, true) + e8(1), true);
+    data.setUint32(start + OFF_LINE, data.getUint32(start + OFF_LINE, true) + 2, true);
+    data.setUint8(start + OFF_FLAGS, data.getUint8(start + OFF_FLAGS) | 1);
   }
   const last = body.position(body.eventCount - 1),
     clearance = body.boundsMm.max[2] + 1;
@@ -456,7 +484,7 @@ async function lifecycleCase(): Promise<{
     let min = Infinity,
       max = -Infinity;
     for (let event = 0; event < events; event++) {
-      const coordinate = data.getFloat64(96 + event * 80 + axis * 8, true);
+      const coordinate = data.getInt32(atRec(event) + axis * 4, true) / 1_000;
       min = Math.min(min, coordinate);
       max = Math.max(max, coordinate);
     }
@@ -470,20 +498,20 @@ async function lifecycleCase(): Promise<{
 test("complete body admits actual stationary startup retraction after lifecycle prime", async () => {
   const complete = await lifecycleCase();
   const before = await decodeReplayDisplay(complete.bytes, complete.descriptor);
-  const bytes = new ArrayBuffer(complete.bytes.byteLength + 160);
+  const bytes = new ArrayBuffer(complete.bytes.byteLength + 2 * REC);
   const raw = new Uint8Array(bytes),
     data = new DataView(bytes);
-  raw.set(new Uint8Array(complete.bytes, 0, 256));
+  raw.set(new Uint8Array(complete.bytes, 0, atRec(2)));
   // Lifecycle prime supplies the known XYZ for the first body feeder-only event.
-  raw.set(new Uint8Array(complete.bytes, 176, 80), 256);
-  data.setFloat64(256 + 24, before.extrusion(1) - 0.8, true);
-  data.setUint32(256 + 76, 0, true);
-  data.setUint8(256 + 46, 11);
-  raw.set(new Uint8Array(complete.bytes, 256, 80), 336);
-  data.setFloat64(336 + 24, before.extrusion(1) - 0.8, true);
-  raw.set(new Uint8Array(complete.bytes, 256, 80), 416);
-  data.setUint8(416 + 46, 12);
-  raw.set(new Uint8Array(complete.bytes, 336), 496);
+  raw.set(new Uint8Array(complete.bytes, atRec(1), REC), atRec(2));
+  data.setBigInt64(atRec(2) + OFF_E, e8(before.extrusion(1) - 0.8), true);
+  data.setUint32(atRec(2) + OFF_LAYER, 0, true);
+  data.setUint8(atRec(2) + OFF_KIND, 11);
+  raw.set(new Uint8Array(complete.bytes, atRec(2), REC), atRec(3));
+  data.setBigInt64(atRec(3) + OFF_E, e8(before.extrusion(1) - 0.8), true);
+  raw.set(new Uint8Array(complete.bytes, atRec(2), REC), atRec(4));
+  data.setUint8(atRec(4) + OFF_KIND, 12);
+  raw.set(new Uint8Array(complete.bytes, atRec(3)), atRec(5));
   const value = structuredClone(complete.descriptor);
   value.info.event_count += 2;
   value.info.process_count += 2;
@@ -491,7 +519,7 @@ test("complete body admits actual stationary startup retraction after lifecycle 
   data.setUint32(8, value.info.event_count, true);
   data.setUint32(88, value.info.process_count, true);
   for (let event = 0; event < value.info.event_count; event++)
-    data.setUint32(96 + event * 80 + 40, event + 1, true);
+    data.setUint32(atRec(event) + OFF_LINE, event + 1, true);
   const admitted = await decodeReplayDisplay(bytes, await rehash(bytes, value));
   assert.deepEqual(
     [2, 3, 4].map((event) => admitted.kind(event)),
@@ -502,9 +530,9 @@ test("complete body admits actual stationary startup retraction after lifecycle 
   assert.equal(admitted.processCount, 2);
   assert.equal(admitted.extrusion(4), admitted.extrusion(1));
   for (const [offset, byte] of [
-    [256 + 47, 0],
-    [256 + 44, 1],
-    [256 + 46, 12],
+    [atRec(2) + OFF_FLAGS, 0],
+    [atRec(2) + OFF_TOOL, 1],
+    [atRec(2) + OFF_KIND, 12],
   ]) {
     const corrupted = bytes.slice(0);
     new DataView(corrupted).setUint8(offset!, byte!);
@@ -514,10 +542,10 @@ test("complete body admits actual stationary startup retraction after lifecycle 
     );
   }
   const moved = bytes.slice(0);
-  new DataView(moved).setFloat64(256, before.position(1)[0] + 0.1, true);
+  new DataView(moved).setInt32(atRec(2), um(before.position(1)[0] + 0.1), true);
   await assert.rejects(decodeReplayDisplay(moved, await rehash(moved, value)), ReplayDecodeError);
   const extraRecovery = bytes.slice(0);
-  new DataView(extraRecovery).setFloat64(416 + 24, before.extrusion(1) + 0.1, true);
+  new DataView(extraRecovery).setBigInt64(atRec(4) + OFF_E, e8(before.extrusion(1) + 0.1), true);
   await assert.rejects(
     decodeReplayDisplay(extraRecovery, await rehash(extraRecovery, value)),
     ReplayDecodeError,
@@ -549,20 +577,20 @@ test("lifecycle rejects false layers, misplaced prime, invented homing start, li
   const value = await lifecycleCase();
   const count = value.descriptor.info.event_count;
   const mutations: ((data: DataView) => void)[] = [
-    (data) => data.setUint32(96 + 76, 0, true),
-    (data) => data.setUint32(96 + 2 * 80 + 76, 0xffffffff, true),
-    (data) => data.setUint8(96 + 47, 1),
-    (data) => data.setUint8(96 + 80 + 47, 0),
-    (data) => data.setUint8(96 + 80 + 46, 6),
-    (data) => data.setUint8(96 + (count - 1) * 80 + 46, 7),
-    (data) => data.setFloat64(96 + 80 + 24, 0, true),
+    (data) => data.setUint32(atRec(0) + OFF_LAYER, 0, true),
+    (data) => data.setUint32(atRec(2) + OFF_LAYER, 0xffffffff, true),
+    (data) => data.setUint8(atRec(0) + OFF_FLAGS, 1),
+    (data) => data.setUint8(atRec(1) + OFF_FLAGS, 0),
+    (data) => data.setUint8(atRec(1) + OFF_KIND, 6),
+    (data) => data.setUint8(atRec(count - 1) + OFF_KIND, 7),
+    (data) => data.setBigInt64(atRec(1) + OFF_E, 0n, true),
     (data) => {
       for (let axis = 0; axis < 3; axis++)
-        data.setFloat64(96 + 80 + axis * 8, data.getFloat64(96 + axis * 8, true), true);
+        data.setInt32(atRec(1) + axis * 4, data.getInt32(atRec(0) + axis * 4, true), true);
     },
-    (data) => data.setFloat64(96 + (count - 2) * 80 + 24, 100, true),
-    (data) => data.setFloat64(96 + (count - 2) * 80, 100, true),
-    (data) => data.setFloat64(96 + (count - 1) * 80 + 16, 0, true),
+    (data) => data.setBigInt64(atRec(count - 2) + OFF_E, e8(100), true),
+    (data) => data.setInt32(atRec(count - 2), um(100), true),
+    (data) => data.setInt32(atRec(count - 1) + 8, 0, true),
     (data) => data.setUint32(28, 0, true),
   ];
   for (const mutate of mutations) {
@@ -591,13 +619,13 @@ test("skin and sparse roles preserve protected object layer and deposition seman
   for (const kind of [3, 4, 5]) {
     const bytes = golden.slice(0),
       data = new DataView(bytes),
-      start = 96 + deposition * 80;
-    data.setUint8(start + 46, kind);
+      start = atRec(deposition);
+    data.setUint8(start + OFF_KIND, kind);
     const replay = await decodeReplayDisplay(bytes, await rehash(bytes));
     assert.equal(replay.kind(deposition), kind);
     assert.equal(replay.depositionCount, body.depositionCount);
     assert.equal(replay.layer(deposition), body.layer(deposition));
-    data.setUint32(start + 76, 0xffffffff, true);
+    data.setUint32(start + OFF_LAYER, 0xffffffff, true);
     await assert.rejects(decodeReplayDisplay(bytes, await rehash(bytes)), ReplayDecodeError);
   }
 });
@@ -611,7 +639,7 @@ test("a new object layer must begin with travel after the prior layer deposited"
   deposition++;
   while (body.kind(deposition) === 0) deposition++;
   for (let event = deposition; event < body.eventCount; event++)
-    data.setUint32(96 + event * 80 + 76, 1, true);
+    data.setUint32(atRec(event) + OFF_LAYER, 1, true);
   data.setUint32(24, 2, true);
   const value = await rehash(bytes);
   value.info.layer_count = 2;
@@ -635,14 +663,14 @@ async function dualWire(retracted = 1) {
     [6, 1, 16, 0, 1, 1],
     [6, 1, 17, 0, 1, 1],
   ];
-  const bytes = new ArrayBuffer(96 + rows.length * 80),
+  const bytes = new ArrayBuffer(REPLAY_HEADER_BYTES + rows.length * REC),
     data = new DataView(bytes);
   data.setUint32(0, 0x524c5053, true);
-  data.setUint16(4, 7, true);
-  data.setUint16(6, 96, true);
+  data.setUint16(4, 8, true);
+  data.setUint16(6, REPLAY_HEADER_BYTES, true);
   for (const [offset, value] of [
     [8, 13],
-    [12, 80],
+    [12, REC],
     [16, 4],
     [20, 3],
     [24, 1],
@@ -658,25 +686,28 @@ async function dualWire(retracted = 1) {
     data.setFloat64(56 + axis * 8, max[axis]!, true);
   }
   rows.forEach(([kind, tool, x, y, z, e], index) => {
-    const start = 96 + index * 80,
+    const start = atRec(index),
       associated = kind === 1 || kind === 15;
-    [x, y, z, e, kind === 14 ? 0 : 600].forEach((value, axis) =>
-      data.setFloat64(start + axis * 8, value!, true),
-    );
-    data.setUint32(start + 40, index + 1, true);
-    data.setUint32(start + 76, kind === 6 ? 0xffffffff : 0, true);
-    data.setUint8(start + 46, kind!);
-    data.setUint8(start + 47, (kind === 14 ? 0 : 1) | (associated ? 2 : 0));
+    data.setInt32(start, um(x!), true);
+    data.setInt32(start + 4, um(y!), true);
+    data.setInt32(start + 8, um(z!), true);
+    data.setBigInt64(start + OFF_E, e8(e!), true);
+    data.setUint32(start + OFF_FEED, kind === 14 ? 0 : 6_000, true);
+    data.setUint32(start + OFF_LINE, index + 1, true);
+    data.setUint16(start + OFF_TOOL, tool!, true);
+    data.setUint8(start + OFF_KIND, kind!);
+    data.setUint8(start + OFF_FLAGS, (kind === 14 ? 0 : 1) | (associated ? 2 : 0));
     if (associated) {
-      data.setFloat64(start + 48, 0.45, true);
-      data.setFloat64(start + 64, 0.2, true);
+      data.setUint32(start + OFF_WIDTH, 450_000, true);
+      data.setInt32(start + OFF_Z_LO_DELTA, -200_000, true);
+      data.setInt32(start + OFF_Z_HI_DELTA, 0, true);
     }
-    data.setUint32(start + 72, 0xffffffff, true);
-    data.setUint16(start + 44, tool!, true);
+    data.setUint32(start + OFF_OWNER, 0xffffffff, true);
+    data.setUint32(start + OFF_LAYER, kind === 6 ? 0xffffffff : 0, true);
   });
   const base = structuredClone(descriptor);
   Object.assign(base.info, {
-    schema_version: 7,
+    schema_version: 8,
     event_count: 13,
     deposition_count: 4,
     travel_count: 3,
@@ -691,7 +722,7 @@ async function dualWire(retracted = 1) {
   return { bytes, descriptor: await rehash(bytes, base) };
 }
 
-test("SPLR7 epochs establish separate tip frames and explicitly account waste", async () => {
+test("SPLR8 epochs establish separate tip frames and explicitly account waste", async () => {
   const wire = await dualWire();
   const replay = await decodeReplayDisplay(wire.bytes, wire.descriptor);
   assert.equal(replay.toolEpochCount, 2);
@@ -701,15 +732,15 @@ test("SPLR7 epochs establish separate tip frames and explicitly account waste", 
   assert.equal(replay.activeTool(6), 1);
   assert.equal(replay.association(8)!.regionalOwner, null);
   for (const mutate of [
-    (data: DataView) => data.setUint8(96 + 6 * 80 + 47, 1),
-    (data: DataView) => data.setUint16(96 + 6 * 80 + 44, 0, true),
-    (data: DataView) => data.setFloat64(96 + 6 * 80 + 24, 1, true),
-    (data: DataView) => data.setUint32(96 + 8 * 80 + 72, 0, true),
-    (data: DataView) => data.setUint8(96 + 8 * 80 + 46, 1),
-    (data: DataView) => data.setUint8(96 + 3 * 80 + 46, 9),
-    (data: DataView) => data.setUint8(96 + 3 * 80 + 46, 10),
-    (data: DataView) => data.setUint8(96 + 3 * 80 + 46, 13),
-    (data: DataView) => data.setUint32(96 + 3 * 80 + 76, 1, true),
+    (data: DataView) => data.setUint8(atRec(6) + OFF_FLAGS, 1),
+    (data: DataView) => data.setUint16(atRec(6) + OFF_TOOL, 0, true),
+    (data: DataView) => data.setBigInt64(atRec(6) + OFF_E, e8(1), true),
+    (data: DataView) => data.setUint32(atRec(8) + OFF_OWNER, 0, true),
+    (data: DataView) => data.setUint8(atRec(8) + OFF_KIND, 1),
+    (data: DataView) => data.setUint8(atRec(3) + OFF_KIND, 9),
+    (data: DataView) => data.setUint8(atRec(3) + OFF_KIND, 10),
+    (data: DataView) => data.setUint8(atRec(3) + OFF_KIND, 13),
+    (data: DataView) => data.setUint32(atRec(3) + OFF_LAYER, 1, true),
   ]) {
     const bytes = wire.bytes.slice(0);
     mutate(new DataView(bytes));
@@ -720,7 +751,7 @@ test("SPLR7 epochs establish separate tip frames and explicitly account waste", 
   }
 });
 
-test("SPLR7 descriptors require exact epoch/waste fields and bounded counters", async () => {
+test("SPLR8 descriptors require exact epoch/waste fields and bounded counters", async () => {
   for (const mutate of [
     (info: Record<string, unknown>) => {
       delete info.tool_epoch_count;
@@ -738,7 +769,7 @@ test("SPLR7 descriptors require exact epoch/waste fields and bounded counters", 
       info.waste_count = 1;
     },
     (info: Record<string, unknown>) => {
-      info.schema_version = 5;
+      info.schema_version = 7;
     },
     (info: Record<string, unknown>) => {
       info.deposition_count = 100001;
@@ -774,12 +805,12 @@ test("native fixed-dual recovery rejects one E8 tick of unpaid or excess debt", 
     (event) => replay.kind(event) === 12,
   )!;
   assert.notEqual(recovery, undefined);
-  for (const delta of [-0.00000001, 0.00000001]) {
+  for (const delta of [-1n, 1n]) {
     const changed = bytes.slice(0),
       data = new DataView(changed);
-    const value = Math.round((replay.extrusion(recovery) + delta) * 100_000_000) / 100_000_000;
+    const value = data.getBigInt64(atRec(recovery) + OFF_E, true) + delta;
     for (let event = recovery; event < recovery + 3; event++)
-      data.setFloat64(96 + event * 80 + 24, value, true);
+      data.setBigInt64(atRec(event) + OFF_E, value, true);
     await assert.rejects(
       decodeReplayDisplay(changed, await rehash(changed, native.descriptor)),
       ReplayDecodeError,
@@ -817,7 +848,7 @@ test("native waste-only groups retain both services while the active tool crosse
   )!;
   const changed = bytes.slice(0),
     data = new DataView(changed);
-  data.setFloat64(96 + recovery * 80 + 24, replay.extrusion(recovery) + 0.00000001, true);
+  data.setBigInt64(atRec(recovery) + OFF_E, data.getBigInt64(atRec(recovery) + OFF_E, true) + 1n, true);
   await assert.rejects(
     decodeReplayDisplay(changed, await rehash(changed, native.descriptor)),
     ReplayDecodeError,
@@ -855,21 +886,21 @@ test("an arc's edges may share its source line, and only depositions may", async
   let deposition = 1;
   while (body.kind(deposition) === 0) deposition++;
   const split = async (line: (previous: number) => number) => {
-    const bytes = new ArrayBuffer(golden.byteLength + REPLAY_RECORD_BYTES);
+    const bytes = new ArrayBuffer(golden.byteLength + REC);
     const raw = new Uint8Array(bytes),
       data = new DataView(bytes);
-    const at = REPLAY_HEADER_BYTES + deposition * REPLAY_RECORD_BYTES;
-    raw.set(new Uint8Array(golden, 0, at + REPLAY_RECORD_BYTES));
-    raw.set(new Uint8Array(golden, at), at + REPLAY_RECORD_BYTES);
+    const at = atRec(deposition);
+    raw.set(new Uint8Array(golden, 0, at + REC));
+    raw.set(new Uint8Array(golden, at), at + REC);
     const from = body.position(deposition - 1),
       to = body.position(deposition);
     for (let axis = 0; axis < 3; axis++) {
-      data.setFloat64(at + axis * 8, (from[axis]! + to[axis]!) / 2, true);
+      data.setInt32(at + axis * 4, um((from[axis]! + to[axis]!) / 2), true);
     }
     const e = (body.extrusion(deposition - 1) + body.extrusion(deposition)) / 2;
-    data.setFloat64(at + 24, e, true);
-    const end = at + REPLAY_RECORD_BYTES;
-    data.setUint32(end + 40, line(data.getUint32(at + 40, true)), true);
+    data.setBigInt64(at + OFF_E, e8(e), true);
+    const end = at + REC;
+    data.setUint32(end + OFF_LINE, line(data.getUint32(at + OFF_LINE, true)), true);
     data.setUint32(8, body.eventCount + 1, true);
     data.setUint32(16, data.getUint32(16, true) + 1, true);
     const value = structuredClone(descriptor);
@@ -887,7 +918,7 @@ test("an arc's edges may share its source line, and only depositions may", async
   );
   const bytes = golden.slice(0);
   const data = new DataView(bytes);
-  const at = REPLAY_HEADER_BYTES + deposition * REPLAY_RECORD_BYTES;
-  data.setUint32(at + 40, data.getUint32(at - REPLAY_RECORD_BYTES + 40, true), true);
+  const at = atRec(deposition);
+  data.setUint32(at + OFF_LINE, data.getUint32(at - REC + OFF_LINE, true), true);
   await assert.rejects(decodeReplayDisplay(bytes, await rehash(bytes)), ReplayDecodeError);
 });

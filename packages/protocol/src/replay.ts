@@ -73,12 +73,10 @@ export class ReplayDecodeError extends Error {
 const fail = (message: string): never => {
   throw new ReplayDecodeError(message);
 };
-const e8Ticks = (value: number): number => {
-  const scaled = Math.round(value * 100_000_000);
-  if (!Number.isSafeInteger(scaled) || Math.abs(scaled) > 2 ** 52 || scaled / 100_000_000 !== value)
-    fail("routed extrusion is outside the exact E8 tick domain");
-  return scaled;
-};
+const E_TICKS_PER_MM = 100_000_000;
+const MAX_UPPER_Z_DELTA_NM = 500;
+const posMm = (um: number): number => um / 1_000;
+const physZMm = (zUm: number, deltaNm: number): number => (zUm * 1_000 + deltaNm) / 1_000_000;
 
 /** Borrow immutable bytes; independent actual-program verification remains native-owned. */
 export async function decodeReplayDisplay(
@@ -109,7 +107,7 @@ export async function decodeReplayDisplay(
   keys(resource, ["name", "size_bytes", "sha256", "media_type"], fail);
   hash(info.bundle_hash, fail);
   hash(resource.sha256, fail);
-  if (info.schema_version !== 7 || info.frame !== "right_handed_millimetres")
+  if (info.schema_version !== 8 || info.frame !== "right_handed_millimetres")
     fail("unsupported schema or coordinate frame");
   if (
     typeof info.verifier_version !== "string" ||
@@ -169,7 +167,7 @@ export async function decodeReplayDisplay(
   const data = new DataView(bytes, 0, length);
   if (
     data.getUint32(0, true) !== 0x524c5053 ||
-    data.getUint16(4, true) !== 7 ||
+    data.getUint16(4, true) !== 8 ||
     data.getUint16(6, true) !== REPLAY_HEADER_BYTES ||
     data.getUint32(12, true) !== REPLAY_RECORD_BYTES
   )
@@ -185,8 +183,8 @@ export async function decodeReplayDisplay(
   ])
     if (data.getUint32(offset!, true) !== value) fail("header/descriptor count mismatch");
   zero(data, 80, 88, fail);
-  const min: [number, number, number] = [Infinity, Infinity, Infinity];
-  const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+  const minUm: [number, number, number] = [Infinity, Infinity, Infinity];
+  const maxUm: [number, number, number] = [-Infinity, -Infinity, -Infinity];
   for (let axis = 0; axis < 3; axis++) {
     if (
       data.getFloat64(32 + axis * 8, true) !== info.bounds_mm.min[axis] ||
@@ -202,13 +200,13 @@ export async function decodeReplayDisplay(
     layerDepositions = 0,
     lastLine = 0,
     lastDeposits = false,
-    lastE = 0;
+    lastE = 0n;
   let process = 0;
-  let retractedE: number | undefined;
+  let retractedE: bigint | undefined;
   let epochs = 0,
     waste = 0,
     activeTool = 0;
-  const debts: (number | undefined)[] = [undefined, undefined];
+  const debts: (bigint | undefined)[] = [undefined, undefined];
   let layerWaste = [false, false],
     layerModel = false;
   let epochWaste = 0,
@@ -217,24 +215,26 @@ export async function decodeReplayDisplay(
     const start = REPLAY_HEADER_BYTES + index * REPLAY_RECORD_BYTES;
     let moved = false;
     for (let axis = 0; axis < 3; axis++) {
-      const coordinate = data.getFloat64(start + axis * 8, true);
-      if (!Number.isFinite(coordinate)) fail("nonfinite position");
-      min[axis] = Math.min(min[axis]!, coordinate);
-      max[axis] = Math.max(max[axis]!, coordinate);
-      if (index > 0 && coordinate !== data.getFloat64(start - REPLAY_RECORD_BYTES + axis * 8, true))
+      const coordinate = data.getInt32(start + axis * 4, true);
+      minUm[axis] = Math.min(minUm[axis]!, coordinate);
+      maxUm[axis] = Math.max(maxUm[axis]!, coordinate);
+      if (index > 0 && coordinate !== data.getInt32(start - REPLAY_RECORD_BYTES + axis * 4, true))
         moved = true;
     }
-    const e = data.getFloat64(start + 24, true),
-      f = data.getFloat64(start + 32, true);
-    const line = data.getUint32(start + 40, true),
-      layer = data.getUint32(start + 76, true);
-    const kind = data.getUint8(start + 46),
-      flags = data.getUint8(start + 47);
+    const e = data.getBigInt64(start + 12, true);
+    const feedDmm = data.getUint32(start + 20, true);
+    const line = data.getUint32(start + 24, true);
+    const tool = data.getUint16(start + 28, true);
+    const kind = data.getUint8(start + 30);
+    const flags = data.getUint8(start + 31);
+    const widthNm = data.getUint32(start + 32, true);
+    const loDeltaNm = data.getInt32(start + 36, true);
+    const hiDeltaNm = data.getInt32(start + 40, true);
+    const owner = data.getUint32(start + 44, true);
+    const layer = data.getUint32(start + 48, true);
     if (
-      !Number.isFinite(e) ||
-      (e < 0 && kind !== 11 && retractedE === undefined) ||
-      !Number.isFinite(f) ||
-      (kind === 14 ? f !== 0 : f <= 0)
+      (e < 0n && kind !== 11 && retractedE === undefined) ||
+      (kind === 14 ? feedDmm !== 0 : feedDmm === 0)
     )
       fail("invalid extrusion or feed");
     uint(line, "source line", fail, 1, MAX_MANUFACTURING_PROGRAM_BYTES);
@@ -248,11 +248,6 @@ export async function decodeReplayDisplay(
       (kind >= 1 && kind <= 5) || (kind >= 8 && kind <= 10) || kind === 13 || kind === 15;
     if (kind > 15 || flags !== ((kind === 14 || index === 0 ? 0 : 1) | (associated ? 2 : 0)))
       fail("unknown kind or invalid association/start flags");
-    const width = data.getFloat64(start + 48, true);
-    const lower = data.getFloat64(start + 56, true);
-    const upper = data.getFloat64(start + 64, true);
-    const owner = data.getUint32(start + 72, true);
-    const tool = data.getUint16(start + 44, true);
     if (tool > 1 || (kind !== 14 && tool !== activeTool)) fail("active tool changes outside epoch");
     if (dual && lifecyclePhase !== 0 && kind !== 6) fail("body after final lifecycle");
     if (dual && (kind === 9 || kind === 10 || kind === 13))
@@ -273,39 +268,33 @@ export async function decodeReplayDisplay(
     if (kind === 14) {
       if (
         !dual ||
-        e !== 0 ||
+        e !== 0n ||
         (epochs === 0 && (tool !== 0 || layer !== 0)) ||
         (epochs > 0 && tool === activeTool) ||
         layerWaste[tool] ||
         (epochs > 0 && (epochWaste !== 1 || retractedE === undefined))
       )
         fail("invalid tool epoch");
-      if (epochs > 0)
-        debts[activeTool] =
-          retractedE === undefined
-            ? undefined
-            : (e8Ticks(retractedE) - e8Ticks(lastE)) / 100_000_000;
+      if (epochs > 0) debts[activeTool] = retractedE === undefined ? undefined : retractedE - lastE;
       activeTool = tool;
       retractedE = debts[tool];
-      lastE = 0;
+      lastE = 0n;
       epochs++;
       epochWaste = 0;
       epochModel = 0;
     }
     if (associated) {
       if (
-        !Number.isFinite(width) ||
-        width <= 0 ||
-        !Number.isFinite(lower) ||
-        !Number.isFinite(upper) ||
-        lower >= upper ||
-        Math.abs(upper - data.getFloat64(start + 16, true)) > 0.000000500001 ||
+        widthNm === 0 ||
+        loDeltaNm >= hiDeltaNm ||
+        Math.abs(hiDeltaNm) > MAX_UPPER_Z_DELTA_NM ||
         (owner < 0xfffffffd && owner >= MAX_PROCESS_REGIONS)
       )
         fail("invalid nominal deposition association");
       if (kind === 15 && owner !== 0xffffffff) fail("waste has model owner");
     } else {
-      zero(data, start + 48, start + 72, fail);
+      if (widthNm !== 0 || loDeltaNm !== 0 || hiDeltaNm !== 0)
+        fail("nondeposition association dimensions");
       if (owner !== 0xffffffff) fail("nondeposition association owner");
     }
     if (index === 0 && (dual ? kind !== 14 : kind !== 0 && kind !== 6))
@@ -327,17 +316,14 @@ export async function decodeReplayDisplay(
         fail("invalid lifecycle sequence");
       if (
         lifecyclePhase === (info.lifecycle_count === 2 ? 0 : 2) &&
-        (data.getFloat64(start, true) !== data.getFloat64(start - REPLAY_RECORD_BYTES, true) ||
-          data.getFloat64(start + 8, true) !==
-            data.getFloat64(start - REPLAY_RECORD_BYTES + 8, true) ||
-          data.getFloat64(start + 16, true) <=
-            data.getFloat64(start - REPLAY_RECORD_BYTES + 16, true))
+        (data.getInt32(start, true) !== data.getInt32(start - REPLAY_RECORD_BYTES, true) ||
+          data.getInt32(start + 4, true) !== data.getInt32(start - REPLAY_RECORD_BYTES + 4, true) ||
+          data.getInt32(start + 8, true) <= data.getInt32(start - REPLAY_RECORD_BYTES + 8, true))
       )
         fail("final lift must be vertical with increasing Z");
       if (
         lifecyclePhase === (info.lifecycle_count === 2 ? 1 : 3) &&
-        data.getFloat64(start + 16, true) !==
-          data.getFloat64(start - REPLAY_RECORD_BYTES + 16, true)
+        data.getInt32(start + 8, true) !== data.getInt32(start - REPLAY_RECORD_BYTES + 8, true)
       )
         fail("park must retain clearance Z");
       if (kind === 7) {
@@ -389,7 +375,7 @@ export async function decodeReplayDisplay(
             e <= lastE ||
             retractedE === undefined ||
             (dual
-              ? e8Ticks(retractedE) !== e8Ticks(e) || epochWaste !== 0 || epochModel !== 0
+              ? retractedE !== e || epochWaste !== 0 || epochModel !== 0
               : retractedE !== e)
           )
             fail("invalid recovery");
@@ -419,6 +405,8 @@ export async function decodeReplayDisplay(
     lastLine = line;
     lastDeposits = deposits;
   }
+  const min: [number, number, number] = [posMm(minUm[0]), posMm(minUm[1]), posMm(minUm[2])];
+  const max: [number, number, number] = [posMm(maxUm[0]), posMm(maxUm[1]), posMm(maxUm[2])];
   if (
     deposition !== info.deposition_count ||
     travel !== info.travel_count ||
@@ -467,34 +455,40 @@ export async function decodeReplayDisplay(
     if (page.first_event !== first || page.event_count !== count) fail("page ordinal mismatch");
     hash(page.hash, fail);
     bounds(page.bounds_mm, fail);
-    const pageMin = [Infinity, Infinity, Infinity],
-      pageMax = [-Infinity, -Infinity, -Infinity];
-    let lower = Infinity,
-      upper = -Infinity,
+    const pageMinUm = [Infinity, Infinity, Infinity],
+      pageMaxUm = [-Infinity, -Infinity, -Infinity];
+    let lowerNm = Infinity,
+      upperNm = -Infinity,
       firstLayer = 0xffffffff,
       lastLayer = 0xffffffff;
     for (let j = 0; j < count; j++) {
       const at = REPLAY_HEADER_BYTES + (first + j) * REPLAY_RECORD_BYTES;
       for (let axis = 0; axis < 3; axis++) {
-        const v = data.getFloat64(at + axis * 8, true);
-        pageMin[axis] = Math.min(pageMin[axis]!, v);
-        pageMax[axis] = Math.max(pageMax[axis]!, v);
+        const v = data.getInt32(at + axis * 4, true);
+        pageMinUm[axis] = Math.min(pageMinUm[axis]!, v);
+        pageMaxUm[axis] = Math.max(pageMaxUm[axis]!, v);
       }
-      const layer = data.getUint32(at + 76, true);
+      const layer = data.getUint32(at + 48, true);
       if (layer !== 0xffffffff) {
         firstLayer = Math.min(firstLayer, layer);
         lastLayer = lastLayer === 0xffffffff ? layer : Math.max(lastLayer, layer);
       }
-      const associated = (data.getUint8(at + 47) & 2) !== 0;
-      lower = Math.min(lower, data.getFloat64(at + (associated ? 56 : 16), true));
-      upper = Math.max(upper, data.getFloat64(at + (associated ? 64 : 16), true));
+      const associated = (data.getUint8(at + 31) & 2) !== 0;
+      const zUm = data.getInt32(at + 8, true);
+      const zNm = zUm * 1_000;
+      lowerNm = Math.min(lowerNm, associated ? zNm + data.getInt32(at + 36, true) : zNm);
+      upperNm = Math.max(upperNm, associated ? zNm + data.getInt32(at + 40, true) : zNm);
     }
+    const pageMin = pageMinUm.map(posMm);
+    const pageMax = pageMaxUm.map(posMm);
+    const lower = lowerNm / 1_000_000;
+    const upper = upperNm / 1_000_000;
     if (
       page.first_line !==
-        data.getUint32(REPLAY_HEADER_BYTES + first * REPLAY_RECORD_BYTES + 40, true) ||
+        data.getUint32(REPLAY_HEADER_BYTES + first * REPLAY_RECORD_BYTES + 24, true) ||
       page.last_line !==
         data.getUint32(
-          REPLAY_HEADER_BYTES + (first + count - 1) * REPLAY_RECORD_BYTES + 40,
+          REPLAY_HEADER_BYTES + (first + count - 1) * REPLAY_RECORD_BYTES + 24,
           true,
         ) ||
       page.first_layer !== firstLayer ||
@@ -529,33 +523,34 @@ export async function decodeReplayDisplay(
     processCount: process,
     toolEpochCount: epochs,
     wasteCount: waste,
-    activeTool: (index: number) => data.getUint16(offset(index) + 44, true),
+    activeTool: (index: number) => data.getUint16(offset(index) + 28, true),
     layerCount: info.layer_count,
     boundsMm: { min, max },
     position(index: number): [number, number, number] {
       const start = offset(index);
       return [
-        data.getFloat64(start, true),
-        data.getFloat64(start + 8, true),
-        data.getFloat64(start + 16, true),
+        posMm(data.getInt32(start, true)),
+        posMm(data.getInt32(start + 4, true)),
+        posMm(data.getInt32(start + 8, true)),
       ];
     },
-    extrusion: (index: number) => data.getFloat64(offset(index) + 24, true),
-    feed: (index: number) => data.getFloat64(offset(index) + 32, true),
-    sourceLine: (index: number) => data.getUint32(offset(index) + 40, true),
-    layer: (index: number) => data.getUint32(offset(index) + 76, true),
-    kind: (index: number) => data.getUint8(offset(index) + 46) as ReplayKind,
-    knownStart: (index: number) => (data.getUint8(offset(index) + 47) & 1) !== 0,
+    extrusion: (index: number) => Number(data.getBigInt64(offset(index) + 12, true)) / E_TICKS_PER_MM,
+    feed: (index: number) => data.getUint32(offset(index) + 20, true) / 10,
+    sourceLine: (index: number) => data.getUint32(offset(index) + 24, true),
+    layer: (index: number) => data.getUint32(offset(index) + 48, true),
+    kind: (index: number) => data.getUint8(offset(index) + 30) as ReplayKind,
+    knownStart: (index: number) => (data.getUint8(offset(index) + 31) & 1) !== 0,
     association(index: number) {
       const start = offset(index);
-      if ((data.getUint8(start + 47) & 2) === 0) return null;
-      const owner = data.getUint32(start + 72, true);
+      if ((data.getUint8(start + 31) & 2) === 0) return null;
+      const owner = data.getUint32(start + 44, true);
+      const zUm = data.getInt32(start + 8, true);
       return {
-        beadWidthMm: data.getFloat64(start + 48, true),
-        physicalZMm: [data.getFloat64(start + 56, true), data.getFloat64(start + 64, true)] as [
-          number,
-          number,
-        ],
+        beadWidthMm: data.getUint32(start + 32, true) / 1_000_000,
+        physicalZMm: [
+          physZMm(zUm, data.getInt32(start + 36, true)),
+          physZMm(zUm, data.getInt32(start + 40, true)),
+        ] as [number, number],
         regionalOwner:
           owner === 0xffffffff
             ? null

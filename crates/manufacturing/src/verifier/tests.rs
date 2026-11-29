@@ -1165,15 +1165,15 @@ fn packed_sink_retains_all_motion_beyond_the_retired_preview_ceiling() {
             connectors: Vec::new(),
             overhangs: Vec::new(),
         };
-        220_000
+        330_000
     ];
     refresh_volumes(&intent, &mut plan);
     let cancel = AtomicBool::new(false);
     let program = emit_text(&plan, &intent, &cancel).unwrap();
     let mut sink = ReplaySink::new(plan.layers.len()).unwrap();
     let report = verify_actual(&program, &plan, &intent, &cancel, Some(&mut sink)).unwrap();
-    assert_eq!(report.deposition_segments, 220_000);
-    assert_eq!(report.travel_segments, 220_000);
+    assert_eq!(report.deposition_segments, 330_000);
+    assert_eq!(report.travel_segments, 330_000);
     let (bytes, bounds) = sink.finish().unwrap();
     assert!(bytes.len() > 32 * 1024 * 1024);
     let bytes = bytes.to_vec().unwrap();
@@ -1181,7 +1181,7 @@ fn packed_sink_retains_all_motion_beyond_the_retired_preview_ceiling() {
     validate_replay_display(&bytes, &descriptor).unwrap();
     assert_eq!(
         bytes.len(),
-        REPLAY_HEADER_BYTES + REPLAY_RECORD_BYTES * 440_000
+        REPLAY_HEADER_BYTES + REPLAY_RECORD_BYTES * 660_000
     );
     assert_eq!(bounds.min, [1.0, 1.0, 1.0]);
     assert_eq!(bounds.max, [5.0, 1.0, 1.0]);
@@ -1533,8 +1533,8 @@ fn complete_job_accounts_priming_separately_and_streams_lifecycle() {
     // The park lifts 10 mm above the highest emitted Z (2 mm), not to a fixed height.
     assert_eq!(bounds.max, [20.0, 10.0, 12.0]);
     assert_eq!(&bytes[28..32], &4u32.to_le_bytes());
-    assert_eq!(bytes[96 + 46], 6);
-    assert_eq!(bytes[96 + REPLAY_RECORD_BYTES + 46], 7);
+    assert_eq!(bytes[96 + REPLAY_KIND_OFFSET], 6);
+    assert_eq!(bytes[96 + REPLAY_RECORD_BYTES + REPLAY_KIND_OFFSET], 7);
     report.validate().unwrap();
     let hash = spiling_contracts::geometry::SourceHash::from_bytes(&bytes);
     let mut descriptor = ReplayDisplayDescriptor {
@@ -1565,9 +1565,9 @@ fn complete_job_accounts_priming_separately_and_streams_lifecycle() {
     validate_replay_display(&bytes, &descriptor).unwrap();
     for offset in [
         96 + REPLAY_LAYER_OFFSET,
-        96 + 46,
-        96 + REPLAY_RECORD_BYTES + 46,
-        96 + 11 * REPLAY_RECORD_BYTES + 16,
+        96 + REPLAY_KIND_OFFSET,
+        96 + REPLAY_RECORD_BYTES + REPLAY_KIND_OFFSET,
+        96 + 11 * REPLAY_RECORD_BYTES + 8,
     ] {
         let mut corrupt = bytes.clone();
         corrupt[offset] ^= 1;
@@ -2005,21 +2005,36 @@ fn independent_process_golden_separates_support_object_and_stationary_recovery()
     .unwrap();
     assert_eq!(&bytes[88..92], &4u32.to_le_bytes());
     let records = bytes[96..].as_chunks::<REPLAY_RECORD_BYTES>().0;
-    assert_eq!(records.iter().filter(|r| r[46] == 11).count(), 2);
-    assert_eq!(records.iter().filter(|r| r[46] == 12).count(), 2);
     assert_eq!(
-        records.iter().filter(|r| matches!(r[46], 8..=10)).count(),
+        records
+            .iter()
+            .filter(|r| ReplayRecord::decode(r).kind == 11)
+            .count(),
+        2
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| ReplayRecord::decode(r).kind == 12)
+            .count(),
+        2
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| matches!(ReplayRecord::decode(r).kind, 8..=10))
+            .count(),
         3
     );
     for (i, r) in records
         .iter()
         .enumerate()
-        .filter(|(_, r)| matches!(r[46], 11 | 12))
+        .filter(|(_, r)| matches!(ReplayRecord::decode(r).kind, 11 | 12))
     {
         assert!(i > 0);
         assert_eq!(
-            &r[..24],
-            &records[i - 1][..24],
+            ReplayRecord::decode(r).position_um,
+            ReplayRecord::decode(&records[i - 1]).position_um,
             "recovery must have actual stationary XYZ"
         );
     }
@@ -2777,13 +2792,13 @@ fn complete_prime_to_first_body_can_retract_at_known_stationary_position() {
     let (bytes, bounds) = sink.finish().unwrap();
     let bytes = bytes.to_vec().unwrap();
     assert_eq!(
-        bytes[96 + 2 * REPLAY_RECORD_BYTES + 46],
+        bytes[96 + 2 * REPLAY_RECORD_BYTES + REPLAY_KIND_OFFSET],
         11,
         "first body event retracts after complete prime"
     );
     assert_eq!(
-        &bytes[96 + REPLAY_RECORD_BYTES..96 + REPLAY_RECORD_BYTES + 24],
-        &bytes[96 + 2 * REPLAY_RECORD_BYTES..96 + 2 * REPLAY_RECORD_BYTES + 24]
+        &bytes[96 + REPLAY_RECORD_BYTES..96 + REPLAY_RECORD_BYTES + 12],
+        &bytes[96 + 2 * REPLAY_RECORD_BYTES..96 + 2 * REPLAY_RECORD_BYTES + 12]
     );
     assert_eq!(report.priming_filament_length_mm, 1.0);
     assert!((report.filament_length_mm - 6.0).abs() < 1e-12);
@@ -2880,11 +2895,11 @@ fn coarse_sparse_dimensions_are_verified_and_packed() {
         .as_chunks::<REPLAY_RECORD_BYTES>()
         .0
         .iter()
-        .find(|record| record[46] == 5)
+        .map(ReplayRecord::decode)
+        .find(|record| record.kind == 5)
         .unwrap();
-    assert_eq!(f64::from_le_bytes(sparse[48..56].try_into().unwrap()), 0.45);
-    assert_eq!(f64::from_le_bytes(sparse[56..64].try_into().unwrap()), 0.1);
-    assert_eq!(f64::from_le_bytes(sparse[64..72].try_into().unwrap()), 0.3);
+    assert_eq!(sparse.width_mm(), 0.45);
+    assert_eq!(sparse.physical_z_mm(), [0.1, 0.3]);
     for mutation in 0..4 {
         let mut invalid = plan.clone();
         let path = &mut invalid.layers[2].paths[0];
@@ -2927,11 +2942,7 @@ fn coarse_sparse_dimensions_are_verified_and_packed() {
         .as_chunks::<REPLAY_RECORD_BYTES>()
         .0
         .iter()
-        .map(|record| {
-            std::array::from_fn(|axis| {
-                f64::from_le_bytes(record[axis * 8..axis * 8 + 8].try_into().unwrap())
-            })
-        })
+        .map(|record| ReplayRecord::decode(record).position_mm())
         .collect();
     let fixture = serde_json::json!({ "encoding":"hex", "descriptor":descriptor,
         "data":hex, "actual_positions":positions, "program":program });
@@ -4197,15 +4208,22 @@ fn fixed_dual_golden(model_tool: Option<usize>) {
         .as_chunks::<REPLAY_RECORD_BYTES>()
         .0;
     assert_eq!(
-        records.iter().filter(|record| record[46] == 14).count(),
+        records
+            .iter()
+            .filter(|record| ReplayRecord::decode(record).kind == 14)
+            .count(),
         routing.selection_count as usize
     );
-    for record in records.iter().filter(|record| record[46] == 14) {
+    for record in records
+        .iter()
+        .map(ReplayRecord::decode)
+        .filter(|record| record.kind == 14)
+    {
         assert_eq!(
-            record[47], 0,
+            record.flags, 0,
             "a tool-frame jump is never a printed connecting line"
         );
-        assert_eq!(f64::from_le_bytes(record[32..40].try_into().unwrap()), 0.0);
+        assert_eq!(record.feed_dmm, 0);
     }
     let hex = bytes
         .iter()
@@ -4213,11 +4231,7 @@ fn fixed_dual_golden(model_tool: Option<usize>) {
         .collect::<String>();
     let positions: Vec<[f64; 3]> = records
         .iter()
-        .map(|record| {
-            std::array::from_fn(|axis| {
-                f64::from_le_bytes(record[axis * 8..axis * 8 + 8].try_into().unwrap())
-            })
-        })
+        .map(|record| ReplayRecord::decode(record).position_mm())
         .collect();
     let golden = serde_json::json!({"encoding":"hex", "descriptor":descriptor,
         "data":hex, "actual_positions":positions, "program":program});
@@ -4355,18 +4369,20 @@ fn physical_cycles_route_same_z_occurrences_independently_in_actual_commands() {
         .as_chunks::<REPLAY_RECORD_BYTES>()
         .0
     {
-        if !matches!(record[46], 1..=5 | 8 | 13) {
+        let rec = ReplayRecord::decode(record);
+        if !matches!(rec.kind, 1..=5 | 8 | 13) {
             continue;
         }
-        let x = f64::from_le_bytes(record[0..8].try_into().unwrap());
-        let z = f64::from_le_bytes(record[16..24].try_into().unwrap());
+        let pos = rec.position_mm();
+        let x = pos[0];
+        let z = pos[2];
         let interval = match z {
             1.0 => 0,
             2.0 => 1,
             _ => panic!("unexpected actual deposition Z {z}"),
         };
         let occurrence = usize::from(x >= 100.0);
-        let actual_tool = replay_record_tool(record);
+        let actual_tool = u32::from(rec.tool);
         assert_eq!(
             actual_tool,
             [[0, 1], [1, 0]][interval][occurrence],

@@ -703,14 +703,11 @@ fn actual_closed_wall_starts(bytes: &[u8]) -> Vec<(u32, u32, [f64; 3])> {
         .as_chunks::<REPLAY_RECORD_BYTES>()
         .0
     {
-        let position = std::array::from_fn(|axis| {
-            f64::from_le_bytes(event[axis * 8..axis * 8 + 8].try_into().unwrap())
-        });
-        let layer = replay_record_layer(event);
-        let tool = replay_record_tool(event);
-        let wall = matches!(event[46], 1 | 8)
-            && event[47] & 2 != 0
-            && u32::from_le_bytes(event[72..76].try_into().unwrap()) == u32::MAX - 2;
+        let rec = ReplayRecord::decode(event);
+        let position = rec.position_mm();
+        let layer = rec.layer;
+        let tool = u32::from(rec.tool);
+        let wall = matches!(rec.kind, 1 | 8) && rec.has_association() && rec.owner == u32::MAX - 2;
         if wall {
             if !active
                 || strokes
@@ -1862,26 +1859,31 @@ async fn actual_motion_read_only_publication_cancel_and_corrupt_transfer_boundar
         REPLAY_HEADER_BYTES + REPLAY_RECORD_BYTES * display.info.event_count as usize
     );
     assert_eq!(
-        bytes[REPLAY_HEADER_BYTES + 46],
+        bytes[REPLAY_HEADER_BYTES + REPLAY_KIND_OFFSET],
         6,
         "first event is endpoint-only lifecycle travel"
     );
-    assert_eq!(bytes[REPLAY_HEADER_BYTES + 47], 0, "no invented origin");
+    assert_eq!(
+        bytes[REPLAY_HEADER_BYTES + REPLAY_FLAGS_OFFSET],
+        0,
+        "no invented origin"
+    );
     let lifecycle: Vec<_> = bytes[REPLAY_HEADER_BYTES..]
         .as_chunks::<REPLAY_RECORD_BYTES>()
         .0
         .iter()
         // Bridge/support/process tags also exceed 6; only these two are lifecycle.
-        .filter(|event| matches!(event[46], 6 | 7))
+        .map(ReplayRecord::decode)
+        .filter(|event| matches!(event.kind, 6 | 7))
         .collect();
     assert_eq!(lifecycle.len(), 4);
     assert!(
         lifecycle
             .iter()
-            .all(|event| replay_record_layer(event) == REPLAY_LIFECYCLE_LAYER)
+            .all(|event| event.layer == REPLAY_LIFECYCLE_LAYER)
     );
     assert_eq!(
-        lifecycle[1][46], 7,
+        lifecycle[1].kind, 7,
         "priming is separate from object deposition"
     );
     let absolute_e = absolute_e_by_line(&program_text);
@@ -1889,10 +1891,18 @@ async fn actual_motion_read_only_publication_cancel_and_corrupt_transfer_boundar
         .as_chunks::<REPLAY_RECORD_BYTES>()
         .0
     {
-        let source_line = u32::from_le_bytes(event[40..44].try_into().unwrap());
+        let rec = ReplayRecord::decode(event);
+        let pos = rec.position_mm();
+        let source_line = rec.line;
         let actual_line = program_text.lines().nth(source_line as usize - 1).unwrap();
         assert!(actual_line.starts_with("G0 ") || actual_line.starts_with("G1 "));
-        for (axis, offset) in [('X', 0), ('Y', 8), ('Z', 16), ('E', 24), ('F', 32)] {
+        for (axis, actual_val) in [
+            ('X', pos[0]),
+            ('Y', pos[1]),
+            ('Z', pos[2]),
+            ('E', rec.e_mm()),
+            ('F', rec.feed_mm_per_min()),
+        ] {
             let word = actual_line
                 .split_ascii_whitespace()
                 .find_map(|word| word.strip_prefix(axis).and_then(|v| v.parse::<f64>().ok()));
@@ -1903,8 +1913,7 @@ async fn actual_motion_read_only_publication_cancel_and_corrupt_transfer_boundar
             };
             if let Some(value) = word {
                 assert_eq!(
-                    f64::from_le_bytes(event[offset..offset + 8].try_into().unwrap()),
-                    value,
+                    actual_val, value,
                     "display must reflect the emitted bytes at line {source_line}, not plan coordinates"
                 );
             }
@@ -1981,7 +1990,7 @@ async fn actual_motion_read_only_publication_cancel_and_corrupt_transfer_boundar
         ManufacturingErrorCode::CorruptArtifact,
     );
     let mut corrupt = bytes.clone();
-    corrupt[REPLAY_HEADER_BYTES + 47] = 0x80;
+    corrupt[REPLAY_HEADER_BYTES + REPLAY_FLAGS_OFFSET] = 0x80;
     let database = rusqlite::Connection::open(store.join("operations.sqlite")).unwrap();
     database
         .execute(
@@ -2522,7 +2531,9 @@ async fn rounded_housing_two_zone_separator_survives_native_bed_placement_and_fr
             .collect();
         let mut line = "";
         for (index, event) in events.iter().enumerate() {
-            let source_line = u32::from_le_bytes(event[40..44].try_into().unwrap());
+            let rec = ReplayRecord::decode(event);
+            let pos = rec.position_mm();
+            let source_line = rec.line;
             // Records sharing a line are one arc command's planned edges.
             if source_line != previous_line {
                 line = program_lines
@@ -2532,11 +2543,17 @@ async fn rounded_housing_two_zone_separator_survives_native_bed_placement_and_fr
             }
             let arc = line.starts_with("G2 ") || line.starts_with("G3 ");
             assert!(line.starts_with("G0 ") || line.starts_with("G1 ") || arc);
-            let last_of_line = events.get(index + 1).is_none_or(|next| {
-                u32::from_le_bytes(next[40..44].try_into().unwrap()) != source_line
-            });
+            let last_of_line = events
+                .get(index + 1)
+                .is_none_or(|next| ReplayRecord::decode(next).line != source_line);
             assert!(arc || last_of_line, "only an arc spans several records");
-            for (axis, offset) in [('X', 0), ('Y', 8), ('Z', 16), ('E', 24), ('F', 32)] {
+            for (axis, actual_val) in [
+                ('X', pos[0]),
+                ('Y', pos[1]),
+                ('Z', pos[2]),
+                ('E', rec.e_mm()),
+                ('F', rec.feed_mm_per_min()),
+            ] {
                 if !last_of_line && !matches!(axis, 'Z' | 'F') {
                     continue;
                 }
@@ -2549,14 +2566,11 @@ async fn rounded_housing_two_zone_separator_survives_native_bed_placement_and_fr
                     word
                 };
                 if let Some(value) = word {
-                    assert_eq!(
-                        f64::from_le_bytes(event[offset..offset + 8].try_into().unwrap()),
-                        value
-                    );
+                    assert_eq!(actual_val, value);
                 }
             }
             // SPLR's documented separator-wall role, not a perimeter/bridge alias.
-            if event[46] == 13 {
+            if rec.kind == 13 {
                 actual_separators += 1;
                 assert!(line.starts_with("G1 ") || arc);
             }

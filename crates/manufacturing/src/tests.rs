@@ -1338,13 +1338,8 @@ fn actual_motion(bundle: &ManufacturingResult) -> Vec<(u8, u32, [f64; 3])> {
         .0
         .iter()
         .map(|record| {
-            (
-                record[46],
-                replay_record_layer(record),
-                std::array::from_fn(|axis| {
-                    f64::from_le_bytes(record[axis * 8..axis * 8 + 8].try_into().unwrap())
-                }),
-            )
+            let rec = ReplayRecord::decode(record);
+            (rec.kind, rec.layer, rec.position_mm())
         })
         .collect()
 }
@@ -3314,20 +3309,16 @@ fn actual_motion_inspection_rounding_coincident_travel_and_fixture() {
     let replay_bytes = replay.bytes.to_vec().unwrap();
     assert_eq!(replay.info.event_count, 4);
     assert_eq!(replay.info.travel_count, 2);
-    assert_eq!(replay_bytes[REPLAY_HEADER_BYTES + 47], 0);
+    assert_eq!(replay_bytes[REPLAY_HEADER_BYTES + REPLAY_FLAGS_OFFSET], 0);
     assert_eq!(
-        replay_bytes[REPLAY_HEADER_BYTES + 2 * REPLAY_RECORD_BYTES + 47],
+        replay_bytes[REPLAY_HEADER_BYTES + 2 * REPLAY_RECORD_BYTES + REPLAY_FLAGS_OFFSET],
         1
     );
     let positions: Vec<[f64; 3]> = replay_bytes[REPLAY_HEADER_BYTES..]
         .as_chunks::<REPLAY_RECORD_BYTES>()
         .0
         .iter()
-        .map(|r| {
-            std::array::from_fn(|axis| {
-                f64::from_le_bytes(r[axis * 8..axis * 8 + 8].try_into().unwrap())
-            })
-        })
+        .map(|r| ReplayRecord::decode(r).position_mm())
         .collect();
     assert_eq!(positions[0], [1.0, 1.0, 0.4]);
     assert_ne!(positions[0], bundle.plan.layers[0].paths[0].points_mm[0]);
@@ -3342,14 +3333,15 @@ fn actual_motion_inspection_rounding_coincident_travel_and_fixture() {
         .iter()
         .enumerate()
     {
-        if record[46] != 0 {
+        let rec = ReplayRecord::decode(record);
+        if rec.kind != 0 {
             let a = positions[index - 1];
             let b = positions[index];
             expected_extrusion +=
                 (b[0] - a[0]).hypot(b[1] - a[1]).hypot(b[2] - a[2]) * bead_area / filament_area;
         }
         assert_eq!(
-            f64::from_le_bytes(record[24..32].try_into().unwrap()),
+            rec.e_mm(),
             (expected_extrusion
                 * spiling_contracts::manufacturing::program_coordinates::PROGRAM_E_SCALE)
                 .round()
@@ -3378,7 +3370,7 @@ fn actual_motion_inspection_rounding_coincident_travel_and_fixture() {
         .unwrap();
     validate_replay_display(&replay_bytes, &descriptor).unwrap();
     let mut corrupted = replay_bytes.clone();
-    corrupted[REPLAY_HEADER_BYTES + 47] = 1;
+    corrupted[REPLAY_HEADER_BYTES + REPLAY_FLAGS_OFFSET] = 1;
     let changed_hash = SourceHash::from_bytes(&corrupted);
     let mut corrupted_descriptor = descriptor.clone();
     corrupted_descriptor.resource.name = format!("artifacts/{}", changed_hash.as_str());

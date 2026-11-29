@@ -370,11 +370,10 @@ fn visit_fresh_replayed_object_segments(
         .as_chunks::<REPLAY_RECORD_BYTES>()
         .0
     {
-        let end = std::array::from_fn(|axis| {
-            f64::from_le_bytes(record[axis * 8..axis * 8 + 8].try_into().unwrap())
-        });
-        let extrusion = f64::from_le_bytes(record[24..32].try_into().unwrap());
-        if matches!(record[46], 1..=5 | 8) {
+        let rec = ReplayRecord::decode(record);
+        let end = rec.position_mm();
+        let extrusion = rec.e_mm();
+        if matches!(rec.kind, 1..=5 | 8) {
             let (start, prior_e) = previous.expect("deposition has a preceding emitted endpoint");
             assert!(
                 extrusion > prior_e,
@@ -1186,13 +1185,14 @@ fn fractional_native_contact_preserves_minimum_gap_in_fresh_actual_xyz6_replay()
         .as_chunks::<REPLAY_RECORD_BYTES>()
         .0
     {
-        let z = f64::from_le_bytes(record[16..24].try_into().unwrap());
-        let role = record[46];
+        let rec = ReplayRecord::decode(record);
+        let z = rec.position_mm()[2];
+        let role = rec.kind;
         if matches!(role, 9 | 10) {
             support_top = support_top.max(z);
             interface_segments += usize::from(role == 10);
         } else if matches!(role, 1..=5 | 8) {
-            let layer = replay_record_layer(record) as usize;
+            let layer = rec.layer as usize;
             object_bottom = object_bottom.min(z - bundle.plan.layers[layer].height_mm);
         }
     }
@@ -1256,11 +1256,10 @@ fn native_floating_through_hole_keeps_actual_emitted_capsules_outside_the_unchan
         .as_chunks::<REPLAY_RECORD_BYTES>()
         .0
     {
-        let end: [f64; 3] = std::array::from_fn(|axis| {
-            f64::from_le_bytes(record[axis * 8..axis * 8 + 8].try_into().unwrap())
-        });
-        let role = record[46];
-        let layer = replay_record_layer(record) as usize;
+        let rec = ReplayRecord::decode(record);
+        let end: [f64; 3] = rec.position_mm();
+        let role = rec.kind;
+        let layer = rec.layer as usize;
         if matches!(role, 9 | 10) {
             let start =
                 previous.expect("actual support deposition has an actual preceding endpoint");
@@ -2100,12 +2099,9 @@ fn certified_native_ribs_change_closed_perimeters_actual_replay_and_added_accoun
         .as_chunks::<REPLAY_RECORD_BYTES>()
         .0
         .iter()
-        .filter(|record| record[46] == 1)
-        .map(|record| {
-            projected(std::array::from_fn(|axis| {
-                f64::from_le_bytes(record[axis * 8..axis * 8 + 8].try_into().unwrap())
-            }))
-        })
+        .map(ReplayRecord::decode)
+        .filter(|rec| rec.kind == 1)
+        .map(|rec| projected(rec.position_mm()))
         .fold(f64::NEG_INFINITY, f64::max);
     assert!((peak - (0.1 - intent.recipe.bead_width_mm / 2.0)).abs() <= 0.006001);
     let decoded = reload(&bytes, &finished.program);
@@ -4189,11 +4185,10 @@ fn overlapping_native_boxes_and_separated_varying_cone_share_actual_union_and_fr
             .as_chunks::<REPLAY_RECORD_BYTES>()
             .0
         {
-            let end: [f64; 3] = std::array::from_fn(|axis| {
-                f64::from_le_bytes(record[axis * 8..axis * 8 + 8].try_into().unwrap())
-            });
-            let extrusion = f64::from_le_bytes(record[24..32].try_into().unwrap());
-            if matches!(record[46], 1..=5 | 8) {
+            let rec = ReplayRecord::decode(record);
+            let end: [f64; 3] = rec.position_mm();
+            let extrusion = rec.e_mm();
+            if matches!(rec.kind, 1..=5 | 8) {
                 let (start, prior_e) =
                     previous.expect("actual object stroke has a preceding actual endpoint");
                 let volume = (extrusion - prior_e) * filament_area;
@@ -5558,7 +5553,7 @@ fn skirt_and_brim_are_first_layer_non_model_loops_checked_independently() {
         .as_chunks::<REPLAY_RECORD_BYTES>()
         .0
         .iter()
-        .filter(|r| r[46] == 15)
+        .filter(|r| ReplayRecord::decode(r).kind == 15)
         .count();
     assert_eq!(kind15, segments);
     let replay_hash = spiling_contracts::geometry::SourceHash::from_bytes(&replay_bytes);

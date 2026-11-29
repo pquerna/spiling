@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: OSL-3.0
 // Licensed under the Open Software License version 3.0
 
-//! Projection of validated SPLR7 events, never a machine-program parser.
+//! Projection of validated SPLR8 integer-tick events, never a machine-program parser.
 pub mod beads;
 mod records;
 pub mod seams;
@@ -12,23 +12,6 @@ const METADATA_BYTES: usize = 16_384;
 use glam::DVec3;
 use spiling_contracts::manufacturing::*;
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
-
-/// Scheduled layer of one checked SPLR record.
-fn record_layer(record: &[u8]) -> u32 {
-    u32::from_le_bytes(
-        record[REPLAY_LAYER_OFFSET..REPLAY_LAYER_OFFSET + 4]
-            .try_into()
-            .unwrap(),
-    )
-}
-/// Active tool of one checked SPLR record.
-fn record_tool(record: &[u8]) -> u32 {
-    u32::from(u16::from_le_bytes(
-        record[REPLAY_TOOL_OFFSET..REPLAY_TOOL_OFFSET + 2]
-            .try_into()
-            .unwrap(),
-    ))
-}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -385,12 +368,8 @@ impl Replay {
         let seam_count: usize = seam_counts.values().sum();
         let record = |i: usize| records.get(i);
         let point = |i: usize| -> Result<[f32; 3], String> {
-            let r = record(i)?;
-            let p = DVec3::new(
-                f64::from_le_bytes(r[0..8].try_into().unwrap()),
-                f64::from_le_bytes(r[8..16].try_into().unwrap()),
-                f64::from_le_bytes(r[16..24].try_into().unwrap()),
-            ) - origin;
+            let r = ReplayRecord::decode(&record(i)?);
+            let p = DVec3::from_array(r.position_mm()) - origin;
             let f = p.as_vec3();
             if !p.is_finite() || !f.is_finite() || (f.as_dvec3() - p).length() > 0.001 {
                 return Err("Replay projection exceeds 0.001 mm".into());
@@ -413,14 +392,10 @@ impl Replay {
         let mut width_range = [f32::INFINITY, f32::NEG_INFINITY];
         let mut prev_pos: Option<[f64; 3]> = None;
         for i in 0..count {
-            let r = record(i)?;
-            let kind = r[46];
-            let layer = record_layer(&r);
-            let pos = [
-                f64::from_le_bytes(r[0..8].try_into().unwrap()),
-                f64::from_le_bytes(r[8..16].try_into().unwrap()),
-                f64::from_le_bytes(r[16..24].try_into().unwrap()),
-            ];
+            let r = ReplayRecord::decode(&record(i)?);
+            let kind = r.kind;
+            let layer = r.layer;
+            let pos = r.position_mm();
             if layer != REPLAY_LIFECYCLE_LAYER {
                 let range = &mut layer_windows[layer as usize];
                 if range.start == range.end {
@@ -429,10 +404,9 @@ impl Replay {
                 range.end = i as u32 + 1;
             }
             if matches!(kind, 1..=5 | 8..=10 | 13 | 15) {
-                let feed_mm_s = f64::from_le_bytes(r[32..40].try_into().unwrap()) / 60.0;
-                let width = f64::from_le_bytes(r[48..56].try_into().unwrap());
-                let height = f64::from_le_bytes(r[64..72].try_into().unwrap())
-                    - f64::from_le_bytes(r[56..64].try_into().unwrap());
+                let feed_mm_s = r.feed_mm_per_min() / 60.0;
+                let width = r.width_mm();
+                let height = r.height_mm();
                 if feed_mm_s.is_finite() && feed_mm_s > 0.0 {
                     let s = feed_mm_s as f32;
                     speed_range[0] = speed_range[0].min(s);
@@ -465,7 +439,7 @@ impl Replay {
             }
             let points = i == 0 || matches!(kind, 11 | 12);
             let tool = if descriptor.info.tool_epoch_count > 0 {
-                record_tool(&r)
+                u32::from(r.tool)
             } else {
                 0
             };
@@ -508,8 +482,8 @@ impl Replay {
             })
             .collect();
         for i in 0..count {
-            let r = record(i)?;
-            let kind = r[46];
+            let r = ReplayRecord::decode(&record(i)?);
+            let kind = r.kind;
             // The first endpoint is an unknown-start marker only in the single-tool stream.
             if kind == 14 || (i == 0 && descriptor.info.tool_epoch_count > 0) {
                 continue;
@@ -517,7 +491,7 @@ impl Replay {
             let marker = i == 0;
             let points = marker || matches!(kind, 11 | 12);
             let tool = if descriptor.info.tool_epoch_count > 0 {
-                record_tool(&r)
+                u32::from(r.tool)
             } else {
                 0
             };
@@ -531,11 +505,10 @@ impl Replay {
                     instances: Arc::new(table::Table::with_capacity(0)),
                     events: Arc::new(vec![]),
                 });
-            let width_f64 = f64::from_le_bytes(r[48..56].try_into().unwrap());
-            let height_f64 = f64::from_le_bytes(r[64..72].try_into().unwrap())
-                - f64::from_le_bytes(r[56..64].try_into().unwrap());
-            let feed_mm_s = f64::from_le_bytes(r[32..40].try_into().unwrap()) / 60.0;
-            let rec_layer = record_layer(&r);
+            let width_f64 = r.width_mm();
+            let height_f64 = r.height_mm();
+            let feed_mm_s = r.feed_mm_per_min() / 60.0;
+            let rec_layer = r.layer;
             let speed_b = quantize_xray_bucket(feed_mm_s as f32, x_ray.speed_mm_s);
             let flow_b = if width_f64 > 0.0 && height_f64 > 0.0 {
                 quantize_xray_bucket(
@@ -568,7 +541,7 @@ impl Replay {
                 });
             Arc::get_mut(&mut batch.events)
                 .unwrap()
-                .push((i as u32, record_layer(&r)));
+                .push((i as u32, r.layer));
             if !retain && ((i + 1).is_multiple_of(REPLAY_PAGE_EVENTS as usize) || i + 1 == count) {
                 let page = i / REPLAY_PAGE_EVENTS as usize;
                 for (_, batch) in
@@ -899,15 +872,16 @@ mod bead_tests {
             ] {
                 // Oracle is chronological decoded commands, independent of role-sorted GPU batches.
                 let expected = records.iter().enumerate().find(|(event, record)| {
-                    let layer = record_layer(&record[..]);
-                    let tool = record_tool(&record[..]);
+                    let rec = ReplayRecord::decode(record);
+                    let layer = rec.layer;
+                    let tool = u32::from(rec.tool);
                     view.visible
                         && (*event as u32) < view.events
-                        && matches!(record[46], 1..=5 | 8..=10 | 13 | 15)
+                        && matches!(rec.kind, 1..=5 | 8..=10 | 13 | 15)
                         && view.layer.is_none_or(|lo| {
                             layer >= lo && layer <= view.layer_end.unwrap_or(lo).max(lo)
                         })
-                        && view.role.is_none_or(|role| role == record[46])
+                        && view.role.is_none_or(|role| role == rec.kind)
                         && view.tool.is_none_or(|selected| selected == tool)
                 });
                 let actual = replay.toolpath_start(view);
@@ -915,10 +889,8 @@ mod bead_tests {
                 if let (Some((batch, vertex)), Some((event, _))) = (actual, expected) {
                     let batch = &replay.batches[batch];
                     assert_eq!(batch.events[vertex as usize].0 as usize, event);
-                    let previous = &records[event - 1];
-                    let expected = DVec3::from_array(std::array::from_fn(|axis| {
-                        f64::from_le_bytes(previous[axis * 8..axis * 8 + 8].try_into().unwrap())
-                    })) - origin;
+                    let previous = ReplayRecord::decode(&records[event - 1]);
+                    let expected = DVec3::from_array(previous.position_mm()) - origin;
                     let position = DVec3::from_array(
                         batch.instances.load().unwrap()[vertex as usize]
                             .start
@@ -970,15 +942,15 @@ mod bead_tests {
                     })
                     .is_none()
             );
-            let number = |record: &[u8], offset| {
-                f64::from_le_bytes(record[offset..offset + 8].try_into().unwrap())
-            };
             let records = bytes[REPLAY_HEADER_BYTES..]
                 .as_chunks::<REPLAY_RECORD_BYTES>()
                 .0;
             assert_eq!(
                 beads.instance_count,
-                records.iter().filter(|r| r[47] & 2 != 0).count()
+                records
+                    .iter()
+                    .filter(|r| ReplayRecord::decode(r).has_association())
+                    .count()
             );
             for batch in &beads.batches {
                 let line = replay
@@ -1002,23 +974,18 @@ mod bead_tests {
                     .iter()
                     .zip(batch.events.iter())
                 {
-                    let record = &records[*event as usize];
-                    let prior = &records[*event as usize - 1];
+                    let record = ReplayRecord::decode(&records[*event as usize]);
+                    let prior = ReplayRecord::decode(&records[*event as usize - 1]);
                     for (p, r) in [(instance.start, prior), (instance.end, record)] {
-                        let expected =
-                            DVec3::new(number(r, 0), number(r, 8), number(r, 16)) - origin;
+                        let expected = DVec3::from_array(r.position_mm()) - origin;
                         assert!((DVec3::from_array(p.map(f64::from)) - expected).length() <= 0.001);
                     }
-                    assert!((f64::from(instance.width) - number(record, 48)).abs() < 0.000001);
-                    assert!(
-                        (f64::from(instance.height) - (number(record, 64) - number(record, 56)))
-                            .abs()
-                            < 0.000001
-                    );
+                    assert!((f64::from(instance.width) - record.width_mm()).abs() < 0.000001);
+                    assert!((f64::from(instance.height) - record.height_mm()).abs() < 0.000001);
                     assert!(
                         (f64::from(instance.end[2]) - f64::from(instance.height) + origin.z
-                            - number(record, 56))
-                        .abs()
+                            - record.physical_z_mm()[0])
+                            .abs()
                             < 0.000001
                     );
                     let selected = View {

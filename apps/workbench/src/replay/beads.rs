@@ -96,22 +96,19 @@ impl Beads {
         records: &super::records::Records,
         origin: DVec3,
     ) -> Result<Self, String> {
-        let number =
-            |r: &[u8], offset| f64::from_le_bytes(r[offset..offset + 8].try_into().unwrap());
-        let position = |r: &[u8]| DVec3::new(number(r, 0), number(r, 8), number(r, 16)) - origin;
         let mut count = 0usize;
         let mut radius = 0.0f64;
         for i in 0..records.count {
-            let record = &records.get(i)?;
-            if record[47] & 2 == 0 {
+            let rec = spiling_contracts::manufacturing::ReplayRecord::decode(&records.get(i)?);
+            if !rec.has_association() {
                 continue;
             }
             if i == 0 {
                 return Err("A deposited stroke has no decoded start".into());
             }
             count += 1;
-            let width = number(record, 48);
-            let height = number(record, 64) - number(record, 56);
+            let width = rec.width_mm();
+            let height = rec.height_mm();
             if !(width as f32).is_finite()
                 || (width as f32) < 2.0 * f32::MIN_POSITIVE
                 || !(height as f32).is_finite()
@@ -119,13 +116,15 @@ impl Beads {
             {
                 return Err("Nominal dimensions cannot be represented by the bead display".into());
             }
-            let bridge = record[46] == 8;
+            let bridge = rec.kind == 8;
             if !bridge && width < height {
                 return Err("A nominal width is narrower than its stadium height".into());
             }
             radius = radius.max(if bridge { width.max(height) } else { height } * 0.5);
-            let start = position(&records.get(i - 1)?);
-            let end = position(record);
+            let prior =
+                spiling_contracts::manufacturing::ReplayRecord::decode(&records.get(i - 1)?);
+            let start = DVec3::from_array(prior.position_mm()) - origin;
+            let end = DVec3::from_array(rec.position_mm()) - origin;
             if (start.z - end.z).abs() > 0.000_000_500_001 {
                 return Err("Nonhorizontal deposition needs a separate envelope model".into());
             }

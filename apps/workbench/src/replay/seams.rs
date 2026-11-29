@@ -72,23 +72,15 @@ impl SectionClip {
     }
 }
 
-fn number(record: &[u8; REPLAY_RECORD_BYTES], offset: usize) -> f64 {
-    f64::from_le_bytes(record[offset..offset + 8].try_into().unwrap())
+fn wall(record: &ReplayRecord) -> bool {
+    record.has_association() && record.owner == u32::MAX - 2
 }
-fn integer(record: &[u8; REPLAY_RECORD_BYTES], offset: usize) -> u32 {
-    u32::from_le_bytes(record[offset..offset + 4].try_into().unwrap())
-}
-fn position(record: &[u8; REPLAY_RECORD_BYTES]) -> [f64; 3] {
-    [number(record, 0), number(record, 8), number(record, 16)]
-}
-fn wall(record: &[u8; REPLAY_RECORD_BYTES]) -> bool {
-    record[47] & 2 != 0 && integer(record, 72) == u32::MAX - 2
-}
-fn same_path(first: &[u8; REPLAY_RECORD_BYTES], next: &[u8; REPLAY_RECORD_BYTES]) -> bool {
+fn same_path(first: &ReplayRecord, next: &ReplayRecord) -> bool {
     wall(next)
-        && first[REPLAY_TOOL_OFFSET..REPLAY_TOOL_OFFSET + 2]
-            == next[REPLAY_TOOL_OFFSET..REPLAY_TOOL_OFFSET + 2]
-        && first[56..80] == next[56..80]
+        && first.tool == next.tool
+        && first.physical_z_nm() == next.physical_z_nm()
+        && first.owner == next.owner
+        && first.layer == next.layer
 }
 
 pub(super) fn scan_records(
@@ -97,13 +89,13 @@ pub(super) fn scan_records(
 ) -> Result<(), String> {
     let mut index = 1;
     while index < records.count {
-        let first = &records.get(index)?;
-        let entry_index = if records.get(index - 1)?[46] == 12 && index >= 2 {
-            let recovery = &records.get(index - 1)?;
-            let travel = &records.get(index - 2)?;
-            if position(recovery) != position(travel)
-                || super::record_layer(recovery) != super::record_layer(travel)
-                || super::record_tool(recovery) != super::record_tool(travel)
+        let first = ReplayRecord::decode(&records.get(index)?);
+        let prev = ReplayRecord::decode(&records.get(index - 1)?);
+        let entry_index = if prev.kind == 12 && index >= 2 {
+            let travel = ReplayRecord::decode(&records.get(index - 2)?);
+            if prev.position_um != travel.position_um
+                || prev.layer != travel.layer
+                || prev.tool != travel.tool
             {
                 index += 1;
                 continue;
@@ -112,32 +104,32 @@ pub(super) fn scan_records(
         } else {
             index - 1
         };
-        let entry = &records.get(entry_index)?;
-        if !wall(first)
-            || entry[46] != 0
-            || super::record_layer(entry) != super::record_layer(first)
-            || super::record_tool(entry) != super::record_tool(first)
+        let entry = ReplayRecord::decode(&records.get(entry_index)?);
+        if !wall(&first)
+            || entry.kind != 0
+            || entry.layer != first.layer
+            || entry.tool != first.tool
         {
             index += 1;
             continue;
         }
         let mut end = index + 1;
-        while end < records.count && same_path(first, &records.get(end)?) {
+        while end < records.count && same_path(&first, &ReplayRecord::decode(&records.get(end)?)) {
             end += 1;
         }
-        let closing = &records.get(end - 1)?;
-        if position(entry) == position(closing) {
+        let closing = ReplayRecord::decode(&records.get(end - 1)?);
+        if entry.position_um == closing.position_um {
             accept(SeamStart {
-                position: position(entry),
-                physical_z: [number(first, 56), number(first, 64)],
-                layer: super::record_layer(first),
-                tool: super::record_tool(first),
-                role: first[46],
+                position: entry.position_mm(),
+                physical_z: first.physical_z_mm(),
+                layer: first.layer,
+                tool: u32::from(first.tool),
+                role: first.kind,
                 entry_event: entry_index as u32,
                 first_event: index as u32,
                 closing_event: end as u32 - 1,
-                command_line: integer(first, 40),
-                closing_line: integer(closing, 40),
+                command_line: first.line,
+                closing_line: closing.line,
             });
         }
         index = end;
@@ -161,23 +153,27 @@ mod tests {
     use spiling_contracts::geometry::{AabbMm, SourceHash};
 
     fn record(point: [f64; 3], kind: u8, owner: u32) -> [u8; REPLAY_RECORD_BYTES] {
-        let mut result = [0; REPLAY_RECORD_BYTES];
-        for (axis, value) in point.into_iter().enumerate() {
-            result[axis * 8..axis * 8 + 8].copy_from_slice(&value.to_le_bytes());
+        let associated = matches!(kind, 1..=5 | 8..=10 | 13 | 15);
+        let z_um = (point[2] * 1_000.0).round() as i32;
+        ReplayRecord {
+            position_um: [
+                (point[0] * 1_000.0).round() as i32,
+                (point[1] * 1_000.0).round() as i32,
+                z_um,
+            ],
+            e_e8: 0,
+            feed_dmm: if kind == 14 { 0 } else { 12_000 },
+            line: 0,
+            tool: 0,
+            kind,
+            flags: if associated { 3 } else { 1 },
+            width_nm: if associated { 400_000 } else { 0 },
+            phys_z_lo_delta_nm: if associated { -(z_um * 1_000) } else { 0 },
+            phys_z_hi_delta_nm: 0,
+            owner,
+            layer: 0,
         }
-        result[32..40].copy_from_slice(&1200f64.to_le_bytes());
-        result[46] = kind;
-        result[47] = if matches!(kind, 1..=5 | 8..=10 | 13 | 15) {
-            3
-        } else {
-            1
-        };
-        if result[47] & 2 != 0 {
-            result[48..56].copy_from_slice(&0.4f64.to_le_bytes());
-            result[64..72].copy_from_slice(&point[2].to_le_bytes());
-        }
-        result[72..76].copy_from_slice(&owner.to_le_bytes());
-        result
+        .encode()
     }
     fn closed() -> Vec<[u8; REPLAY_RECORD_BYTES]> {
         vec![
@@ -193,36 +189,44 @@ mod tests {
                 .unwrap();
         let mut descriptor: ReplayDisplayDescriptor =
             serde_json::from_value(fixture["descriptor"].clone()).unwrap();
-        let mut extrusion = 0.0f64;
+        let mut extrusion_e8 = 0i64;
         let mut min = [f64::INFINITY; 3];
         let mut max = [f64::NEG_INFINITY; 3];
         for (index, record) in records.iter_mut().enumerate() {
-            record[40..44].copy_from_slice(&(index as u32 + 10).to_le_bytes());
+            let mut rec = ReplayRecord::decode(record);
+            rec.line = index as u32 + 10;
             if index == 0 {
-                record[47] &= !1;
+                rec.flags &= !1;
             }
-            if record[47] & 2 != 0 {
-                extrusion += 1.0;
+            if rec.has_association() {
+                extrusion_e8 += REPLAY_E_TICKS_PER_MM;
             }
-            if record[46] == 11 {
-                extrusion -= 0.5;
+            if rec.kind == 11 {
+                extrusion_e8 -= REPLAY_E_TICKS_PER_MM / 2;
             }
-            if record[46] == 12 {
-                extrusion += 0.5;
+            if rec.kind == 12 {
+                extrusion_e8 += REPLAY_E_TICKS_PER_MM / 2;
             }
-            record[24..32].copy_from_slice(&extrusion.to_le_bytes());
-            for (axis, value) in position(record).into_iter().enumerate() {
+            rec.e_e8 = extrusion_e8;
+            *record = rec.encode();
+            for (axis, value) in rec.position_mm().into_iter().enumerate() {
                 min[axis] = min[axis].min(value);
                 max[axis] = max[axis].max(value);
             }
         }
         let info = &mut descriptor.info;
         info.event_count = records.len() as u32;
-        info.deposition_count = records.iter().filter(|record| record[47] & 2 != 0).count() as u32;
-        info.travel_count = records.iter().filter(|record| record[46] == 0).count() as u32;
+        info.deposition_count = records
+            .iter()
+            .filter(|record| ReplayRecord::decode(record).has_association())
+            .count() as u32;
+        info.travel_count = records
+            .iter()
+            .filter(|record| ReplayRecord::decode(record).kind == 0)
+            .count() as u32;
         info.process_count = records
             .iter()
-            .filter(|record| matches!(record[46], 11 | 12))
+            .filter(|record| matches!(ReplayRecord::decode(record).kind, 11 | 12))
             .count() as u32;
         info.bounds_mm = AabbMm { min, max };
         let mut bytes = vec![0; REPLAY_HEADER_BYTES];
@@ -296,12 +300,13 @@ mod tests {
         for batch in replay.batches.iter().filter(|b| !b.seam && b.kind == 1) {
             let data = batch.instances.load().unwrap();
             for (instance, (ordinal, _)) in data.iter().zip(batch.events.iter()) {
-                let previous =
-                    &bytes[REPLAY_HEADER_BYTES + (*ordinal as usize - 1) * REPLAY_RECORD_BYTES..];
-                assert_eq!(
-                    instance.start[0],
-                    f64::from_le_bytes(previous[..8].try_into().unwrap()) as f32
+                let start = REPLAY_HEADER_BYTES + (*ordinal as usize - 1) * REPLAY_RECORD_BYTES;
+                let previous = ReplayRecord::decode(
+                    bytes[start..start + REPLAY_RECORD_BYTES]
+                        .try_into()
+                        .unwrap(),
                 );
+                assert_eq!(instance.start[0], previous.position_mm()[0] as f32);
             }
         }
     }
@@ -319,7 +324,7 @@ mod tests {
         );
         assert_eq!((start.command_line, start.closing_line), (11, 13));
         let mut open = closed();
-        open[3][0..8].copy_from_slice(&0.000001f64.to_le_bytes());
+        open[3][0..4].copy_from_slice(&1i32.to_le_bytes());
         assert!(project(open).seams.is_empty());
         let mut continues = closed();
         continues.push(record([3.0, 0.0, 0.2], 1, u32::MAX - 2));
@@ -327,21 +332,21 @@ mod tests {
         for owner in [u32::MAX, u32::MAX - 1, 0] {
             let mut unknown = closed();
             for record in &mut unknown[1..] {
-                record[72..76].copy_from_slice(&owner.to_le_bytes());
+                record[REPLAY_OWNER_OFFSET..REPLAY_OWNER_OFFSET + 4]
+                    .copy_from_slice(&owner.to_le_bytes());
             }
             assert!(project(unknown).seams.is_empty());
         }
         let mut different_z = closed();
-        different_z[3][16..24].copy_from_slice(&0.2000001f64.to_le_bytes());
-        different_z[3][64..72].copy_from_slice(&0.2000001f64.to_le_bytes());
+        different_z[3][8..12].copy_from_slice(&201i32.to_le_bytes());
         assert!(project(different_z).seams.is_empty());
     }
 
     #[test]
     fn wall_bridge_variable_width_and_coincident_entry_keep_one_start() {
         let mut records = closed();
-        records[1][46] = 8;
-        records[2][48..56].copy_from_slice(&0.6f64.to_le_bytes());
+        records[1][REPLAY_KIND_OFFSET] = 8;
+        records[2][32..36].copy_from_slice(&600_000u32.to_le_bytes());
         records.insert(0, record([0.0, 0.0, 0.2], 0, u32::MAX));
         let replay = project(records);
         assert_eq!(replay.seams.len(), 1);
@@ -373,7 +378,7 @@ mod tests {
             ),
             (2, 4, 6)
         );
-        for offset in [0, 44, 76] {
+        for offset in [0, REPLAY_TOOL_OFFSET, REPLAY_LAYER_OFFSET] {
             let mut incompatible = records.clone();
             incompatible[3][offset] ^= 1;
             let (bytes, _) = encode(incompatible);
@@ -398,11 +403,12 @@ mod tests {
         }
         for owner in [u32::MAX, u32::MAX - 1, 0] {
             let mut records = closed();
-            records[2][72..76].copy_from_slice(&owner.to_le_bytes());
+            records[2][REPLAY_OWNER_OFFSET..REPLAY_OWNER_OFFSET + 4]
+                .copy_from_slice(&owner.to_le_bytes());
             assert!(project(records).seams.is_empty());
         }
         let mut interval = closed();
-        interval[2][56..64].copy_from_slice(&0.1f64.to_le_bytes());
+        interval[2][36..40].copy_from_slice(&(-100_000i32).to_le_bytes());
         assert!(project(interval).seams.is_empty());
         let mut epoch = closed();
         epoch.insert(2, record([2.0, 0.0, 0.2], 14, u32::MAX));
@@ -428,17 +434,20 @@ mod tests {
                     .as_chunks::<REPLAY_RECORD_BYTES>()
                     .0;
                 assert_eq!(
-                    position(&records[start.entry_event as usize]),
+                    ReplayRecord::decode(&records[start.entry_event as usize]).position_mm(),
                     start.position
                 );
                 assert_eq!(
-                    position(&records[start.closing_event as usize]),
+                    ReplayRecord::decode(&records[start.closing_event as usize]).position_mm(),
                     start.position
                 );
                 assert!(
                     records[start.first_event as usize..=start.closing_event as usize]
                         .iter()
-                        .all(|record| wall(record) && super::record_tool(record) == start.tool)
+                        .all(|record| {
+                            let rec = ReplayRecord::decode(record);
+                            wall(&rec) && u32::from(rec.tool) == start.tool
+                        })
                 );
             }
         }

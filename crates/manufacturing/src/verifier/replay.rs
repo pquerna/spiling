@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Spiling contributors
 // SPDX-License-Identifier: OSL-3.0
 
-use spiling_contracts::{geometry::AabbMm, manufacturing::*};
+use spiling_contracts::{
+    geometry::AabbMm,
+    manufacturing::*,
+    units::{CommandUm, FeedDeciMmPerMin, Nm, WidthNm},
+};
 use std::io::{Read, Write};
 
 /// Layer of the fixed start/end lifecycle moves.
@@ -10,8 +14,8 @@ pub(crate) const LIFECYCLE_LAYER: u32 = REPLAY_LIFECYCLE_LAYER;
 /// Optional bounded byte sink; no per-motion object vector or planner positions.
 pub(crate) struct ReplaySink {
     bytes: spiling_chunks::ChunkWriter,
-    min: [f64; 3],
-    max: [f64; 3],
+    min_um: [i32; 3],
+    max_um: [i32; 3],
     events: u32,
     depositions: u32,
     travels: u32,
@@ -45,8 +49,8 @@ impl ReplaySink {
             .map_err(|e| super::failed(format!("replay spool: {e}")))?;
         Ok(Self {
             bytes: buffer,
-            min: [f64::INFINITY; 3],
-            max: [f64::NEG_INFINITY; 3],
+            min_um: [i32::MAX; 3],
+            max_um: [i32::MIN; 3],
             events: 0,
             depositions: 0,
             travels: 0,
@@ -111,7 +115,28 @@ impl ReplaySink {
             self.omitted = true;
             return Ok(());
         }
-        let (width, physical_z, owner) = match association {
+        let to_um = |value: f64, axis: &str| -> Result<i32, ManufacturingError> {
+            let um = CommandUm::from_mm(value)
+                .map_err(|err| super::failed(format!("replay {axis} coordinate: {err}")))?;
+            i32::try_from(um.0)
+                .map_err(|_| super::failed(format!("replay {axis} coordinate exceeds i32 um")))
+        };
+        let pos_um = [
+            to_um(position[0], "X")?,
+            to_um(position[1], "Y")?,
+            to_um(position[2], "Z")?,
+        ];
+        if !e.is_finite() || (e * REPLAY_E_TICKS_PER_MM as f64).abs() > (1_u64 << 52) as f64 {
+            return Err(super::failed(
+                "replay extrusion outside exact E8 tick range",
+            ));
+        }
+        let e_e8 = (e * REPLAY_E_TICKS_PER_MM as f64).round() as i64;
+        let feed_dmm = FeedDeciMmPerMin::from_mm_per_min(feed)
+            .map_err(|err| super::failed(format!("replay feedrate: {err}")))?
+            .0;
+        let z_nm = i64::from(pos_um[2]) * 1_000;
+        let (width_nm, phys_z_lo_delta_nm, phys_z_hi_delta_nm, owner) = match association {
             Some(association) => {
                 let owner = match association.owner {
                     None => u32::MAX,
@@ -124,35 +149,48 @@ impl ReplaySink {
                         ));
                     }
                 };
-                (association.width, association.physical_z, owner)
+                let width_nm = WidthNm::from_mm(association.width)
+                    .map_err(|err| super::failed(format!("replay bead width: {err}")))?
+                    .0;
+                let lo_nm = Nm::from_mm(association.physical_z[0])
+                    .map_err(|err| super::failed(format!("replay lower Z: {err}")))?
+                    .0;
+                let hi_nm = Nm::from_mm(association.physical_z[1])
+                    .map_err(|err| super::failed(format!("replay upper Z: {err}")))?
+                    .0;
+                let lo_delta = i32::try_from(lo_nm - z_nm)
+                    .map_err(|_| super::failed("replay lower Z delta exceeds i32"))?;
+                let hi_delta = i32::try_from(hi_nm - z_nm)
+                    .map_err(|_| super::failed("replay upper Z delta exceeds i32"))?;
+                (width_nm, lo_delta, hi_delta, owner)
             }
-            None => (0.0, [0.0; 2], u32::MAX),
+            None => (0, 0, 0, u32::MAX),
         };
-        let mut record = [0; REPLAY_RECORD_BYTES];
-        for (axis, value) in position.iter().enumerate() {
-            record[axis * 8..axis * 8 + 8].copy_from_slice(&value.to_le_bytes());
-        }
-        record[24..32].copy_from_slice(&e.to_le_bytes());
-        record[32..40].copy_from_slice(&feed.to_le_bytes());
-        record[40..44].copy_from_slice(&line.to_le_bytes());
         let tool = u16::try_from(self.active_tool)
             .map_err(|_| super::failed("replay active tool exceeds its u16 field"))?;
-        record[REPLAY_TOOL_OFFSET..REPLAY_TOOL_OFFSET + 2].copy_from_slice(&tool.to_le_bytes());
-        record[46] = kind;
-        record[47] =
+        let flags =
             u8::from(self.events != 0 && kind != 14) | if association.is_some() { 2 } else { 0 };
-        record[48..56].copy_from_slice(&width.to_le_bytes());
-        record[56..64].copy_from_slice(&physical_z[0].to_le_bytes());
-        record[64..72].copy_from_slice(&physical_z[1].to_le_bytes());
-        record[72..76].copy_from_slice(&owner.to_le_bytes());
-        record[REPLAY_LAYER_OFFSET..REPLAY_LAYER_OFFSET + 4]
-            .copy_from_slice(&record_layer.to_le_bytes());
+        let record = ReplayRecord {
+            position_um: pos_um,
+            e_e8,
+            feed_dmm,
+            line,
+            tool,
+            kind,
+            flags,
+            width_nm,
+            phys_z_lo_delta_nm,
+            phys_z_hi_delta_nm,
+            owner,
+            layer: record_layer,
+        }
+        .encode();
         self.bytes
             .write_all(&record)
             .map_err(|e| super::failed(format!("replay spool write: {e}")))?;
-        for (axis, value) in position.iter().enumerate() {
-            self.min[axis] = self.min[axis].min(*value);
-            self.max[axis] = self.max[axis].max(*value);
+        for axis in 0..3 {
+            self.min_um[axis] = self.min_um[axis].min(pos_um[axis]);
+            self.max_um[axis] = self.max_um[axis].max(pos_um[axis]);
         }
         self.events += 1;
         if matches!(kind, 6 | 7) {
@@ -184,6 +222,16 @@ impl ReplaySink {
         if self.events == 0 || !self.process.is_multiple_of(2) {
             return Err(super::failed("incomplete replay display"));
         }
+        let min = [
+            f64::from(self.min_um[0]) / 1_000.0,
+            f64::from(self.min_um[1]) / 1_000.0,
+            f64::from(self.min_um[2]) / 1_000.0,
+        ];
+        let max = [
+            f64::from(self.max_um[0]) / 1_000.0,
+            f64::from(self.max_um[1]) / 1_000.0,
+            f64::from(self.max_um[2]) / 1_000.0,
+        ];
         let mut header = [0; REPLAY_HEADER_BYTES];
         header[..4].copy_from_slice(b"SPLR");
         header[4..6].copy_from_slice(&(REPLAY_SCHEMA_VERSION as u16).to_le_bytes());
@@ -201,10 +249,10 @@ impl ReplaySink {
             header[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
         for axis in 0..3 {
-            header[32 + 8 * axis..40 + 8 * axis].copy_from_slice(&self.min[axis].to_le_bytes());
-            header[56 + 8 * axis..64 + 8 * axis].copy_from_slice(&self.max[axis].to_le_bytes());
+            header[32 + 8 * axis..40 + 8 * axis].copy_from_slice(&min[axis].to_le_bytes());
+            header[56 + 8 * axis..64 + 8 * axis].copy_from_slice(&max[axis].to_le_bytes());
         }
-        let bounds = AabbMm::new(self.min, self.max).map_err(|e| super::failed(e.message))?;
+        let bounds = AabbMm::new(min, max).map_err(|e| super::failed(e.message))?;
         let body = self
             .bytes
             .finish()

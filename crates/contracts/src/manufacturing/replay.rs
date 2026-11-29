@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Spiling contributors
 // SPDX-License-Identifier: OSL-3.0
 
-//! SPLR schema 6 admission. Associations are nominal plan data, not measurements.
+//! SPLR schema 8 integer-tick admission. Associations are nominal plan data, not measurements.
 use super::*;
 use crate::ArtifactView;
 
@@ -13,18 +13,158 @@ pub const MAX_REPLAY_DISPLAY_BYTES: u32 = 1 << 30;
 /// never standalone SPLR streams.
 pub const REPLAY_PAGE_EVENTS: u32 = 65_536;
 pub const REPLAY_HEADER_BYTES: usize = 96;
-pub const REPLAY_RECORD_BYTES: usize = 80;
+/// Fixed wire size of one SPLR v8 integer-tick motion record (zero floats).
+pub const REPLAY_RECORD_BYTES: usize = 52;
 /// Records that fit [`MAX_REPLAY_DISPLAY_BYTES`].
 pub const MAX_REPLAY_EVENTS: u32 =
     (MAX_REPLAY_DISPLAY_BYTES - REPLAY_HEADER_BYTES as u32) / REPLAY_RECORD_BYTES as u32;
-pub const REPLAY_SCHEMA_VERSION: u32 = 7;
+pub const REPLAY_SCHEMA_VERSION: u32 = 8;
+/// Record offset of the `u32` 1-based G-code line number.
+pub const REPLAY_LINE_OFFSET: usize = 24;
 /// Record offset of the `u16` active tool (0 or 1).
-pub const REPLAY_TOOL_OFFSET: usize = 44;
+pub const REPLAY_TOOL_OFFSET: usize = 28;
+/// Record offset of the `u8` event kind (0..=15).
+pub const REPLAY_KIND_OFFSET: usize = 30;
+/// Record offset of the `u8` event flags.
+pub const REPLAY_FLAGS_OFFSET: usize = 31;
+/// Record offset of the `u32` owner tag.
+pub const REPLAY_OWNER_OFFSET: usize = 44;
 /// Record offset of the `u32` scheduled layer index.
-pub const REPLAY_LAYER_OFFSET: usize = 76;
+pub const REPLAY_LAYER_OFFSET: usize = 48;
 /// Layer index reserved for lifecycle records; scheduled layers use every
 /// other `u32` value.
 pub const REPLAY_LIFECYCLE_LAYER: u32 = u32::MAX;
+/// Scale factor for `E` ticks stored in SPLR v8 (`10^-8 mm` = `10 pm`).
+pub const REPLAY_E_TICKS_PER_MM: i64 = 100_000_000;
+/// Maximum allowed `|physical_z_upper_nm - z_um * 1000|` (`0.5 µm` = `500 nm`).
+pub const REPLAY_MAX_UPPER_Z_DELTA_NM: i32 = 500;
+
+/// One decoded SPLR v8 integer-tick motion record (52 bytes little-endian).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayRecord {
+    /// Commanded Cartesian position in `1 µm` (`10^-3 mm`) ticks (`±2,147 m`).
+    pub position_um: [i32; 3],
+    /// Cumulative filament coordinate in `10^-8 mm` (`10 pm`) ticks.
+    pub e_e8: i64,
+    /// Commanded feedrate in `0.1 mm/min` ticks (`0` for tool epochs).
+    pub feed_dmm: u32,
+    /// 1-based source G-code line number.
+    pub line: u32,
+    /// Active tool index (`0` or `1`).
+    pub tool: u16,
+    /// Event kind (`0..=15`).
+    pub kind: u8,
+    /// Bit 0: motion segment from previous record; Bit 1: nominal association present.
+    pub flags: u8,
+    /// Nominal bead width in `1 nm` ticks (`0` when unassociated).
+    pub width_nm: u32,
+    /// `physical_z_lower_nm - position_um[2] * 1000` (`0` when unassociated).
+    pub phys_z_lo_delta_nm: i32,
+    /// `physical_z_upper_nm - position_um[2] * 1000` (`0` when unassociated).
+    pub phys_z_hi_delta_nm: i32,
+    /// Deposition owner tag (`u32::MAX` none / `MAX-1` skin / `MAX-2` wall / `0..` region).
+    pub owner: u32,
+    /// Scheduled layer index or [`REPLAY_LIFECYCLE_LAYER`].
+    pub layer: u32,
+}
+
+impl ReplayRecord {
+    pub fn encode(&self) -> [u8; REPLAY_RECORD_BYTES] {
+        let mut out = [0u8; REPLAY_RECORD_BYTES];
+        out[0..4].copy_from_slice(&self.position_um[0].to_le_bytes());
+        out[4..8].copy_from_slice(&self.position_um[1].to_le_bytes());
+        out[8..12].copy_from_slice(&self.position_um[2].to_le_bytes());
+        out[12..20].copy_from_slice(&self.e_e8.to_le_bytes());
+        out[20..24].copy_from_slice(&self.feed_dmm.to_le_bytes());
+        out[24..28].copy_from_slice(&self.line.to_le_bytes());
+        out[28..30].copy_from_slice(&self.tool.to_le_bytes());
+        out[30] = self.kind;
+        out[31] = self.flags;
+        out[32..36].copy_from_slice(&self.width_nm.to_le_bytes());
+        out[36..40].copy_from_slice(&self.phys_z_lo_delta_nm.to_le_bytes());
+        out[40..44].copy_from_slice(&self.phys_z_hi_delta_nm.to_le_bytes());
+        out[44..48].copy_from_slice(&self.owner.to_le_bytes());
+        out[48..52].copy_from_slice(&self.layer.to_le_bytes());
+        out
+    }
+
+    pub fn decode(record: &[u8; REPLAY_RECORD_BYTES]) -> Self {
+        Self {
+            position_um: [
+                i32::from_le_bytes(record[0..4].try_into().unwrap()),
+                i32::from_le_bytes(record[4..8].try_into().unwrap()),
+                i32::from_le_bytes(record[8..12].try_into().unwrap()),
+            ],
+            e_e8: i64::from_le_bytes(record[12..20].try_into().unwrap()),
+            feed_dmm: u32::from_le_bytes(record[20..24].try_into().unwrap()),
+            line: u32::from_le_bytes(record[24..28].try_into().unwrap()),
+            tool: u16::from_le_bytes(record[28..30].try_into().unwrap()),
+            kind: record[30],
+            flags: record[31],
+            width_nm: u32::from_le_bytes(record[32..36].try_into().unwrap()),
+            phys_z_lo_delta_nm: i32::from_le_bytes(record[36..40].try_into().unwrap()),
+            phys_z_hi_delta_nm: i32::from_le_bytes(record[40..44].try_into().unwrap()),
+            owner: u32::from_le_bytes(record[44..48].try_into().unwrap()),
+            layer: u32::from_le_bytes(record[48..52].try_into().unwrap()),
+        }
+    }
+
+    pub fn position_mm(&self) -> [f64; 3] {
+        [
+            f64::from(self.position_um[0]) / 1_000.0,
+            f64::from(self.position_um[1]) / 1_000.0,
+            f64::from(self.position_um[2]) / 1_000.0,
+        ]
+    }
+
+    /// Position relative to an integer-micrometer scene origin, avoiding
+    /// single-precision cancellation in GPU vertex buffers.
+    pub fn position_relative_f32(&self, origin_um: [i32; 3]) -> [f32; 3] {
+        [
+            (i64::from(self.position_um[0]) - i64::from(origin_um[0])) as f32 * 1e-3,
+            (i64::from(self.position_um[1]) - i64::from(origin_um[1])) as f32 * 1e-3,
+            (i64::from(self.position_um[2]) - i64::from(origin_um[2])) as f32 * 1e-3,
+        ]
+    }
+
+    pub fn e_mm(&self) -> f64 {
+        self.e_e8 as f64 / REPLAY_E_TICKS_PER_MM as f64
+    }
+
+    pub fn feed_mm_per_min(&self) -> f64 {
+        f64::from(self.feed_dmm) / 10.0
+    }
+
+    pub fn width_mm(&self) -> f64 {
+        f64::from(self.width_nm) / 1_000_000.0
+    }
+
+    pub fn physical_z_nm(&self) -> [i64; 2] {
+        let z_nm = i64::from(self.position_um[2]) * 1_000;
+        [
+            z_nm + i64::from(self.phys_z_lo_delta_nm),
+            z_nm + i64::from(self.phys_z_hi_delta_nm),
+        ]
+    }
+
+    pub fn physical_z_mm(&self) -> [f64; 2] {
+        let [lo, hi] = self.physical_z_nm();
+        [lo as f64 / 1_000_000.0, hi as f64 / 1_000_000.0]
+    }
+
+    pub fn height_mm(&self) -> f64 {
+        (i64::from(self.phys_z_hi_delta_nm) - i64::from(self.phys_z_lo_delta_nm)) as f64
+            / 1_000_000.0
+    }
+
+    pub fn has_segment(&self) -> bool {
+        self.flags & 1 != 0
+    }
+
+    pub fn has_association(&self) -> bool {
+        self.flags & 2 != 0
+    }
+}
 
 /// Scheduled layer of one checked-size SPLR record.
 pub fn replay_record_layer(record: &[u8; REPLAY_RECORD_BYTES]) -> u32 {
@@ -289,16 +429,6 @@ fn u32_at(bytes: &[u8], offset: usize) -> u32 {
 fn f64_at(bytes: &[u8], offset: usize) -> f64 {
     f64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
-fn e8_ticks(value: f64) -> Result<i64, ManufacturingError> {
-    let scaled = (value * 100_000_000.0).round();
-    if !scaled.is_finite() || scaled.abs() > (1_u64 << 52) as f64 || scaled / 100_000_000.0 != value
-    {
-        return Err(corrupt(
-            "routed extrusion is outside the exact E8 tick domain",
-        ));
-    }
-    Ok(scaled as i64)
-}
 
 /// Validate one bounded immutable artifact without allocating event objects.
 /// Model, support, interface and separator deposition records.
@@ -353,8 +483,8 @@ pub fn validate_replay_reader(
             return Err(corrupt("replay header bounds mismatch"));
         }
     }
-    let mut previous = [0.0; 3];
-    let mut previous_e = 0.0;
+    let mut previous = [0i32; 3];
+    let mut previous_e = 0i64;
     let mut previous_line = 0;
     let mut previous_deposits = false;
     let mut layer = 0;
@@ -364,7 +494,7 @@ pub fn validate_replay_reader(
     let mut lifecycle = 0;
     let mut lifecycle_phase = 0;
     let mut process = 0;
-    let mut retracted_e = None;
+    let mut retracted_e: Option<i64> = None;
     let dual = info.tool_epoch_count != 0;
     let mut active_tool = 0usize;
     let mut debt = [0i64; 2];
@@ -374,8 +504,8 @@ pub fn validate_replay_reader(
     let mut epoch_model = false;
     let mut layer_waste = [false; 2];
     let mut layer_model = false;
-    let mut min = [f64::INFINITY; 3];
-    let mut max = [f64::NEG_INFINITY; 3];
+    let mut min_um = [i32::MAX; 3];
+    let mut max_um = [i32::MIN; 3];
     let mut page_hasher = Sha256::new();
     let mut page_number = 0usize;
     for index in 0..info.event_count as usize {
@@ -393,26 +523,27 @@ pub fn validate_replay_reader(
             }
             page_number += 1;
         }
-        let record = &record_bytes[..];
-        let position = [f64_at(record, 0), f64_at(record, 8), f64_at(record, 16)];
-        let e = f64_at(record, 24);
-        let feed = f64_at(record, 32);
-        let line = u32_at(record, 40);
-        let next_layer = replay_record_layer(&record_bytes);
-        let kind = record[46];
-        let flags = record[47];
-        let tool = replay_record_tool(&record_bytes);
-        if position.iter().any(|v| !v.is_finite())
-            || !e.is_finite()
-            || (e < 0.0
-                && kind != 11
-                && if dual {
-                    debt[active_tool] == 0
-                } else {
-                    retracted_e.is_none()
-                })
-            || !feed.is_finite()
-            || if kind == 14 { feed != 0.0 } else { feed <= 0.0 }
+        let rec = ReplayRecord::decode(&record_bytes);
+        let position = rec.position_um;
+        let e = rec.e_e8;
+        let feed_dmm = rec.feed_dmm;
+        let line = rec.line;
+        let next_layer = rec.layer;
+        let kind = rec.kind;
+        let flags = rec.flags;
+        let tool = u32::from(rec.tool);
+        if (e < 0
+            && kind != 11
+            && if dual {
+                debt[active_tool] == 0
+            } else {
+                retracted_e.is_none()
+            })
+            || if kind == 14 {
+                feed_dmm != 0
+            } else {
+                feed_dmm == 0
+            }
             // One arc command replays as its planned edges: consecutive
             // depositions may share its line. Lines never go back.
             || line < previous_line
@@ -439,26 +570,23 @@ pub fn validate_replay_reader(
         {
             return Err(corrupt("invalid replay record fields"));
         }
-        let width = f64_at(record, 48);
-        let lower = f64_at(record, 56);
-        let upper = f64_at(record, 64);
-        let owner = u32_at(record, 72);
+        let owner = rec.owner;
         if kind == 15 && owner != u32::MAX {
             return Err(corrupt("waste cannot claim model ownership"));
         }
         if flags & 2 != 0 {
-            if !width.is_finite()
-                || width <= 0.0
-                || !lower.is_finite()
-                || !upper.is_finite()
-                || lower >= upper
-                || (upper - position[2]).abs()
-                    > 0.5 * super::program_coordinates::XYZ6_QUANTUM_MM + 0.000_000_000_001
+            if rec.width_nm == 0
+                || rec.phys_z_lo_delta_nm >= rec.phys_z_hi_delta_nm
+                || rec.phys_z_hi_delta_nm.unsigned_abs() > REPLAY_MAX_UPPER_Z_DELTA_NM as u32
                 || (owner < u32::MAX - 2 && owner as usize >= MAX_PROCESS_REGIONS)
             {
                 return Err(corrupt("invalid nominal deposition association"));
             }
-        } else if record[48..72].iter().any(|b| *b != 0) || owner != u32::MAX {
+        } else if rec.width_nm != 0
+            || rec.phys_z_lo_delta_nm != 0
+            || rec.phys_z_hi_delta_nm != 0
+            || owner != u32::MAX
+        {
             return Err(corrupt("nondeposition has an association"));
         }
         if dual {
@@ -481,7 +609,7 @@ pub fn validate_replay_reader(
                     || (epochs == 0 && (tool != 0 || next_layer != 0))
                     || (epochs != 0 && tool as usize == active_tool)
                     || layer_waste[tool as usize]
-                    || e != 0.0
+                    || e != 0
                     || (epochs != 0 && (!epoch_waste || debt[active_tool] <= 0))
                 {
                     return Err(corrupt("invalid fixed-dual tool epoch"));
@@ -534,14 +662,16 @@ pub fn validate_replay_reader(
                         {
                             return Err(corrupt("invalid fixed-dual retraction"));
                         }
-                        debt[active_tool] = e8_ticks(previous_e)? - e8_ticks(e)?;
+                        debt[active_tool] = previous_e
+                            .checked_sub(e)
+                            .ok_or_else(|| corrupt("fixed-dual retraction overflow"))?;
                         process += 1;
                     }
                     12 => {
                         if position != previous
                             || e <= previous_e
                             || debt[active_tool] <= 0
-                            || e8_ticks(e)? - e8_ticks(previous_e)? != debt[active_tool]
+                            || e.checked_sub(previous_e) != Some(debt[active_tool])
                             || epoch_waste
                             || epoch_model
                         {
@@ -667,14 +797,24 @@ pub fn validate_replay_reader(
             }
         }
         for axis in 0..3 {
-            min[axis] = min[axis].min(position[axis]);
-            max[axis] = max[axis].max(position[axis]);
+            min_um[axis] = min_um[axis].min(position[axis]);
+            max_um[axis] = max_um[axis].max(position[axis]);
         }
         previous = position;
         previous_e = e;
         previous_line = line;
         previous_deposits = deposits(kind);
     }
+    let min = [
+        f64::from(min_um[0]) / 1_000.0,
+        f64::from(min_um[1]) / 1_000.0,
+        f64::from(min_um[2]) / 1_000.0,
+    ];
+    let max = [
+        f64::from(max_um[0]) / 1_000.0,
+        f64::from(max_um[1]) / 1_000.0,
+        f64::from(max_um[2]) / 1_000.0,
+    ];
     let mut trailing = [0];
     if reader
         .read(&mut trailing)
@@ -717,12 +857,52 @@ pub fn validate_replay_reader(
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
+    fn make_record(
+        position_mm: [f64; 3],
+        e_mm: f64,
+        feed_mm_min: f64,
+        line: u32,
+        tool: u16,
+        index: usize,
+        kind: u8,
+        layer: u32,
+        height_nm: i32,
+    ) -> [u8; REPLAY_RECORD_BYTES] {
+        let associated = matches!(kind, 1..=5 | 8..=10 | 13 | 15);
+        ReplayRecord {
+            position_um: [
+                (position_mm[0] * 1_000.0).round() as i32,
+                (position_mm[1] * 1_000.0).round() as i32,
+                (position_mm[2] * 1_000.0).round() as i32,
+            ],
+            e_e8: (e_mm * REPLAY_E_TICKS_PER_MM as f64).round() as i64,
+            feed_dmm: (feed_mm_min * 10.0).round() as u32,
+            line,
+            tool,
+            kind,
+            flags: u8::from(index != 0 && kind != 14) | if associated { 2 } else { 0 },
+            width_nm: if associated { 450_000 } else { 0 },
+            phys_z_lo_delta_nm: if associated { -height_nm } else { 0 },
+            phys_z_hi_delta_nm: 0,
+            owner: u32::MAX,
+            layer,
+        }
+        .encode()
+    }
+
     fn encoded() -> (Vec<u8>, ReplayDisplayDescriptor) {
         let mut bytes = vec![0; REPLAY_HEADER_BYTES];
         bytes[..4].copy_from_slice(b"SPLR");
         bytes[4..6].copy_from_slice(&(REPLAY_SCHEMA_VERSION as u16).to_le_bytes());
         bytes[6..8].copy_from_slice(&96u16.to_le_bytes());
-        for (offset, value) in [(8, 4u32), (12, 80), (16, 2), (20, 2), (24, 1)] {
+        for (offset, value) in [
+            (8, 4u32),
+            (12, REPLAY_RECORD_BYTES as u32),
+            (16, 2),
+            (20, 2),
+            (24, 1),
+        ] {
             bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
         for axis in 0..3 {
@@ -738,14 +918,17 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            for value in position {
-                bytes.extend_from_slice(&value.to_le_bytes());
-            }
-            bytes.extend_from_slice(&e.to_le_bytes());
-            bytes.extend_from_slice(&600.0f64.to_le_bytes());
-            bytes.extend_from_slice(&(index as u32 + 5).to_le_bytes());
-            bytes.extend_from_slice(&0u16.to_le_bytes());
-            append_association(&mut bytes, index, kind, position[2]);
+            bytes.extend_from_slice(&make_record(
+                position,
+                e,
+                600.0,
+                index as u32 + 5,
+                0,
+                index,
+                kind,
+                0,
+                200_000,
+            ));
         }
         let hash = SourceHash::from_bytes(&bytes);
         let mut descriptor = ReplayDisplayDescriptor {
@@ -787,7 +970,7 @@ mod tests {
             let travels = records.len() as u32 - depositions;
             for (offset, value) in [
                 (8, records.len() as u32),
-                (12, 80),
+                (12, REPLAY_RECORD_BYTES as u32),
                 (16, depositions),
                 (20, travels),
                 (24, 1),
@@ -798,14 +981,9 @@ mod tests {
                 bytes[56 + axis * 8..64 + axis * 8].copy_from_slice(&1.0f64.to_le_bytes());
             }
             for (index, (position, e, kind, line)) in records.iter().enumerate() {
-                for value in position {
-                    bytes.extend_from_slice(&value.to_le_bytes());
-                }
-                bytes.extend_from_slice(&e.to_le_bytes());
-                bytes.extend_from_slice(&600.0f64.to_le_bytes());
-                bytes.extend_from_slice(&line.to_le_bytes());
-                bytes.extend_from_slice(&0u16.to_le_bytes());
-                append_association(&mut bytes, index, *kind, position[2]);
+                bytes.extend_from_slice(&make_record(
+                    *position, *e, 600.0, *line, 0, index, *kind, 0, 200_000,
+                ));
             }
             let (_, mut descriptor) = encoded();
             descriptor.info.event_count = records.len() as u32;
@@ -822,22 +1000,6 @@ mod tests {
         assert!(build(&[start, ([1.0; 3], 1.0, 1, 6), ([1.0, 0.0, 1.0], 2.0, 1, 5)]).is_err());
         assert!(build(&[start, ([1.0; 3], 1.0, 1, 6), ([0.0; 3], 1.0, 0, 6)]).is_err());
         assert!(build(&[([0.0; 3], 0.0, 0, 6), ([1.0; 3], 1.0, 1, 6)]).is_err());
-    }
-    fn append_association(bytes: &mut Vec<u8>, index: usize, kind: u8, z: f64) {
-        append_association_on(bytes, index, kind, z, 0);
-    }
-    fn append_association_on(bytes: &mut Vec<u8>, index: usize, kind: u8, z: f64, layer: u32) {
-        let associated = matches!(kind, 1..=5 | 8..=10 | 13);
-        bytes.extend_from_slice(&[kind, u8::from(index != 0) | if associated { 2 } else { 0 }]);
-        for value in if associated {
-            [0.45, z - 0.2, z]
-        } else {
-            [0.0; 3]
-        } {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
-        bytes.extend_from_slice(&layer.to_le_bytes());
     }
     #[test]
     fn fixed_dual_epochs_break_frames_and_keep_waste_explicit() {
@@ -861,29 +1023,19 @@ mod tests {
             ([3.0, 1.0, 3.0], 1.5, 6, 1),
         ];
         for (index, (position, e, kind, tool)) in events.into_iter().enumerate() {
-            for coordinate in position {
-                bytes.extend_from_slice(&f64::to_le_bytes(coordinate));
-            }
-            bytes.extend_from_slice(&f64::to_le_bytes(e));
-            let feed = if kind == 14 { 0.0f64 } else { 600.0f64 };
-            bytes.extend_from_slice(&feed.to_le_bytes());
-            bytes.extend_from_slice(&(index as u32 + 1).to_le_bytes());
+            let feed = if kind == 14 { 0.0 } else { 600.0 };
             let layer = if kind == 6 { REPLAY_LIFECYCLE_LAYER } else { 0 };
-            bytes.extend_from_slice(&(tool as u16).to_le_bytes());
-            let associated = matches!(kind, 1 | 2 | 15);
-            bytes.extend_from_slice(&[
+            bytes.extend_from_slice(&make_record(
+                position,
+                e,
+                feed,
+                index as u32 + 1,
+                tool,
+                index,
                 kind,
-                u8::from(index != 0 && kind != 14) | if associated { 2 } else { 0 },
-            ]);
-            for value in if associated {
-                [0.45, position[2] - 0.2, position[2]]
-            } else {
-                [0.0; 3]
-            } {
-                bytes.extend_from_slice(&value.to_le_bytes());
-            }
-            bytes.extend_from_slice(&u32::MAX.to_le_bytes());
-            bytes.extend_from_slice(&layer.to_le_bytes());
+                layer,
+                200_000,
+            ));
         }
         for (offset, value) in [(8, 15u32), (16, 4), (20, 5), (28, 2), (88, 2), (92, 2)] {
             bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -904,17 +1056,17 @@ mod tests {
         rebind(&bytes, &mut descriptor);
         validate_replay_display(&bytes, &descriptor).unwrap();
         for (record, offset, value) in [
-            (0, 47, 1u32),
-            (1, 44, 1),
-            (2, 72, 0),
-            (7, 44, 0),
-            (7, 47, 1),
-            (9, 46, 1),
-            (12, 46, 0),
+            (0, REPLAY_FLAGS_OFFSET, 1u32),
+            (1, REPLAY_TOOL_OFFSET, 1),
+            (2, REPLAY_OWNER_OFFSET, 0),
+            (7, REPLAY_TOOL_OFFSET, 0),
+            (7, REPLAY_FLAGS_OFFSET, 1),
+            (9, REPLAY_KIND_OFFSET, 1),
+            (12, REPLAY_KIND_OFFSET, 0),
         ] {
             let mut bad = bytes.clone();
             let start = REPLAY_HEADER_BYTES + record * REPLAY_RECORD_BYTES + offset;
-            if offset >= 72 {
+            if offset == REPLAY_OWNER_OFFSET {
                 bad[start..start + 4].copy_from_slice(&value.to_le_bytes());
             } else {
                 bad[start] = value as u8;
@@ -927,7 +1079,7 @@ mod tests {
             );
         }
         let mut old = bytes.clone();
-        old[4..6].copy_from_slice(&5u16.to_le_bytes());
+        old[4..6].copy_from_slice(&7u16.to_le_bytes());
         rebind(&old, &mut descriptor);
         assert!(validate_replay_display(&old, &descriptor).is_err());
     }
@@ -947,27 +1099,17 @@ mod tests {
                 if kind == 1 {
                     e += 1.0;
                 }
-                for value in position {
-                    bytes.extend_from_slice(&value.to_le_bytes());
-                }
-                bytes.extend_from_slice(&e.to_le_bytes());
-                bytes.extend_from_slice(&600.0f64.to_le_bytes());
-                bytes.extend_from_slice(&(index as u32 + 1).to_le_bytes());
-                bytes.extend_from_slice(&0u16.to_le_bytes());
-                let associated = kind == 1;
-                bytes.extend_from_slice(&[
+                bytes.extend_from_slice(&make_record(
+                    position,
+                    e,
+                    600.0,
+                    index as u32 + 1,
+                    0,
+                    index,
                     kind,
-                    u8::from(index != 0) | if associated { 2 } else { 0 },
-                ]);
-                for value in if associated {
-                    [0.45, z - height, z]
-                } else {
-                    [0.0; 3]
-                } {
-                    bytes.extend_from_slice(&value.to_le_bytes());
-                }
-                bytes.extend_from_slice(&u32::MAX.to_le_bytes());
-                bytes.extend_from_slice(&layer.to_le_bytes());
+                    layer,
+                    10_000,
+                ));
             }
         }
         let top = f64::from(LAYERS) * height;
@@ -1007,21 +1149,21 @@ mod tests {
     fn nominal_associations_require_deposition_and_bounded_finite_dimensions() {
         let (bytes, descriptor) = encoded();
         for (record, offset, value) in [
-            (0, 48, 1.0f64),
-            (1, 48, 0.0),
-            (1, 56, f64::NEG_INFINITY),
-            (1, 64, 42.0),
+            (0, 32usize, 1_000_000u32.to_le_bytes()),
+            (1, 32, 0u32.to_le_bytes()),
+            (1, 36, 0i32.to_le_bytes()),
+            (1, 40, 501i32.to_le_bytes()),
         ] {
             let mut bad = bytes.clone();
             let start = REPLAY_HEADER_BYTES + record * REPLAY_RECORD_BYTES + offset;
-            bad[start..start + 8].copy_from_slice(&value.to_le_bytes());
+            bad[start..start + 4].copy_from_slice(&value);
             let mut rebound = descriptor.clone();
             rebind(&bad, &mut rebound);
             assert!(validate_replay_display(&bad, &rebound).is_err());
         }
         for (record, owner) in [(0, 0), (1, MAX_PROCESS_REGIONS as u32)] {
             let mut bad = bytes.clone();
-            let start = REPLAY_HEADER_BYTES + record * REPLAY_RECORD_BYTES + 72;
+            let start = REPLAY_HEADER_BYTES + record * REPLAY_RECORD_BYTES + REPLAY_OWNER_OFFSET;
             bad[start..start + 4].copy_from_slice(&owner.to_le_bytes());
             let mut rebound = descriptor.clone();
             rebind(&bad, &mut rebound);
@@ -1053,14 +1195,17 @@ mod tests {
             ([1.0, 0.0, 2.0], 3.0, 6, REPLAY_LIFECYCLE_LAYER),
         ];
         for (index, (position, e, kind, layer)) in records.into_iter().enumerate() {
-            for coordinate in position {
-                bytes.extend_from_slice(&coordinate.to_le_bytes());
-            }
-            bytes.extend_from_slice(&e.to_le_bytes());
-            bytes.extend_from_slice(&600.0f64.to_le_bytes());
-            bytes.extend_from_slice(&(index as u32 + 1).to_le_bytes());
-            bytes.extend_from_slice(&0u16.to_le_bytes());
-            append_association_on(&mut bytes, index, kind, position[2], layer);
+            bytes.extend_from_slice(&make_record(
+                position,
+                e,
+                600.0,
+                index as u32 + 1,
+                0,
+                index,
+                kind,
+                layer,
+                200_000,
+            ));
         }
         for (offset, value) in [(8, 10u32), (28, 4), (88, 2)] {
             bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -1073,16 +1218,29 @@ mod tests {
         descriptor.resource.size_bytes = bytes.len().to_string();
         rebind(&bytes, &mut descriptor);
         validate_replay_display(&bytes, &descriptor).unwrap();
-        for (offset, value) in [(256 + 47, 0u8), (256 + 76, 1), (256 + 46, 12)] {
+        let rec2 = REPLAY_HEADER_BYTES + 2 * REPLAY_RECORD_BYTES;
+        let rec4 = REPLAY_HEADER_BYTES + 4 * REPLAY_RECORD_BYTES;
+        for (offset, value) in [
+            (rec2 + REPLAY_FLAGS_OFFSET, 0u8),
+            (rec2 + REPLAY_LAYER_OFFSET, 1),
+            (rec2 + REPLAY_KIND_OFFSET, 12),
+        ] {
             let mut bad = bytes.clone();
             bad[offset] = value;
             let mut rebound = descriptor.clone();
             rebind(&bad, &mut rebound);
             assert!(validate_replay_display(&bad, &rebound).is_err());
         }
-        for (offset, value) in [(256, 0.1f64), (416 + 24, 1.1)] {
+        {
             let mut bad = bytes.clone();
-            bad[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            bad[rec2..rec2 + 4].copy_from_slice(&100i32.to_le_bytes());
+            let mut rebound = descriptor.clone();
+            rebind(&bad, &mut rebound);
+            assert!(validate_replay_display(&bad, &rebound).is_err());
+        }
+        {
+            let mut bad = bytes.clone();
+            bad[rec4 + 12..rec4 + 20].copy_from_slice(&(110_000_000i64).to_le_bytes());
             let mut rebound = descriptor.clone();
             rebind(&bad, &mut rebound);
             assert!(validate_replay_display(&bad, &rebound).is_err());
@@ -1091,21 +1249,22 @@ mod tests {
     #[test]
     fn stationary_process_roles_and_exact_recovery_are_checked() {
         let (mut bytes, mut descriptor) = encoded();
-        let mut events = Vec::with_capacity(bytes.len() + 160);
-        events.extend_from_slice(&bytes[..176]);
-        for (e, kind, line) in [(-0.8f64, 11u8, 6u32), (0.0, 12, 7)] {
-            let mut record = bytes[96..176].to_vec();
-            record[24..32].copy_from_slice(&e.to_le_bytes());
-            record[40..44].copy_from_slice(&line.to_le_bytes());
-            record[46] = kind;
-            record[47] = 1;
+        let rec0_end = REPLAY_HEADER_BYTES + REPLAY_RECORD_BYTES;
+        let mut events = Vec::with_capacity(bytes.len() + 2 * REPLAY_RECORD_BYTES);
+        events.extend_from_slice(&bytes[..rec0_end]);
+        for (e_e8, kind, line) in [(-80_000_000i64, 11u8, 6u32), (0, 12, 7)] {
+            let mut record = bytes[REPLAY_HEADER_BYTES..rec0_end].to_vec();
+            record[12..20].copy_from_slice(&e_e8.to_le_bytes());
+            record[REPLAY_LINE_OFFSET..REPLAY_LINE_OFFSET + 4].copy_from_slice(&line.to_le_bytes());
+            record[REPLAY_KIND_OFFSET] = kind;
+            record[REPLAY_FLAGS_OFFSET] = 1;
             events.extend_from_slice(&record);
         }
-        for record in bytes[176..].as_chunks_mut::<80>().0 {
-            let line = u32_at(record, 40) + 2;
-            record[40..44].copy_from_slice(&line.to_le_bytes());
+        for record in bytes[rec0_end..].as_chunks_mut::<REPLAY_RECORD_BYTES>().0 {
+            let line = u32_at(record, REPLAY_LINE_OFFSET) + 2;
+            record[REPLAY_LINE_OFFSET..REPLAY_LINE_OFFSET + 4].copy_from_slice(&line.to_le_bytes());
         }
-        events.extend_from_slice(&bytes[176..]);
+        events.extend_from_slice(&bytes[rec0_end..]);
         events[8..12].copy_from_slice(&6u32.to_le_bytes());
         events[88..92].copy_from_slice(&2u32.to_le_bytes());
         descriptor.info.event_count = 6;
@@ -1113,16 +1272,26 @@ mod tests {
         descriptor.resource.size_bytes = events.len().to_string();
         rebind(&events, &mut descriptor);
         validate_replay_display(&events, &descriptor).unwrap();
-        for (offset, value) in [(176, 0.1f64), (176 + 24, 0.0), (256 + 24, 0.1)] {
+        let rec1 = REPLAY_HEADER_BYTES + REPLAY_RECORD_BYTES;
+        let rec2 = REPLAY_HEADER_BYTES + 2 * REPLAY_RECORD_BYTES;
+        let rec3 = REPLAY_HEADER_BYTES + 3 * REPLAY_RECORD_BYTES;
+        {
             let mut corrupted = events.clone();
-            corrupted[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            corrupted[rec1..rec1 + 4].copy_from_slice(&100i32.to_le_bytes());
+            let mut rebound = descriptor.clone();
+            rebind(&corrupted, &mut rebound);
+            assert!(validate_replay_display(&corrupted, &rebound).is_err());
+        }
+        for (offset, e_e8) in [(rec1 + 12, 0i64), (rec2 + 12, 10_000_000i64)] {
+            let mut corrupted = events.clone();
+            corrupted[offset..offset + 8].copy_from_slice(&e_e8.to_le_bytes());
             let mut rebound = descriptor.clone();
             rebind(&corrupted, &mut rebound);
             assert!(validate_replay_display(&corrupted, &rebound).is_err());
         }
         for kind in [8, 9, 10, 13] {
             let mut role = events.clone();
-            role[336 + 46] = kind;
+            role[rec3 + REPLAY_KIND_OFFSET] = kind;
             let mut rebound = descriptor.clone();
             rebind(&role, &mut rebound);
             validate_replay_display(&role, &rebound).unwrap();
@@ -1132,15 +1301,18 @@ mod tests {
     fn packed_admission_checks_semantics_even_with_rehashed_corruption() {
         let (bytes, descriptor) = encoded();
         validate_replay_display(&bytes, &descriptor).unwrap();
+        let r0 = REPLAY_HEADER_BYTES;
+        let r1 = REPLAY_HEADER_BYTES + REPLAY_RECORD_BYTES;
+        let r2 = REPLAY_HEADER_BYTES + 2 * REPLAY_RECORD_BYTES;
         for (offset, value) in [
             (28, 1),
             (80, 1),
-            (96 + 47, 1),
-            (96 + 80 + 47, 0),
-            (96 + 46, 1),
-            (96 + 2 * 80 + 46, 3),
-            (96 + 2 * 80 + 76, 1),
-            (96 + 80 + 46, 14),
+            (r0 + REPLAY_FLAGS_OFFSET, 1),
+            (r1 + REPLAY_FLAGS_OFFSET, 0),
+            (r0 + REPLAY_KIND_OFFSET, 1),
+            (r2 + REPLAY_KIND_OFFSET, 3),
+            (r2 + REPLAY_LAYER_OFFSET, 1),
+            (r1 + REPLAY_KIND_OFFSET, 14),
         ] {
             let mut corrupted = bytes.clone();
             corrupted[offset] = value;
@@ -1151,30 +1323,35 @@ mod tests {
                 "offset {offset}"
             );
         }
-        for (offset, value) in [
-            (96, f64::NAN),
-            (96 + 32, 0.0),
-            (96 + 2 * 80 + 24, 1.5),
-            (96 + 80 + 24, 0.0),
-        ] {
+        // Zero feed on travel record 0.
+        {
             let mut corrupted = bytes.clone();
-            corrupted[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            corrupted[r0 + 20..r0 + 24].copy_from_slice(&0u32.to_le_bytes());
             let mut rebound = descriptor.clone();
             rebind(&corrupted, &mut rebound);
-            assert!(
-                validate_replay_display(&corrupted, &rebound).is_err(),
-                "offset {offset}"
-            );
+            assert!(validate_replay_display(&corrupted, &rebound).is_err());
         }
-        let mut old = bytes.clone();
-        old[4..6].copy_from_slice(&3u16.to_le_bytes());
-        let mut old_descriptor = descriptor.clone();
-        rebind(&old, &mut old_descriptor);
-        assert!(validate_replay_display(&old, &old_descriptor).is_err());
-        old_descriptor.info.schema_version = 3;
-        assert!(old_descriptor.validate().is_err());
+        // Extrusion change on travel (r2) and zero extrusion on deposition (r1).
+        for (offset, e_e8) in [(r2 + 12, 150_000_000i64), (r1 + 12, 0i64)] {
+            let mut corrupted = bytes.clone();
+            corrupted[offset..offset + 8].copy_from_slice(&e_e8.to_le_bytes());
+            let mut rebound = descriptor.clone();
+            rebind(&corrupted, &mut rebound);
+            assert!(validate_replay_display(&corrupted, &rebound).is_err());
+        }
+        // Old schema versions (including SPLR v7) are refused.
+        for old_rev in [3u16, 7u16] {
+            let mut old = bytes.clone();
+            old[4..6].copy_from_slice(&old_rev.to_le_bytes());
+            let mut old_descriptor = descriptor.clone();
+            rebind(&old, &mut old_descriptor);
+            assert!(validate_replay_display(&old, &old_descriptor).is_err());
+            old_descriptor.info.schema_version = u32::from(old_rev);
+            assert!(old_descriptor.validate().is_err());
+        }
         let mut corrupted = bytes.clone();
-        corrupted[96 + 80 + 40..96 + 80 + 44].copy_from_slice(&5u32.to_le_bytes());
+        corrupted[r1 + REPLAY_LINE_OFFSET..r1 + REPLAY_LINE_OFFSET + 4]
+            .copy_from_slice(&5u32.to_le_bytes());
         let mut rebound = descriptor.clone();
         rebind(&corrupted, &mut rebound);
         assert!(validate_replay_display(&corrupted, &rebound).is_err());
