@@ -143,6 +143,7 @@ fn cpu_matches_scalar_oracles_and_tiled_tails() {
     assert_eq!(status.default_device, status.fea_device);
     assert_masks();
     assert_edt_and_sweep();
+    assert_scanline_and_winding();
     let cancel = AtomicBool::new(true);
     assert_eq!(
         row_crossings(&vec![[0.0, 1.0]; 128], &[0.0; 64], &cancel),
@@ -297,6 +298,7 @@ fn session_child() {
     if case == "vulkan" || case == "software-vulkan" {
         assert_masks();
         assert_edt_and_sweep();
+        assert_scanline_and_winding();
     }
 }
 
@@ -439,7 +441,7 @@ fn assert_edt_and_sweep() {
                 s ^= s << 13;
                 s ^= s >> 7;
                 s ^= s << 17;
-                if s % 17 == 0 {
+                if s.is_multiple_of(17) {
                     out[r * wpr + c / 64] |= 1u64 << (c % 64);
                 }
             }
@@ -579,6 +581,242 @@ fn assert_edt_and_sweep() {
             );
         }
     }
+}
+
+fn ref_interp_x_nm(ax: i32, ay: i32, bx: i32, by: i32, row_y: i32) -> i32 {
+    let (sx, sy, ex, ey) = if ay <= by {
+        (
+            i128::from(ax),
+            i128::from(ay),
+            i128::from(bx),
+            i128::from(by),
+        )
+    } else {
+        (
+            i128::from(bx),
+            i128::from(by),
+            i128::from(ax),
+            i128::from(ay),
+        )
+    };
+    let dy = ey - sy;
+    let t = i128::from(row_y) - sy;
+    let dx = ex - sx;
+    let abs_dx = dx.abs();
+    let num = t * abs_dx;
+    let mut quot = num / dy;
+    let rem = num % dy;
+    let two_rem = rem * 2;
+    if two_rem > dy || (two_rem == dy && (quot & 1) != 0) {
+        quot += 1;
+    }
+    let res = if dx < 0 { sx - quot } else { sx + quot };
+    i32::try_from(res).expect("exact scanline intersection fits i32")
+}
+
+fn ref_winding(edges: &[[i32; 4]], query: [i32; 2]) -> i32 {
+    let (qx, qy) = (i128::from(query[0]), i128::from(query[1]));
+    let mut w = 0i32;
+    for &[ax, ay, bx, by] in edges {
+        let (ax, ay, bx, by) = (
+            i128::from(ax),
+            i128::from(ay),
+            i128::from(bx),
+            i128::from(by),
+        );
+        if ay <= qy && qy < by {
+            let cross = (bx - ax) * (qy - ay) - (by - ay) * (qx - ax);
+            if cross > 0 {
+                w += 1;
+            }
+        } else if by <= qy && qy < ay {
+            let cross = (bx - ax) * (qy - ay) - (by - ay) * (qx - ax);
+            if cross < 0 {
+                w -= 1;
+            }
+        }
+    }
+    w
+}
+
+fn assert_scanline_and_winding() {
+    let cancel = AtomicBool::new(false);
+    let m = MAX_SCANLINE_COORD_NM;
+    // Extreme-range edges testing full 2^30 span, exact ties (odd/even quot),
+    // positive/negative slopes, reversed endpoints, horizontal & vertical edges.
+    let extreme_edges: Vec<[i32; 4]> = vec![
+        [-m, -m, m, m],
+        [m, -m, -m, m],
+        [0, 0, 1, 2], // t=1 -> exact 0.5 -> round-to-even = 0
+        [0, 0, 3, 2], // t=1 -> exact 1.5 -> round-to-even = 2
+        [3, 0, 0, 2], // negative slope, t=1 -> 3 - 2 = 1
+        [1, 0, 0, 2], // negative slope, t=1 -> 1 - 0 = 1
+        [-m, -m, m, -m + 3],
+        [m, m - 5, -m, m],
+        [100, 100, 500, 100], // horizontal (never crosses)
+        [250, -500, 250, 500],
+        [250, 500, 250, -500],
+    ];
+    let extreme_rows: Vec<i32> = vec![
+        -m,
+        -m + 1,
+        -m + 2,
+        -500,
+        -1,
+        0,
+        1,
+        2,
+        100,
+        499,
+        500,
+        m - 4,
+        m - 1,
+        m,
+    ];
+    let got = scanline_crossings_nm(&extreme_edges, &extreme_rows, &cancel).unwrap();
+    assert_eq!(got.rows(), extreme_rows.len());
+    for (r, &qy) in extreme_rows.iter().enumerate() {
+        let mut expected = Vec::new();
+        for &[ax, ay, bx, by] in &extreme_edges {
+            if (ay <= qy && qy < by) || (by <= qy && qy < ay) {
+                expected.push(ref_interp_x_nm(ax, ay, bx, by, qy));
+            }
+        }
+        assert_eq!(
+            got.row(r).unwrap(),
+            expected.as_slice(),
+            "extreme row {r} (y={qy})"
+        );
+    }
+
+    // Randomized closed polygons + multi-group batch (including empty groups).
+    let mut seed = 0x51a7_9c3e_b4d2_108fu64;
+    let mut next_i32 = |bound: i32| -> i32 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let span = (i64::from(bound) * 2 + 1) as u64;
+        ((seed % span) as i64 - i64::from(bound)) as i32
+    };
+
+    let mut group_edges: Vec<Vec<[i32; 4]>> = Vec::new();
+    let mut group_rows: Vec<Vec<i32>> = Vec::new();
+    let mut group_queries: Vec<Vec<[i32; 2]>> = Vec::new();
+
+    // Group 0: empty edges, non-empty rows/queries.
+    group_edges.push(Vec::new());
+    group_rows.push(vec![0, 10, 20]);
+    group_queries.push(vec![[0, 0], [5, 5]]);
+
+    // Group 1: CCW square with CW hole.
+    group_edges.push(vec![
+        [0, 0, 10_000, 0],
+        [10_000, 0, 10_000, 10_000],
+        [10_000, 10_000, 0, 10_000],
+        [0, 10_000, 0, 0],
+        [3_000, 3_000, 3_000, 7_000],
+        [3_000, 7_000, 7_000, 7_000],
+        [7_000, 7_000, 7_000, 3_000],
+        [7_000, 3_000, 3_000, 3_000],
+    ]);
+    group_rows.push(vec![-1, 0, 2_999, 3_000, 5_000, 7_000, 9_999, 10_000]);
+    group_queries.push(vec![
+        [-1, 5_000],
+        [0, 5_000],
+        [1_500, 5_000],
+        [3_000, 5_000],
+        [5_000, 5_000],
+        [7_000, 5_000],
+        [8_500, 5_000],
+        [10_000, 5_000],
+    ]);
+
+    // Group 2: non-empty edges, empty rows/queries.
+    group_edges.push(vec![[0, 0, 100, 100]]);
+    group_rows.push(Vec::new());
+    group_queries.push(Vec::new());
+
+    // Groups 3..7: random large-range polygons (up to ±10^9 nm = ±1 m).
+    for (edge_n, query_n, bound) in [
+        (32usize, 64usize, 100_000i32),
+        (128, 129, 50_000_000),
+        (257, 255, m),
+    ] {
+        let mut ring = Vec::with_capacity(edge_n);
+        for _ in 0..edge_n {
+            ring.push([next_i32(bound), next_i32(bound)]);
+        }
+        let mut edges = Vec::with_capacity(edge_n);
+        for i in 0..edge_n {
+            let a = ring[i];
+            let b = ring[(i + 1) % edge_n];
+            edges.push([a[0], a[1], b[0], b[1]]);
+        }
+        let rows: Vec<i32> = (0..query_n).map(|_| next_i32(bound)).collect();
+        let queries: Vec<[i32; 2]> = (0..query_n)
+            .map(|_| [next_i32(bound), next_i32(bound)])
+            .collect();
+        group_edges.push(edges);
+        group_rows.push(rows);
+        group_queries.push(queries);
+    }
+
+    let scan_inputs: Vec<(&[[i32; 4]], &[i32])> = group_edges
+        .iter()
+        .zip(&group_rows)
+        .map(|(e, r)| (e.as_slice(), r.as_slice()))
+        .collect();
+    let scan_results = scanline_crossings_nm_groups(&scan_inputs, &cancel).unwrap();
+    assert_eq!(scan_results.len(), scan_inputs.len());
+    for (g, ((edges, rows), got)) in scan_inputs.iter().zip(&scan_results).enumerate() {
+        assert_eq!(got.rows(), rows.len());
+        for (r, &qy) in rows.iter().enumerate() {
+            let mut expected = Vec::new();
+            for &[ax, ay, bx, by] in *edges {
+                if (ay <= qy && qy < by) || (by <= qy && qy < ay) {
+                    expected.push(ref_interp_x_nm(ax, ay, bx, by, qy));
+                }
+            }
+            assert_eq!(
+                got.row(r).unwrap(),
+                expected.as_slice(),
+                "scanline mismatch group={g} row={r}"
+            );
+        }
+    }
+
+    let wind_inputs: Vec<WindingGroup<'_>> = group_edges
+        .iter()
+        .zip(&group_queries)
+        .map(|(e, q)| (e.as_slice(), q.as_slice()))
+        .collect();
+    let wind_results = winding_numbers_nm_groups(&wind_inputs, &cancel).unwrap();
+    assert_eq!(wind_results.len(), wind_inputs.len());
+    for (g, ((edges, queries), got)) in wind_inputs.iter().zip(&wind_results).enumerate() {
+        assert_eq!(got.len(), queries.len());
+        for (i, &q) in queries.iter().enumerate() {
+            let expected = ref_winding(edges, q);
+            assert_eq!(
+                got[i], expected,
+                "winding mismatch group={g} query={i} ({q:?})"
+            );
+        }
+    }
+
+    // Verify Group 1 (square with hole) exact winding semantics.
+    assert_eq!(wind_results[1], vec![0, 1, 1, 0, 0, 1, 1, 0]);
+
+    // Verify out-of-range coordinate rejection & cancellation.
+    assert_eq!(
+        scanline_crossings_nm(&[[m + 1, 0, 0, 10]], &[5], &cancel),
+        Err(ComputeError::InvalidInput(
+            "integer scanline/winding coordinate outside [-2^30, 2^30]"
+        ))
+    );
+    assert_eq!(
+        winding_numbers_nm(&[[0, 0, 10, 10]], &[[0, 5]], &AtomicBool::new(true)),
+        Err(ComputeError::Cancelled)
+    );
 }
 
 #[test]

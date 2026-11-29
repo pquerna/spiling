@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: OSL-3.0
 
 use super::*;
-use spiling_compute::MaskRows;
+use spiling_compute::{MAX_SCANLINE_COORD_NM, MaskRows, ScanlineCrossings};
+use spiling_contracts::units::Nm;
 
 pub(super) struct PreparedHatch {
     edges: Vec<[[f64; 2]; 2]>,
@@ -59,6 +60,77 @@ impl PreparedHatch {
 
     pub(super) fn ranges(&self) -> &[[f64; 2]] {
         &self.ranges
+    }
+
+    /// Encode edges into `1 nm` `i32` coordinates for the integer-native
+    /// CubeCL scanline kernel, returning `None` if any coordinate exceeds the
+    /// `±2^30 nm` (`±1,073.7 m`) safe kernel range.
+    pub(super) fn try_edges_nm(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<[i32; 4]>>, ManufacturingError> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.edges.len())
+            .map_err(|_| resource("compute hatch integer edge allocation refused"))?;
+        for (i, &[start, end]) in self.edges.iter().enumerate() {
+            if i % 1_024 == 0 {
+                check_cancel(cancel)?;
+            }
+            let Some(ax) = mm_to_scanline_nm(start[0]) else {
+                return Ok(None);
+            };
+            let Some(ay) = mm_to_scanline_nm(start[1]) else {
+                return Ok(None);
+            };
+            let Some(bx) = mm_to_scanline_nm(end[0]) else {
+                return Ok(None);
+            };
+            let Some(by) = mm_to_scanline_nm(end[1]) else {
+                return Ok(None);
+            };
+            out.push([ax, ay, bx, by]);
+        }
+        Ok(Some(out))
+    }
+
+    pub(super) fn try_rows_nm(
+        coordinates: &[f64],
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<i32>>, ManufacturingError> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(coordinates.len())
+            .map_err(|_| resource("compute hatch integer row allocation refused"))?;
+        for (i, &c) in coordinates.iter().enumerate() {
+            if i % 1_024 == 0 {
+                check_cancel(cancel)?;
+            }
+            let Some(y) = mm_to_scanline_nm(c) else {
+                return Ok(None);
+            };
+            out.push(y);
+        }
+        Ok(Some(out))
+    }
+
+    pub(super) fn intersections_from_scanline(
+        crossings: &ScanlineCrossings,
+        row: usize,
+        hits: &mut Vec<f64>,
+    ) -> Result<(), ManufacturingError> {
+        let xs = crossings
+            .row(row)
+            .ok_or_else(|| unsupported("compute scanline crossings missing requested row"))?;
+        hits.reserve(xs.len());
+        for &x_nm in xs {
+            hits.push(Nm(i64::from(x_nm)).to_mm());
+        }
+        hits.sort_unstable_by(f64::total_cmp);
+        if !hits.len().is_multiple_of(2) {
+            return Err(unsupported(
+                "rectilinear hatch clipping has odd boundary parity",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn mask(
@@ -120,6 +192,14 @@ impl PreparedHatch {
         }
         Ok(())
     }
+}
+
+fn mm_to_scanline_nm(mm: f64) -> Option<i32> {
+    let nm = Nm::from_mm(mm).ok()?;
+    let v = i32::try_from(nm.0).ok()?;
+    ((-MAX_SCANLINE_COORD_NM)..=MAX_SCANLINE_COORD_NM)
+        .contains(&v)
+        .then_some(v)
 }
 
 #[cfg(test)]

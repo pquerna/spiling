@@ -1230,6 +1230,246 @@ pub(crate) fn execute_down_sweep_chunk(
     })
 }
 
+const MAX_SCANLINE_BATCH_ROWS: usize = 1 << 18;
+const MAX_SCANLINE_BATCH_EDGES: usize = 1 << 20;
+
+pub(crate) fn execute_scanline_crossings_nm(
+    groups: &[(&[[i32; 4]], &[i32])],
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::ScanlineCrossings>, ComputeError> {
+    check_cancel(cancel)?;
+    let mut results = Vec::new();
+    results
+        .try_reserve_exact(groups.len())
+        .map_err(|_| ComputeError::Allocation)?;
+    let mut active = Vec::new();
+    for (idx, &(edges, row_ys)) in groups.iter().enumerate() {
+        results.push(crate::ScanlineCrossings::empty(row_ys.len())?);
+        if !edges.is_empty() && !row_ys.is_empty() {
+            active.push(idx);
+        }
+    }
+    if active.is_empty() {
+        return Ok(results);
+    }
+
+    let mut pos = 0usize;
+    while pos < active.len() {
+        check_cancel(cancel)?;
+        let mut batch = Vec::new();
+        let mut batch_rows = 0usize;
+        let mut batch_edges = 0usize;
+        while pos < active.len() {
+            let idx = active[pos];
+            let (edges, row_ys) = groups[idx];
+            if !batch.is_empty()
+                && (batch_rows.saturating_add(row_ys.len()) > MAX_SCANLINE_BATCH_ROWS
+                    || batch_edges.saturating_add(edges.len()) > MAX_SCANLINE_BATCH_EDGES)
+            {
+                break;
+            }
+            batch.push(idx);
+            batch_rows += row_ys.len();
+            batch_edges += edges.len();
+            pos += 1;
+        }
+
+        let mut flat_edges = Vec::new();
+        flat_edges
+            .try_reserve_exact(
+                batch_edges
+                    .checked_mul(4)
+                    .ok_or(ComputeError::InvalidInput("scanline edge count overflows"))?,
+            )
+            .map_err(|_| ComputeError::Allocation)?;
+        let mut flat_rows = Vec::new();
+        flat_rows
+            .try_reserve_exact(batch_rows)
+            .map_err(|_| ComputeError::Allocation)?;
+        let mut row_starts = Vec::new();
+        row_starts
+            .try_reserve_exact(batch.len() + 1)
+            .map_err(|_| ComputeError::Allocation)?;
+        let mut edge_meta = Vec::new();
+        edge_meta
+            .try_reserve_exact(batch.len() * 2)
+            .map_err(|_| ComputeError::Allocation)?;
+
+        row_starts.push(0u32);
+        let mut edge_cursor = 0usize;
+        for &idx in &batch {
+            let (edges, row_ys) = groups[idx];
+            let e_start = u32::try_from(edge_cursor)
+                .map_err(|_| ComputeError::InvalidInput("scanline edges exceed u32"))?;
+            let e_count = u32::try_from(edges.len())
+                .map_err(|_| ComputeError::InvalidInput("scanline group edges exceed u32"))?;
+            edge_meta.push(e_start);
+            edge_meta.push(e_count);
+            for e in edges {
+                flat_edges.extend_from_slice(e);
+            }
+            edge_cursor += edges.len();
+            flat_rows.extend_from_slice(row_ys);
+            let r_end = u32::try_from(flat_rows.len())
+                .map_err(|_| ComputeError::InvalidInput("scanline rows exceed u32"))?;
+            row_starts.push(r_end);
+        }
+
+        let (global_offsets, global_x) = execute_exclusive(cancel, |client, cpu| {
+            crate::scanline::scanline_crossings_dispatch(
+                client,
+                cpu,
+                &flat_edges,
+                &flat_rows,
+                &row_starts,
+                &edge_meta,
+            )
+        })?;
+
+        for (local_g, &idx) in batch.iter().enumerate() {
+            let r_start = row_starts[local_g] as usize;
+            let r_end = row_starts[local_g + 1] as usize;
+            let x_start = global_offsets[r_start] as usize;
+            let x_end = global_offsets[r_end] as usize;
+            let base = global_offsets[r_start];
+            let mut local_offsets = Vec::new();
+            local_offsets
+                .try_reserve_exact((r_end - r_start) + 1)
+                .map_err(|_| ComputeError::Allocation)?;
+            local_offsets.extend(
+                global_offsets[r_start..=r_end]
+                    .iter()
+                    .map(|&off| off - base),
+            );
+            let mut local_x = Vec::new();
+            local_x
+                .try_reserve_exact(x_end - x_start)
+                .map_err(|_| ComputeError::Allocation)?;
+            local_x.extend_from_slice(&global_x[x_start..x_end]);
+            results[idx] = crate::ScanlineCrossings {
+                row_offsets: local_offsets,
+                x_nm: local_x,
+            };
+        }
+    }
+    Ok(results)
+}
+
+pub(crate) fn execute_winding_numbers_nm(
+    groups: &[crate::WindingGroup<'_>],
+    cancel: &AtomicBool,
+) -> Result<Vec<Vec<i32>>, ComputeError> {
+    check_cancel(cancel)?;
+    let mut results = Vec::new();
+    results
+        .try_reserve_exact(groups.len())
+        .map_err(|_| ComputeError::Allocation)?;
+    let mut active = Vec::new();
+    for (idx, &(edges, queries)) in groups.iter().enumerate() {
+        let mut zeros = Vec::new();
+        zeros
+            .try_reserve_exact(queries.len())
+            .map_err(|_| ComputeError::Allocation)?;
+        zeros.resize(queries.len(), 0);
+        results.push(zeros);
+        if !edges.is_empty() && !queries.is_empty() {
+            active.push(idx);
+        }
+    }
+    if active.is_empty() {
+        return Ok(results);
+    }
+
+    let mut pos = 0usize;
+    while pos < active.len() {
+        check_cancel(cancel)?;
+        let mut batch = Vec::new();
+        let mut batch_queries = 0usize;
+        let mut batch_edges = 0usize;
+        while pos < active.len() {
+            let idx = active[pos];
+            let (edges, queries) = groups[idx];
+            if !batch.is_empty()
+                && (batch_queries.saturating_add(queries.len()) > MAX_SCANLINE_BATCH_ROWS
+                    || batch_edges.saturating_add(edges.len()) > MAX_SCANLINE_BATCH_EDGES)
+            {
+                break;
+            }
+            batch.push(idx);
+            batch_queries += queries.len();
+            batch_edges += edges.len();
+            pos += 1;
+        }
+
+        let mut flat_edges = Vec::new();
+        flat_edges
+            .try_reserve_exact(
+                batch_edges
+                    .checked_mul(4)
+                    .ok_or(ComputeError::InvalidInput("winding edge count overflows"))?,
+            )
+            .map_err(|_| ComputeError::Allocation)?;
+        let mut flat_queries = Vec::new();
+        flat_queries
+            .try_reserve_exact(
+                batch_queries
+                    .checked_mul(2)
+                    .ok_or(ComputeError::InvalidInput("winding query count overflows"))?,
+            )
+            .map_err(|_| ComputeError::Allocation)?;
+        let mut query_starts = Vec::new();
+        query_starts
+            .try_reserve_exact(batch.len() + 1)
+            .map_err(|_| ComputeError::Allocation)?;
+        let mut edge_meta = Vec::new();
+        edge_meta
+            .try_reserve_exact(batch.len() * 2)
+            .map_err(|_| ComputeError::Allocation)?;
+
+        query_starts.push(0u32);
+        let mut edge_cursor = 0usize;
+        let mut query_cursor = 0usize;
+        for &idx in &batch {
+            let (edges, queries) = groups[idx];
+            let e_start = u32::try_from(edge_cursor)
+                .map_err(|_| ComputeError::InvalidInput("winding edges exceed u32"))?;
+            let e_count = u32::try_from(edges.len())
+                .map_err(|_| ComputeError::InvalidInput("winding group edges exceed u32"))?;
+            edge_meta.push(e_start);
+            edge_meta.push(e_count);
+            for e in edges {
+                flat_edges.extend_from_slice(e);
+            }
+            edge_cursor += edges.len();
+            for q in queries {
+                flat_queries.extend_from_slice(q);
+            }
+            query_cursor += queries.len();
+            let q_end = u32::try_from(query_cursor)
+                .map_err(|_| ComputeError::InvalidInput("winding queries exceed u32"))?;
+            query_starts.push(q_end);
+        }
+
+        let flat_out = execute_exclusive(cancel, |client, cpu| {
+            crate::scanline::winding_numbers_dispatch(
+                client,
+                cpu,
+                &flat_edges,
+                &flat_queries,
+                &query_starts,
+                &edge_meta,
+            )
+        })?;
+
+        for (local_g, &idx) in batch.iter().enumerate() {
+            let q_start = query_starts[local_g] as usize;
+            let q_end = query_starts[local_g + 1] as usize;
+            results[idx].copy_from_slice(&flat_out[q_start..q_end]);
+        }
+    }
+    Ok(results)
+}
+
 fn encode_values<const FIELDS: usize>(
     values: &[[f64; FIELDS]],
     padded_columns: usize,

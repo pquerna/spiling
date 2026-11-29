@@ -8,8 +8,10 @@ pub mod capsule_cases;
 mod edt;
 mod kernels;
 mod runtime;
+mod scanline;
 
 pub use edt::MAX_EDT_DIM;
+pub use scanline::{MAX_SCANLINE_COORD_NM, ScanlineCrossings};
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -557,6 +559,94 @@ pub fn capsule_rows_reference(capsule: [i64; 5], row: u32, cell: i64, columns: i
         (Some(&first), Some(&last)) => [first as i32, last as i32],
         _ => [-1, -2],
     }
+}
+
+/// Exact `1 nm` integer scanline crossings for a single `(edges, row_ys)` group.
+///
+/// Each edge is `[ax, ay, bx, by]` in `1 nm` ticks within
+/// `[-MAX_SCANLINE_COORD_NM, MAX_SCANLINE_COORD_NM]`. Crossing test uses the
+/// half-open vertical rule `(ay <= q && q < by) || (by <= q && q < ay)` and
+/// returns compact CSR `x_nm` rounded half-to-even using portable pure-`u32`
+/// 2-limb arithmetic (bit-identical across CPU and Vulkan backends).
+pub fn scanline_crossings_nm(
+    edges: &[[i32; 4]],
+    row_ys: &[i32],
+    cancel: &AtomicBool,
+) -> Result<ScanlineCrossings, ComputeError> {
+    let mut results = scanline_crossings_nm_groups(&[(edges, row_ys)], cancel)?;
+    match (results.pop(), results.is_empty()) {
+        (Some(crossings), true) => Ok(crossings),
+        _ => Err(ComputeError::Execution(
+            "scanline round returned the wrong group count".into(),
+        )),
+    }
+}
+
+/// Grouped `scanline_crossings_nm` executing many independent `(edges, row_ys)`
+/// groups in shared two-pass CubeCL launches.
+pub fn scanline_crossings_nm_groups(
+    groups: &[(&[[i32; 4]], &[i32])],
+    cancel: &AtomicBool,
+) -> Result<Vec<ScanlineCrossings>, ComputeError> {
+    check_cancel(cancel)?;
+    for &(edges, row_ys) in groups {
+        validate_scanline_coords(edges.iter().flatten().chain(row_ys.iter()), cancel)?;
+    }
+    runtime::execute_scanline_crossings_nm(groups, cancel)
+}
+
+/// Exact `1 nm` integer winding numbers for a single `(edges, queries)` group.
+///
+/// Uses exact portable pure-`u32` 2-limb cross products with the half-open
+/// vertical crossing rule (bit-identical across CPU and Vulkan backends).
+pub fn winding_numbers_nm(
+    edges: &[[i32; 4]],
+    queries: &[[i32; 2]],
+    cancel: &AtomicBool,
+) -> Result<Vec<i32>, ComputeError> {
+    let mut results = winding_numbers_nm_groups(&[(edges, queries)], cancel)?;
+    match (results.pop(), results.is_empty()) {
+        (Some(windings), true) => Ok(windings),
+        _ => Err(ComputeError::Execution(
+            "winding round returned the wrong group count".into(),
+        )),
+    }
+}
+
+/// One `(edges, queries)` group for [`winding_numbers_nm_groups`].
+pub type WindingGroup<'a> = (&'a [[i32; 4]], &'a [[i32; 2]]);
+
+/// Grouped `winding_numbers_nm` executing many independent `(edges, queries)`
+/// groups in shared CubeCL launches.
+pub fn winding_numbers_nm_groups(
+    groups: &[WindingGroup<'_>],
+    cancel: &AtomicBool,
+) -> Result<Vec<Vec<i32>>, ComputeError> {
+    check_cancel(cancel)?;
+    for &(edges, queries) in groups {
+        validate_scanline_coords(
+            edges.iter().flatten().chain(queries.iter().flatten()),
+            cancel,
+        )?;
+    }
+    runtime::execute_winding_numbers_nm(groups, cancel)
+}
+
+fn validate_scanline_coords<'value>(
+    values: impl Iterator<Item = &'value i32>,
+    cancel: &AtomicBool,
+) -> Result<(), ComputeError> {
+    for (index, &value) in values.enumerate() {
+        if index % 1_024 == 0 {
+            check_cancel(cancel)?;
+        }
+        if !(-MAX_SCANLINE_COORD_NM..=MAX_SCANLINE_COORD_NM).contains(&value) {
+            return Err(ComputeError::InvalidInput(
+                "integer scanline/winding coordinate outside [-2^30, 2^30]",
+            ));
+        }
+    }
+    check_cancel(cancel)
 }
 
 fn validate_finite<'value>(

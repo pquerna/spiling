@@ -766,7 +766,11 @@ impl<'a> HatchBatch<'a> {
         Ok(())
     }
 
-    /// Mask every planned row in one request, then emit each job in order.
+    /// Clip every planned row in batched CubeCL requests, then emit each job in order.
+    /// Non-mandatory rows within `±2^30 nm` use the compact integer-native
+    /// `scanline_crossings_nm_groups` operator (no dense `rows × edges` mask or
+    /// host FP64 interpolation); mandatory skins keep exact `f64` row phase for
+    /// independent skin-command verification.
     /// Returns whether every ordinary (unframed) regional polygon emitted at
     /// least one row path.
     pub(super) fn run(
@@ -776,9 +780,18 @@ impl<'a> HatchBatch<'a> {
         cancel: &AtomicBool,
     ) -> Result<bool, ManufacturingError> {
         let mut ordinary_complete = !self.ordinary_regional_incomplete;
-        let mut coordinates = Vec::new();
-        for job in &self.jobs {
-            if let HatchWork::Rows { rows, .. } = &job.work {
+        enum RowDispatch {
+            IntNm(usize),
+            Mask(usize),
+        }
+        let mut dispatches = Vec::new();
+        let mut int_edges: Vec<Vec<[i32; 4]>> = Vec::new();
+        let mut int_rows: Vec<Vec<i32>> = Vec::new();
+        let mut mask_coordinates: Vec<Vec<f64>> = Vec::new();
+        let mut mask_job_indices: Vec<usize> = Vec::new();
+
+        for (job_idx, job) in self.jobs.iter().enumerate() {
+            if let HatchWork::Rows { rows, prepared, .. } = &job.work {
                 check_cancel(cancel)?;
                 let mut row_coordinates = Vec::new();
                 row_coordinates
@@ -786,26 +799,64 @@ impl<'a> HatchBatch<'a> {
                     .map_err(|_| resource("hatch batch row allocation refused"))?;
                 row_coordinates
                     .extend((0..rows.count).map(|row| rows.start + row as f64 * rows.spacing));
-                coordinates.push(row_coordinates);
+
+                let exact_f64_required =
+                    matches!(job.owner, Some(DepositionOwner::MandatorySkin { .. }));
+                let int_pair = if exact_f64_required {
+                    None
+                } else if let (Some(edges_nm), Some(rows_nm)) = (
+                    prepared.try_edges_nm(cancel)?,
+                    hatch::PreparedHatch::try_rows_nm(&row_coordinates, cancel)?,
+                ) {
+                    Some((edges_nm, rows_nm))
+                } else {
+                    None
+                };
+
+                if let Some((edges_nm, rows_nm)) = int_pair {
+                    let slot = int_edges.len();
+                    int_edges.push(edges_nm);
+                    int_rows.push(rows_nm);
+                    dispatches.push(RowDispatch::IntNm(slot));
+                } else {
+                    let slot = mask_coordinates.len();
+                    mask_coordinates.push(row_coordinates);
+                    mask_job_indices.push(job_idx);
+                    dispatches.push(RowDispatch::Mask(slot));
+                }
             }
         }
-        let queries: Vec<(&[[f64; 2]], &[f64])> = self
-            .jobs
-            .iter()
-            .filter_map(|job| match &job.work {
-                HatchWork::Rows { prepared, .. } => Some(prepared.ranges()),
-                _ => None,
-            })
-            .zip(&coordinates)
-            .map(|(ranges, rows)| (ranges, rows.as_slice()))
-            .collect();
-        let mut masks = if queries.is_empty() {
+
+        let int_crossings = if int_edges.is_empty() {
             Vec::new()
         } else {
+            let int_queries: Vec<(&[[i32; 4]], &[i32])> = int_edges
+                .iter()
+                .zip(&int_rows)
+                .map(|(e, r)| (e.as_slice(), r.as_slice()))
+                .collect();
+            spiling_compute::scanline_crossings_nm_groups(&int_queries, cancel)
+                .map_err(crate::compute_error)?
+        };
+        drop(int_edges);
+
+        let masks = if mask_job_indices.is_empty() {
+            Vec::new()
+        } else {
+            let queries: Vec<(&[[f64; 2]], &[f64])> = mask_job_indices
+                .iter()
+                .zip(&mask_coordinates)
+                .map(|(&job_idx, rows)| match &self.jobs[job_idx].work {
+                    HatchWork::Rows { prepared, .. } => (prepared.ranges(), rows.as_slice()),
+                    _ => unreachable!("mask job index points to HatchWork::Rows"),
+                })
+                .collect();
             spiling_compute::row_crossings_groups(&queries, cancel).map_err(crate::compute_error)?
-        }
-        .into_iter();
-        drop(queries);
+        };
+        drop(mask_coordinates);
+        drop(mask_job_indices);
+
+        let mut dispatch_iter = dispatches.into_iter();
         for job in self.jobs {
             let begin = paths.len();
             match job.work {
@@ -814,14 +865,35 @@ impl<'a> HatchBatch<'a> {
                     rows,
                     layer,
                     prepared,
-                } => {
-                    let mask = masks
-                        .next()
-                        .ok_or_else(|| unsupported("hatch batch mask missing"))?;
-                    emit_rows(
-                        &prepared, &mask, kind, &rows, &layer, paths, segments, cancel,
-                    )?;
-                }
+                } => match dispatch_iter
+                    .next()
+                    .ok_or_else(|| unsupported("hatch batch dispatch missing"))?
+                {
+                    RowDispatch::IntNm(slot) => {
+                        emit_rows_nm(
+                            &int_crossings[slot],
+                            &int_rows[slot],
+                            kind,
+                            &rows,
+                            &layer,
+                            paths,
+                            segments,
+                            cancel,
+                        )?;
+                    }
+                    RowDispatch::Mask(slot) => {
+                        emit_rows(
+                            &prepared,
+                            &masks[slot],
+                            kind,
+                            &rows,
+                            &layer,
+                            paths,
+                            segments,
+                            cancel,
+                        )?;
+                    }
+                },
                 HatchWork::Rooms {
                     fill,
                     fraction,
@@ -1169,6 +1241,45 @@ impl RecoveryMasks {
     pub(super) fn take(&mut self, slot: usize) -> Option<RecoveryHatch> {
         self.slots.get_mut(slot)?.take()
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Compact integer crossings and hatch policy are explicit inputs"
+)]
+fn emit_rows_nm(
+    crossings: &spiling_compute::ScanlineCrossings,
+    row_ys_nm: &[i32],
+    kind: DepositionKind,
+    rows: &HatchRows,
+    layer: &HatchLayer<'_>,
+    paths: &mut Vec<DepositionPath>,
+    segments: &mut usize,
+    cancel: &AtomicBool,
+) -> Result<bool, ManufacturingError> {
+    check_cancel(cancel)?;
+    if rows.count > crate::working_set::units().saturating_sub(*segments) {
+        return Err(resource("rectilinear hatch row limit exceeded"));
+    }
+    let mut hits = Vec::new();
+    let mut had_clips = false;
+    for (row, &y_nm) in row_ys_nm.iter().enumerate() {
+        check_cancel(cancel)?;
+        hits.clear();
+        hatch::PreparedHatch::intersections_from_scanline(crossings, row, &mut hits)?;
+        had_clips |= !hits.is_empty();
+        let coordinate = spiling_contracts::units::Nm(i64::from(y_nm)).to_mm();
+        append_hatch_row(
+            &hits,
+            coordinate,
+            kind,
+            layer,
+            row % 2 == 1,
+            paths,
+            segments,
+        )?;
+    }
+    Ok(had_clips)
 }
 
 /// Emit every row of one polygon's hatch from its crossing mask; whether any
@@ -1916,9 +2027,9 @@ fn ordinary_quarter_hatch_preserves_each_polygon_cadence_and_authored_origins() 
         assert_eq!(original_rows.len(), expected_count);
         assert_eq!(shifted_rows.len(), expected_count);
         for (index, (&original, &shifted)) in original_rows.iter().zip(&shifted_rows).enumerate() {
-            assert!((shifted - original - 0.25 * pitch).abs() < 1e-10);
+            assert!((shifted - original - 0.25 * pitch).abs() <= 1.1e-6);
             if index > 0 {
-                assert!((shifted - shifted_rows[index - 1] - pitch).abs() < 1e-10);
+                assert!((shifted - shifted_rows[index - 1] - pitch).abs() <= 1.1e-6);
             }
             let mut nonempty = 0;
             for path in quarter.iter().filter(|path| {

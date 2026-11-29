@@ -114,12 +114,40 @@ pub(super) fn hatch(
         }
 
         let prepared = hatch::PreparedHatch::for_polygon(&rotated, HatchAxis::X, cancel)?;
-        let mask = prepared.mask_coordinates(&coords, cancel)?;
         let mut hits = Vec::new();
+        let int_crossings = if let (Some(edges_nm), Some(rows_nm)) = (
+            prepared.try_edges_nm(cancel)?,
+            hatch::PreparedHatch::try_rows_nm(&coords, cancel)?,
+        ) {
+            Some((
+                spiling_compute::scanline_crossings_nm(&edges_nm, &rows_nm, cancel)
+                    .map_err(crate::compute_error)?,
+                rows_nm,
+            ))
+        } else {
+            None
+        };
+        let mask = if int_crossings.is_none() {
+            Some(prepared.mask_coordinates(&coords, cancel)?)
+        } else {
+            None
+        };
         for (row_idx, &v) in coords.iter().enumerate() {
             check_cancel(cancel)?;
             hits.clear();
-            prepared.intersections(&mask, row_idx, v, &mut hits, cancel)?;
+            let v_eff = if let Some((ref crossings, ref rows_nm)) = int_crossings {
+                hatch::PreparedHatch::intersections_from_scanline(crossings, row_idx, &mut hits)?;
+                spiling_contracts::units::Nm(i64::from(rows_nm[row_idx])).to_mm()
+            } else {
+                prepared.intersections(
+                    mask.as_ref().expect("fallback mask built"),
+                    row_idx,
+                    v,
+                    &mut hits,
+                    cancel,
+                )?;
+                v
+            };
             let reverse = row_idx % 2 == 1;
             let pairs = hits.as_chunks::<2>().0;
             let emit_pair = |u0: f64,
@@ -131,8 +159,8 @@ pub(super) fn hatch(
                     return Ok(());
                 }
                 let (ua, ub) = if reverse { (u1, u0) } else { (u0, u1) };
-                let a = [ua * t[0] + v * n[0], ua * t[1] + v * n[1], layer.z];
-                let b = [ub * t[0] + v * n[0], ub * t[1] + v * n[1], layer.z];
+                let a = [ua * t[0] + v_eff * n[0], ua * t[1] + v_eff * n[1], layer.z];
+                let b = [ub * t[0] + v_eff * n[0], ub * t[1] + v_eff * n[1], layer.z];
                 if !a.iter().chain(b.iter()).all(|c| c.is_finite()) {
                     return Err(unsupported("cross-hatch emitted non-finite endpoint"));
                 }
