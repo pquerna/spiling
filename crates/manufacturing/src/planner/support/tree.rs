@@ -572,14 +572,27 @@ impl Forest {
             let (p, room) = match safe {
                 Some(p) => (p, guide.reach(l, p)),
                 None => {
-                    // Escape toward the deepest reach; a lost branch keeps
-                    // descending while a tip still fits beside the part.
-                    let p = candidates
-                        .iter()
-                        .copied()
-                        .max_by(|a, b| guide.reach(l, *a).total_cmp(&guide.reach(l, *b)))
-                        .unwrap_or(node.p);
-                    (p, guide.free(l, p))
+                    // Escape toward a nearby bed corridor if one exists; otherwise
+                    // (purely model-shadowed pocket/ledge), merge cleanly toward
+                    // neighboring branches while descending to a model-resting foot.
+                    let has_bed_escape = candidates.iter().any(|&c| guide.reach(l, c) > 0.0);
+                    if has_bed_escape {
+                        let p = candidates
+                            .iter()
+                            .copied()
+                            .max_by(|a, b| guide.reach(l, *a).total_cmp(&guide.reach(l, *b)))
+                            .unwrap_or(node.p);
+                        (p, guide.free(l, p))
+                    } else if let Some(p) = closest(
+                        &mut candidates
+                            .iter()
+                            .copied()
+                            .filter(|&c| guide.free(l, c) >= params.tip),
+                    ) {
+                        (p, guide.free(l, p))
+                    } else {
+                        (node.p, guide.free(l, node.p))
+                    }
                 }
             };
             if room < params.tip {

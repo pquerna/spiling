@@ -303,6 +303,7 @@ fn emit_body(
                     layer,
                     z_mm,
                     height_mm,
+                    absorbing_volume_mm3,
                 } => {
                     let (job, ams) = bambu_ams.ok_or_else(|| {
                         error(
@@ -320,6 +321,7 @@ fn emit_body(
                         layer,
                         z_mm,
                         height_mm,
+                        absorbing_volume_mm3,
                         travel_feed,
                         &mut tower_state,
                     )?;

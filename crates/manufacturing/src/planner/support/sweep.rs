@@ -36,6 +36,7 @@ pub(super) struct Sweep<'a> {
     pub protected: &'a OwnedMaterial,
     pub nominal: &'a [NominalScope],
     pub gap: f64,
+    pub source_z_allowance_mm: f64,
     pub requested: f64,
     pub interface_thickness: f64,
     pub retained: usize,
@@ -978,6 +979,7 @@ impl Sweep<'_> {
                     potential.push(running.clone());
                 }
             }
+            let bleed = contact_bleed(self.gap, self.source_z_allowance_mm);
             let source = SpanSource {
                 sections: self.sections,
                 schedule: self.schedule,
@@ -995,6 +997,7 @@ impl Sweep<'_> {
                     hi,
                     &mut window,
                     &slabs,
+                    bleed,
                     cell_bounds,
                     distance,
                     cancel,
@@ -1042,8 +1045,7 @@ impl Sweep<'_> {
                             window.iter().filter(|(span, _)| spans.contains(span))
                         {
                             for (piece_idx, piece) in pieces.iter().enumerate() {
-                                if piece.scope[0] <= slab[1]
-                                    && piece.scope[1] >= slab[0]
+                                if piece_meets_slab(piece.scope, slab, bleed)
                                     && rects_meet(piece.reach, reach)
                                 {
                                     key.push((*span_idx, piece_idx));
@@ -1112,7 +1114,9 @@ impl Sweep<'_> {
                         layers[l].z_mm > TREE_MIN_HEIGHT_MM
                             && channels[0].seeds[l].as_ref().is_some_and(|seed| {
                                 seed.any_cell(|c, r| {
-                                    guide.reach(l, cells.centre(c, r)) >= params.tip
+                                    let p = cells.centre(c, r);
+                                    guide.reach(l, p) >= params.tip
+                                        || (guide.shadowed(l, p) && guide.free(l, p) >= params.tip)
                                 })
                             })
                     });
@@ -1310,7 +1314,9 @@ impl Sweep<'_> {
                                 // Only cells whose branches reach the bed leave the
                                 // column: the rest still lands on the part.
                                 let component = raster.select(&component, |c, r| {
-                                    guide.reach(l, cells.centre(c, r)) >= params.tip
+                                    let p = cells.centre(c, r);
+                                    guide.reach(l, p) >= params.tip
+                                        || (guide.shadowed(l, p) && guide.free(l, p) >= params.tip)
                                 })?;
                                 if component.is_empty() {
                                     continue;
@@ -1460,8 +1466,7 @@ impl Sweep<'_> {
                                 for (k, piece) in pieces.iter().enumerate() {
                                     // Only pieces whose clearance reaches the slice
                                     // can remove a cell of it.
-                                    if piece.scope[0] <= slab[1]
-                                        && piece.scope[1] >= slab[0]
+                                    if piece_meets_slab(piece.scope, slab, bleed)
                                         && slice.meets_rect(&cells, piece.reach)
                                     {
                                         reserve_owned(&mut key, 1, self.owned_bytes)?;
@@ -1703,7 +1708,7 @@ impl Sweep<'_> {
                     part_bands[c].clear();
                     continue;
                 }
-                if channel.tops.contains(&l) {
+                if self.gap > 0.0 && channel.tops.contains(&l) {
                     column.subtract(&self.touching_sheet(l, &column, &raster, distance, cancel)?);
                     if column.is_empty() {
                         continue;
@@ -2033,6 +2038,7 @@ impl Sweep<'_> {
         hi: usize,
         window: &mut Window,
         slabs: &[[f64; 2]],
+        bleed: f64,
         cell_bounds: [[f64; 2]; 2],
         distance: f64,
         cancel: &AtomicBool,
@@ -2068,12 +2074,21 @@ impl Sweep<'_> {
                         .min(slabs.len());
                     for piece in &mut pieces {
                         let below = slabs.get(from..to).map_or(0, |run| {
-                            run.partition_point(|slab| slab[0] <= piece.scope[1])
+                            run.partition_point(|slab| {
+                                if bleed > 0.0 {
+                                    slab[0] + bleed < piece.scope[1]
+                                } else {
+                                    slab[0] <= piece.scope[1]
+                                }
+                            })
                         });
-                        piece.first = below
-                            .checked_sub(1)
-                            .map(|at| from + at)
-                            .filter(|&l| slabs[l][1] >= piece.scope[0]);
+                        piece.first = below.checked_sub(1).map(|at| from + at).filter(|&l| {
+                            if bleed > 0.0 {
+                                slabs[l][1] > piece.scope[0] + bleed
+                            } else {
+                                slabs[l][1] >= piece.scope[0]
+                            }
+                        });
                     }
                     Ok(pieces)
                 })
@@ -2235,6 +2250,7 @@ pub(super) struct Exclusions<'a> {
     pub distance: f64,
     pub requested: f64,
     pub gap: f64,
+    pub source_z_allowance_mm: f64,
     /// Live units and bytes span loading is admitted against.
     pub retained: usize,
     pub owned_bytes: usize,
@@ -2292,10 +2308,12 @@ impl Exclusions<'_> {
                 self.schedule[section.start as usize].lower_z,
                 self.schedule[(section.end - 1) as usize].z,
             ];
-            let top_sheet = span == here + 1 && self.tops.get(l).is_some_and(|&top| top);
+            let bleed = contact_bleed(self.gap, self.source_z_allowance_mm);
+            let top_sheet =
+                self.gap > 0.0 && span == here + 1 && self.tops.get(l).is_some_and(|&top| top);
             let applies = |height: Option<[f64; 2]>| {
                 piece_scope(height, interval)
-                    .is_some_and(|scope| scope[0] <= slab[1] && scope[1] >= slab[0])
+                    .is_some_and(|scope| piece_meets_slab(scope, slab, bleed))
                     || (top_sheet && sheet(height))
             };
             let Ok(at) = spans.binary_search_by_key(&span, |cached| cached.span) else {
@@ -2650,6 +2668,22 @@ fn span_pieces(
     Ok(pieces)
 }
 
+fn contact_bleed(gap: f64, source_z_allowance_mm: f64) -> f64 {
+    if gap < 0.0 {
+        (-gap) + source_z_allowance_mm.max(0.0).next_up()
+    } else {
+        0.0
+    }
+}
+
+fn piece_meets_slab(scope: [f64; 2], slab: [f64; 2], bleed: f64) -> bool {
+    if bleed > 0.0 {
+        scope[0] + bleed < slab[1] && scope[1] > slab[0] + bleed
+    } else {
+        scope[0] <= slab[1] && scope[1] >= slab[0]
+    }
+}
+
 /// The closed full-bead slab of a layer's beads. A road's height is its
 /// physical extent `z − lower_z`, which can differ from the layer's recorded
 /// height in the last bit; the slab encloses both, so every road on the
@@ -2692,14 +2726,17 @@ fn prefers_tree(
     l: usize,
 ) -> Result<bool, ManufacturingError> {
     let cells = &raster.frame;
-    let (mut over, mut reaching, mut total) = (0usize, 0usize, 0usize);
+    let (mut over, mut reaching, mut shadowed_free, mut total) = (0usize, 0usize, 0usize, 0usize);
     component.for_each_cell(|c, r| {
         let p = cells.centre(c, r);
         total += 1;
-        over += usize::from(guide.shadowed(l, p));
+        let is_shadowed = guide.shadowed(l, p);
+        over += usize::from(is_shadowed);
         reaching += usize::from(guide.reach(l, p) >= params.tip);
+        shadowed_free += usize::from(is_shadowed && guide.free(l, p) >= params.tip);
     });
-    if total == 0 || 10 * reaching < 7 * total {
+    let _ = over;
+    if total == 0 || (10 * reaching < 7 * total && 10 * shadowed_free < 7 * total) {
         return Ok(false);
     }
     let inner = raster.erode(component, cells.cell())?.count();

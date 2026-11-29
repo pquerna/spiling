@@ -1740,6 +1740,7 @@ pub(super) fn realize(
             protected: &protected,
             nominal: &nominal,
             gap: selection_gap_mm,
+            source_z_allowance_mm,
             requested: xy_clearance_mm,
             interface_thickness: interface_thickness_mm,
             retained,
@@ -1837,6 +1838,7 @@ pub(super) fn realize(
                 distance: frame.distance,
                 requested: xy_clearance_mm,
                 gap: selection_gap_mm,
+                source_z_allowance_mm,
             };
             let built: Vec<Result<Option<_>, ManufacturingError>> = match grid_frame {
                 None => Vec::new(),

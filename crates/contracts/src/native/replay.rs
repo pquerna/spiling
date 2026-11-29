@@ -377,6 +377,8 @@ mod tests {
                     prime_volume_mm3: 20.0,
                     print_speed_mm_s: 100.0,
                 }),
+                flush_into_infill: false,
+                flush_into_support: false,
             }),
         };
         let wire_ams = super::super::manufacturing::delivery_to_rpc(ams_package.clone());

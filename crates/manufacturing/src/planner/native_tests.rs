@@ -6018,3 +6018,122 @@ fn cross_hatch_lightning_and_uniform_outer_sheen_verify_independently() {
         "tapered frustum with 6s minimum_layer_time_s must engage uniform outer sheen cap"
     );
 }
+
+#[test]
+fn zero_gap_dissimilar_ams_flush_into_infill_and_model_resting_trees_verify_independently() {
+    let cancel = AtomicBool::new(false);
+    let catalog = spiling_contracts::hardware::builtin_catalog().unwrap();
+    let setup = catalog.find_setup("bambulab.x1c.04").unwrap();
+    let hw = Arc::new(catalog.stock_capture(setup).unwrap());
+
+    // 1. Dissimilar PLA body + PETG interface on Bambu X1C automatically selects
+    //    z_gap_mm == 0.0 and enables flush_into_infill + flush_into_support.
+    let req = crate::DefaultIntentRequest {
+        material: crate::DefaultMaterialChoice::Generic {
+            polymer_family: "PLA".into(),
+        },
+        quality: crate::QualityPreset::Standard,
+        priority: PrintPriority::Balanced,
+        supports: crate::SupportChoice::Automatic,
+        support_interface_material: Some(crate::DefaultMaterialChoice::Generic {
+            polymer_family: "PETG".into(),
+        }),
+    };
+    let ams_intent = crate::create_requested_intent(hw.clone(), &req, |_| unreachable!()).unwrap();
+    let SupportPolicy::Breakaway { z_gap_mm, .. } = ams_intent.recipe.supports else {
+        panic!("expected breakaway support policy");
+    };
+    assert_eq!(
+        z_gap_mm, 0.0,
+        "dissimilar PLA/PETG AMS interface must default to zero Z gap"
+    );
+    let JobWorkflow::CompleteMarlin { job } = &ams_intent.printer.workflow else {
+        panic!("expected CompleteMarlin workflow");
+    };
+    let ams = job.bambu_ams().expect("expected Bambu AMS");
+    assert!(ams.has_dissimilar_support_interface());
+    assert!(ams.flush_into_infill);
+    assert!(ams.flush_into_support);
+
+    // 2. Same-material breakaway with z_gap_mm == 0.0 must be refused (no invented success).
+    let same_req = crate::DefaultIntentRequest {
+        support_interface_material: None,
+        ..req.clone()
+    };
+    let mut same_intent =
+        crate::create_requested_intent(hw, &same_req, |_| unreachable!()).unwrap();
+    if let SupportPolicy::Breakaway { z_gap_mm, .. } = &mut same_intent.recipe.supports {
+        *z_gap_mm = 0.0;
+    }
+    assert!(
+        same_intent.validate().is_err(),
+        "same-material breakaway support with z_gap_mm == 0.0 must be refused"
+    );
+
+    // 3. Compile & independently verify on a real cantilever overhang at z = 8.0 mm
+    //    with zero-gap dissimilar AMS release + flush-into-infill/support + trees!
+    let scene = NativeScene::new(
+        BOX,
+        &[translated(100.0, 100.0, 0.0), translated(110.0, 100.0, 8.0)],
+    );
+    let bundle = compile(scene.input(&ams_intent), &cancel).unwrap();
+    let report = crate::verify_bundle(&bundle, &cancel).unwrap();
+    assert!(
+        report.verified,
+        "zero-gap dissimilar AMS + support must verify independently"
+    );
+    let iface_top = bundle
+        .bundle
+        .plan
+        .layers
+        .iter()
+        .filter(|l| {
+            l.paths
+                .iter()
+                .any(|p| p.kind == DepositionKind::SupportInterface)
+        })
+        .map(|l| l.z_mm)
+        .fold(0.0_f64, f64::max);
+    assert!(
+        (iface_top - 8.0).abs() <= 1e-6,
+        "zero-gap dissimilar interface must touch z = 8.0 mm underside directly, got {iface_top}"
+    );
+    let ams_summary = report.ams.as_ref().expect("AMS summary must be reported");
+    assert!(
+        ams_summary.change_count >= 2,
+        "expected AMS switches for PETG interface layers, got {}",
+        ams_summary.change_count
+    );
+
+    // 4. Compare chute flush length with flush_into_infill/support ON vs OFF:
+    //    turning flush_into_infill/support off must produce >= chute flush filament.
+    let mut no_flush_intent = ams_intent.clone();
+    if let JobWorkflow::CompleteMarlin { job } = &mut no_flush_intent.printer.workflow
+        && let Some(DeliveryPackage::BambuGcode3mf {
+            ams: Some(ams_cfg), ..
+        }) = &mut job.delivery
+    {
+        ams_cfg.flush_into_infill = false;
+        ams_cfg.flush_into_support = false;
+    }
+    let no_flush_bundle = compile(scene.input(&no_flush_intent), &cancel).unwrap();
+    let no_flush_report = crate::verify_bundle(&no_flush_bundle, &cancel).unwrap();
+    assert!(no_flush_report.verified);
+    let flush_with: f64 = ams_summary
+        .slots
+        .iter()
+        .map(|s| s.flush_filament_length_mm)
+        .sum();
+    let flush_without: f64 = no_flush_report
+        .ams
+        .as_ref()
+        .unwrap()
+        .slots
+        .iter()
+        .map(|s| s.flush_filament_length_mm)
+        .sum();
+    assert!(
+        flush_with <= flush_without + 1e-6,
+        "flush-into-infill/support ({flush_with:.2} mm) must not exceed full chute flush ({flush_without:.2} mm)"
+    );
+}

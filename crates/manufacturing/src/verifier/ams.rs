@@ -116,6 +116,7 @@ enum Pending {
         to: u8,
         layer: u32,
         z_mm: f64,
+        required_flush_vol_mm3: f64,
         phase: SwitchPhase,
     },
     Tower(TowerState),
@@ -281,6 +282,8 @@ impl<'a> AmsVerifier<'a> {
         to: u8,
         layer: u32,
         z_mm: f64,
+        plan_layer: &PrintLayer,
+        path_index: usize,
     ) -> Result<(), ManufacturingError> {
         if self.pending() {
             return Err(failed(
@@ -290,11 +293,14 @@ impl<'a> AmsVerifier<'a> {
         if from != self.active_slot || from == to || usize::from(to) >= self.ams.slots.len() {
             return Err(failed("invalid AMS slot transition"));
         }
+        let absorbing = self.ams.absorbing_volume_mm3(plan_layer, path_index, to);
+        let required_flush_vol_mm3 = self.ams.effective_flush_volume_mm3(from, to, absorbing);
         self.pending = Pending::Switch {
             from,
             to,
             layer,
             z_mm: project_xyz6_coordinate_mm(z_mm)?,
+            required_flush_vol_mm3,
             phase: SwitchPhase::PreBarrier,
         };
         Ok(())
@@ -354,9 +360,11 @@ impl<'a> AmsVerifier<'a> {
                 to,
                 layer,
                 z_mm,
+                required_flush_vol_mm3,
                 phase,
             } => {
-                let (from, to, layer, z_mm) = (*from, *to, *layer, *z_mm);
+                let (from, to, layer, z_mm, flush_vol) =
+                    (*from, *to, *layer, *z_mm, *required_flush_vol_mm3);
                 let incoming = &self.ams.slots[usize::from(to)];
                 let flush_temp = self.ams.flush_temperature_c(from, to);
                 let target_temp = if layer == 0 {
@@ -364,7 +372,6 @@ impl<'a> AmsVerifier<'a> {
                 } else {
                     incoming.nozzle_temperature_c
                 };
-                let flush_vol = self.ams.flush_volume_mm3(from, to);
                 let max_flush_feed = incoming.flush_feed_mm_min() + F_HALF_STEP;
                 match phase {
                     SwitchPhase::PreBarrier => {

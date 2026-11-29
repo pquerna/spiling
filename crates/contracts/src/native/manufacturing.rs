@@ -1321,6 +1321,8 @@ fn ams_from_rpc(value: rpc::BambuAms) -> Result<BambuAms, String> {
         support_interface_slot: slot_opt(value.support_interface_slot, "support_interface_slot")?,
         flush_volumes_mm3: value.flush_volumes_mm3,
         prime_tower: value.prime_tower.map(ams_tower_from_rpc).transpose()?,
+        flush_into_infill: value.flush_into_infill,
+        flush_into_support: value.flush_into_support,
     };
     ams.validate_declaration().map_err(|e| e.to_string())?;
     Ok(ams)
@@ -1332,6 +1334,8 @@ fn ams_to_rpc(value: BambuAms) -> rpc::BambuAms {
         support_interface_slot: value.support_interface_slot.map(u32::from),
         flush_volumes_mm3: value.flush_volumes_mm3,
         prime_tower: value.prime_tower.map(ams_tower_to_rpc),
+        flush_into_infill: value.flush_into_infill,
+        flush_into_support: value.flush_into_support,
     }
 }
 pub(super) fn delivery_from_rpc(value: rpc::DeliveryPackage) -> Result<DeliveryPackage, String> {

@@ -262,6 +262,14 @@ pub struct BambuAms {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub prime_tower: Option<AmsPrimeTower>,
+    /// Deduct eligible same-layer sparse infill volume printed in the incoming
+    /// slot from the chute flush volume.
+    #[serde(default)]
+    pub flush_into_infill: bool,
+    /// Deduct eligible same-layer support body volume printed in the incoming
+    /// slot from the chute flush volume.
+    #[serde(default)]
+    pub flush_into_support: bool,
 }
 
 impl BambuAms {
@@ -277,8 +285,8 @@ impl BambuAms {
     }
 
     /// Whether two polymer families form a known non-bonding dissimilar release
-    /// pair (`PLA` ↔ `PETG`), admitting zero-Z-gap direct interface contact for
-    /// flat supported undersides.
+    /// pair (`PLA` ↔ `PETG`, `PLA`/`PETG` → `PVA`, `ABS`/`ASA` → `HIPS`),
+    /// admitting zero-Z-gap direct interface contact for flat supported undersides.
     pub fn is_dissimilar_release_pair(body_family: &str, interface_family: &str) -> bool {
         let (Some(a), Some(b)) = (
             generic_polymer_family(body_family),
@@ -286,17 +294,41 @@ impl BambuAms {
         ) else {
             return false;
         };
-        matches!((a, b), ("PLA", "PETG") | ("PETG", "PLA"))
+        matches!(
+            (a, b),
+            ("PLA", "PETG")
+                | ("PETG", "PLA")
+                | ("PLA", "PVA")
+                | ("PETG", "PVA")
+                | ("ABS", "HIPS")
+                | ("ASA", "HIPS")
+        )
     }
 
     /// Recommended generic dissimilar release interface family for a body
-    /// polymer, if one exists (`PLA` → `PETG`, `PETG` → `PLA`).
+    /// polymer, if one exists (`PLA` → `PETG`, `PETG` → `PLA`, `ABS`/`ASA` → `HIPS`).
     pub fn recommended_release_interface_family(body_family: &str) -> Option<&'static str> {
         match generic_polymer_family(body_family)? {
             "PLA" => Some("PETG"),
             "PETG" => Some("PLA"),
+            "ABS" | "ASA" => Some("HIPS"),
             _ => None,
         }
+    }
+
+    /// Whether this AMS configuration declares a dissimilar release material
+    /// on its support-interface slot relative to primary slot 0.
+    pub fn has_dissimilar_support_interface(&self) -> bool {
+        let Some(iface_slot) = self.support_interface_slot.or(self.support_slot) else {
+            return false;
+        };
+        if iface_slot == 0 || usize::from(iface_slot) >= self.slots.len() {
+            return false;
+        }
+        Self::is_dissimilar_release_pair(
+            &self.slots[0].polymer_family,
+            &self.slots[usize::from(iface_slot)].polymer_family,
+        )
     }
 
     /// Build a default row-major `N × N` flush volume matrix from slot polymers.
@@ -405,6 +437,79 @@ impl BambuAms {
     /// Required filament length (mm) of incoming slot `to` to flush `from -> to`.
     pub fn flush_length_mm(&self, from: u8, to: u8) -> f64 {
         let volume = self.flush_volume_mm3(from, to);
+        if volume <= 0.0 {
+            return 0.0;
+        }
+        volume / self.slots[usize::from(to)].filament_area_mm2()
+    }
+
+    /// Purge-absorbing nominal deposition volume (mm³) scheduled on `layer`
+    /// starting at `start_path_index` for incoming `to_slot`, counting only
+    /// interior `SparseFill` (when `flush_into_infill`) and `Support` body
+    /// (when `flush_into_support`) paths belonging to `to_slot`.
+    pub fn absorbing_volume_mm3(
+        &self,
+        layer: &PrintLayer,
+        start_path_index: usize,
+        to_slot: u8,
+    ) -> f64 {
+        if !self.flush_into_infill && !self.flush_into_support {
+            return 0.0;
+        }
+        let mut volume = 0.0_f64;
+        for path in layer.paths.get(start_path_index..).unwrap_or(&[]) {
+            if self.slot_for_kind(path.kind) != to_slot {
+                continue;
+            }
+            let eligible = (self.flush_into_infill && path.kind == DepositionKind::SparseFill)
+                || (self.flush_into_support && path.kind == DepositionKind::Support);
+            if !eligible {
+                continue;
+            }
+            let h = path.height_mm();
+            if h <= 0.0 || !h.is_finite() {
+                continue;
+            }
+            if let Ok(edges) = path.checked_edges() {
+                for edge in edges {
+                    let (a, b) = (edge.points_mm[0], edge.points_mm[1]);
+                    let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+                    if len.is_finite()
+                        && len > 0.0
+                        && edge.width_mm.is_finite()
+                        && edge.width_mm > 0.0
+                    {
+                        volume += len * speeds::bead_area_mm2(edge.width_mm, h);
+                    }
+                }
+            }
+        }
+        if volume.is_finite() && volume > 0.0 {
+            volume
+        } else {
+            0.0
+        }
+    }
+
+    /// Effective chute flush volume (mm³) after deducting eligible same-layer
+    /// flush-into-infill / flush-into-support absorption. Dissimilar polymer
+    /// transitions always retain a 25% chute purge floor to prevent cross-polymer
+    /// contamination in the melt zone; same-polymer transitions may absorb 100%.
+    pub fn effective_flush_volume_mm3(&self, from: u8, to: u8, absorbing_volume_mm3: f64) -> f64 {
+        let base = self.flush_volume_mm3(from, to);
+        if base <= 0.0 || absorbing_volume_mm3 <= 0.0 || !absorbing_volume_mm3.is_finite() {
+            return base;
+        }
+        let same_polymer = self.slots[usize::from(from)]
+            .polymer_family
+            .eq_ignore_ascii_case(&self.slots[usize::from(to)].polymer_family);
+        let floor = if same_polymer { 0.0 } else { base * 0.25 };
+        (base - absorbing_volume_mm3).max(floor)
+    }
+
+    /// Effective chute flush filament length (mm) of incoming slot `to`.
+    pub fn effective_flush_length_mm(&self, from: u8, to: u8, absorbing_volume_mm3: f64) -> f64 {
+        let volume = self.effective_flush_volume_mm3(from, to, absorbing_volume_mm3);
         if volume <= 0.0 {
             return 0.0;
         }
@@ -648,6 +753,8 @@ mod tests {
             support_interface_slot: Some(1),
             flush_volumes_mm3: flush,
             prime_tower: Some(tower),
+            flush_into_infill: false,
+            flush_into_support: false,
         };
         job.enable_bambu_ams(ams.clone()).unwrap();
         assert!(

@@ -169,7 +169,14 @@ pub fn project_xyz6_segment_bead_height_mm(
 /// contacts whose layers sum to the gap less their rounding, as thinned slope
 /// layers do.
 pub fn honoured_z_gap_mm(z_gap_mm: f64) -> f64 {
-    z_gap_mm - super::PROFILE_TOLERANCE_MM.min(z_gap_mm * 0.5)
+    if z_gap_mm == 0.0 {
+        // Zero-gap dissimilar release contact plane: admit touching layers whose
+        // outward XYZ6 rounding enclosures meet at the shared Z plane while still
+        // rejecting any real penetration (>= 1 XYZ6 step = 0.001 mm).
+        -XYZ6_QUANTUM_MM * 0.25
+    } else {
+        z_gap_mm - super::PROFILE_TOLERANCE_MM.min(z_gap_mm * 0.5)
+    }
 }
 
 /// Lower bound on the gap between an already enclosed lower/upper program

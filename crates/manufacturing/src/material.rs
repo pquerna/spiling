@@ -818,13 +818,24 @@ pub fn configure_bambu_ams_support_interface(
             "no free build-plate corner fits the AMS prime tower clear of parts and bed exclusions",
         )
     })?;
+    let dissimilar_release =
+        BambuAms::is_dissimilar_release_pair(&slots[0].polymer_family, &slots[1].polymer_family);
     let ams = BambuAms {
         slots,
         support_slot: None,
         support_interface_slot: Some(1),
         flush_volumes_mm3,
         prime_tower: Some(prime_tower),
+        // Auto-enable flush-into-infill on multi-perimeter opaque parts (>= 2 walls)
+        // and flush-into-support body to reduce AMS purge waste without touching outer walls.
+        flush_into_infill: resolved.recipe.perimeter_count >= 2,
+        flush_into_support: true,
     };
+    if dissimilar_release
+        && let SupportPolicy::Breakaway { z_gap_mm, .. } = &mut resolved.recipe.supports
+    {
+        *z_gap_mm = 0.0;
+    }
     let JobWorkflow::CompleteMarlin { job } = &mut resolved.printer.workflow else {
         unreachable!()
     };

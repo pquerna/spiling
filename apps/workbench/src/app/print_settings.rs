@@ -902,6 +902,8 @@ mod tests {
                 support_interface_slot: Some(1),
                 flush_volumes_mm3: flush,
                 prime_tower: None,
+                flush_into_infill: false,
+                flush_into_support: false,
             })
             .unwrap();
         }

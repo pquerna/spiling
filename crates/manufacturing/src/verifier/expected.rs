@@ -260,6 +260,7 @@ pub(super) enum Action {
         from: u8,
         to: u8,
         layer: u32,
+        path_index: usize,
     },
     Move {
         target: [f64; 3],
@@ -425,6 +426,7 @@ impl<'a> Expected<'a> {
                     from: self.ams_active_slot,
                     to: needed,
                     layer,
+                    path_index: self.path,
                 });
                 n += 1;
                 self.ams_active_slot = needed;

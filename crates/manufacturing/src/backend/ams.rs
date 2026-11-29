@@ -392,6 +392,7 @@ pub(crate) fn emit_switch(
     layer: u32,
     z_mm: f64,
     layer_height_mm: f64,
+    absorbing_volume_mm3: f64,
     travel_feed: f64,
     state: &mut TowerLayerState,
 ) -> Result<(f64, f64), ManufacturingError> {
@@ -411,7 +412,7 @@ pub(crate) fn emit_switch(
         incoming.nozzle_temperature_c
     };
     let flush_feed = (incoming.flush_feed_mm_min() * PROGRAM_F_SCALE).round() / PROGRAM_F_SCALE;
-    let flush_len = ams.flush_length_mm(from, to);
+    let flush_len = ams.effective_flush_length_mm(from, to, absorbing_volume_mm3);
 
     // 1. Barrier, part fan off, open Bambu AMS switch block.
     writeln!(out, "M400").map_err(write_err)?;
@@ -582,10 +583,11 @@ pub(crate) fn estimate_ams_additions(
         }
         let mut frame_printed = !has_switch && layer.index <= last_change;
         let mut next_row = 0usize;
-        for path in &layer.paths {
+        for (path_index, path) in layer.paths.iter().enumerate() {
             let to = ams.slot_for_kind(path.kind);
             if to != active {
-                let flush_len = ams.flush_length_mm(active, to);
+                let absorbing = ams.absorbing_volume_mm3(layer, path_index, to);
+                let flush_len = ams.effective_flush_length_mm(active, to, absorbing);
                 if flush_len > 0.0 {
                     let mut rem = flush_len;
                     while rem > 1e-6 {

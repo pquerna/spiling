@@ -356,6 +356,8 @@ message BambuAms {
   optional uint32 support_interface_slot = 3;
   repeated double flush_volumes_mm3 = 4;
   AmsPrimeTower prime_tower = 5;
+  bool flush_into_infill = 6;
+  bool flush_into_support = 7;
 }
 enum BambuSeries {
   BAMBU_SERIES_UNSPECIFIED = 0;

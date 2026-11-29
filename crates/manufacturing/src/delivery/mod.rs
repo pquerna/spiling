@@ -10,6 +10,7 @@
 //! independently (`verifier::package`) before it is published.
 
 pub(crate) mod md5;
+pub mod network;
 mod thumbnail;
 
 use crate::{check_cancel, error};

@@ -53,6 +53,7 @@ pub(crate) enum Event {
         layer: u32,
         z_mm: f64,
         height_mm: f64,
+        absorbing_volume_mm3: f64,
     },
 }
 fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -601,7 +602,7 @@ pub(crate) fn stream(
                 emit(Event::Waste(end, extrusion, speed))?;
                 position = Some(end);
             }
-            for path in &layer.paths {
+            for (path_index, path) in layer.paths.iter().enumerate() {
                 check_cancel(cancel)?;
                 if let Some(job) = &router
                     && job.tool_for_path(path)? != tool
@@ -611,12 +612,15 @@ pub(crate) fn stream(
                 if let Some(ams) = bambu_ams {
                     let needed = ams.slot_for_kind(path.kind);
                     if needed != active_tool {
+                        let absorbing_volume_mm3 =
+                            ams.absorbing_volume_mm3(layer, path_index, needed);
                         emit(Event::AmsSwitch {
                             from: active_tool,
                             to: needed,
                             layer: layer.index,
                             z_mm: layer.z_mm,
                             height_mm: layer.z_mm - layer.lower_z_mm,
+                            absorbing_volume_mm3,
                         })?;
                         active_tool = needed;
                         fan = Some(0);

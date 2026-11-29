@@ -2268,6 +2268,20 @@ impl ManufacturingIntent {
                 "Bambu AMS slot 0 filament diameter must match recipe.filament_diameter_mm",
             ));
         }
+        if let SupportPolicy::Breakaway { z_gap_mm, .. } = r.supports
+            && z_gap_mm == 0.0
+        {
+            let has_dissimilar_ams = matches!(
+                &p.workflow,
+                JobWorkflow::CompleteMarlin { job }
+                    if job.bambu_ams().is_some_and(BambuAms::has_dissimilar_support_interface)
+            );
+            if !has_dissimilar_ams {
+                return Err(invalid(
+                    "zero support contact Z gap requires a dissimilar AMS release support-interface material",
+                ));
+            }
+        }
         if let Some(speeds) = &r.role_speeds {
             speeds.validate(p.max_print_feed_mm_s)?;
         }
@@ -5018,8 +5032,13 @@ impl NormalizedPrintPlan {
                         .map(|interval| bottom.min(interval[0]))
                     },
                 )?;
+                let min_gap = if z_gap_mm == 0.0 {
+                    program_coordinates::honoured_z_gap_mm(0.0)
+                } else {
+                    z_gap_mm
+                };
                 if program_coordinates::enclosed_vertical_gap_mm(object_bottom, support_top)?
-                    < z_gap_mm
+                    < min_gap
                 {
                     return Err(invalid(
                         "actual XYZ6 contact gap is below the declared physical minimum",

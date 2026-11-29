@@ -1171,24 +1171,30 @@ fn verify_reader(
                             bambu
                                 .as_ref()
                                 .is_none_or(|m| m.before_layer_motion(layer).is_ok())
-                                .then_some((true, 0u8, slot, layer))
+                                .then_some((true, 0u8, slot, layer, 0usize))
                         }
-                        Some(Ok(expected::Action::AmsSwitch { from, to, layer })) => {
-                            let (from, to, layer) = (*from, *to, *layer);
+                        Some(Ok(expected::Action::AmsSwitch {
+                            from,
+                            to,
+                            layer,
+                            path_index,
+                        })) => {
+                            let (from, to, layer, path_index) = (*from, *to, *layer, *path_index);
                             bambu
                                 .as_ref()
                                 .is_none_or(|m| m.before_layer_motion(layer).is_ok())
-                                .then_some((false, from, to, layer))
+                                .then_some((false, from, to, layer, path_index))
                         }
                         _ => None,
                     };
-                    if let Some((is_frame, from, to, layer)) = pending_ams {
+                    if let Some((is_frame, from, to, layer, path_index)) = pending_ams {
                         let _ = expected.next();
-                        let z_mm = plan.layers[layer as usize].z_mm;
+                        let plan_layer = &plan.layers[layer as usize];
+                        let z_mm = plan_layer.z_mm;
                         if is_frame {
                             ams.begin_tower_frame(layer, to, z_mm)?;
                         } else {
-                            ams.begin_switch(from, to, layer, z_mm)?;
+                            ams.begin_switch(from, to, layer, z_mm, plan_layer, path_index)?;
                         }
                     }
                 }

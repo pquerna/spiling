@@ -208,7 +208,17 @@ flush_volumes_mm3: Array<number>,
 /**
  * Optional bed-rooted rectangular prime tower.
  */
-prime_tower?: AmsPrimeTower, };
+prime_tower?: AmsPrimeTower,
+/**
+ * Deduct eligible same-layer sparse infill volume printed in the incoming
+ * slot from the chute flush volume.
+ */
+flush_into_infill: boolean,
+/**
+ * Deduct eligible same-layer support body volume printed in the incoming
+ * slot from the chute flush volume.
+ */
+flush_into_support: boolean, };
 
 export type BambuPlate = "cool_plate" | "engineering_plate" | "high_temp_plate" | "textured_pei_plate";
 

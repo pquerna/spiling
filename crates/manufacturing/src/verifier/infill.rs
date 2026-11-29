@@ -95,16 +95,20 @@ pub(super) fn verify(
             }
         }
         // Since every non-connector edge on this layer is parallel to `t`, two edges
-        // can intersect ONLY if they share the same normal coordinate `v` and overlap
-        // in `u`. Sort by `(v, u_min)` and check adjacent pairs in O(N log N).
+        // can intersect ONLY if their normal coordinates `v` are within `SAME_LINE_EPS_MM`
+        // AND their `[u_min, u_max]` intervals strictly overlap in both directions.
         intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-        for pair in intervals.windows(2) {
-            if (pair[1].0 - pair[0].0).abs() <= SAME_LINE_EPS_MM
-                && pair[1].1 + SAME_LINE_EPS_MM < pair[0].2
-            {
-                return Err(failed(
-                    "CrossHatch/Lightning has overlapping same-layer sparse roads",
-                ));
+        for i in 0..intervals.len() {
+            let (vi, ui0, ui1) = intervals[i];
+            for &(vj, uj0, uj1) in &intervals[i + 1..] {
+                if vj - vi > SAME_LINE_EPS_MM {
+                    break;
+                }
+                if ui0.max(uj0) + SAME_LINE_EPS_MM < ui1.min(uj1) {
+                    return Err(failed(
+                        "CrossHatch/Lightning has overlapping same-layer sparse roads",
+                    ));
+                }
             }
         }
     }
