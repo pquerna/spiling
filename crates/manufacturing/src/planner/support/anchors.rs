@@ -13,7 +13,7 @@ mod nominal;
 mod prepared;
 #[cfg(test)]
 mod projected;
-pub(super) use nominal::{InventoryStats, LowerFloor, NominalAnchorPaths};
+pub(super) use nominal::{EdgeCollectScratch, InventoryStats, LowerFloor, NominalAnchorPaths};
 pub(super) use prepared::PreparedLayer;
 #[cfg(test)]
 pub(crate) use projected::ProjectedAnchorPaths;
@@ -310,6 +310,10 @@ impl AnchorWorkspace {
         self.intervals.clear();
         self.uncovered.clear();
         self.record_limit = remaining_records.min(crate::working_set::units());
+    }
+
+    pub(in crate::planner::support) fn record_limit(&self) -> usize {
+        self.record_limit
     }
 
     #[cfg(test)]

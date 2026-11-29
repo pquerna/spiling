@@ -5,6 +5,7 @@ use super::*;
 use std::mem::size_of;
 
 mod grid;
+pub(in crate::planner::support) use grid::EdgeCollectScratch;
 pub(super) use grid::GridEdge;
 
 pub(in crate::planner::support) struct NominalAnchorPaths<'a> {
@@ -298,6 +299,24 @@ impl<'a> NominalAnchorPaths<'a> {
         Ok(())
     }
 
+    pub(in crate::planner::support) fn prepare_floor(&mut self, floor: LowerFloor) -> usize {
+        if let Some(grid) = self.grid.as_mut() {
+            grid.prepare_floor(floor, &self.paths)
+        } else {
+            self.stats.edges
+        }
+    }
+
+    pub(in crate::planner::support) fn reserved_records(&self) -> usize {
+        self.reserved_records
+    }
+
+    pub(in crate::planner::support) fn edge_count(&self) -> usize {
+        self.grid
+            .as_ref()
+            .map_or(self.stats.edges, |grid| grid.edges.len())
+    }
+
     pub(super) fn indexed_keys(&self) -> impl Iterator<Item = [u64; 5]> + '_ {
         self.grid
             .iter()
@@ -316,8 +335,10 @@ impl<'a> NominalAnchorPaths<'a> {
             return Ok(());
         };
         grid.collect_unsorted(candidate, floor, &self.paths);
-        grid.hits.sort_unstable_by_key(|&hit| keys[hit as usize]);
-        for &hit in &grid.hits {
+        grid.scratch
+            .hits
+            .sort_unstable_by_key(|&hit| keys[hit as usize]);
+        for &hit in &grid.scratch.hits {
             visit(hit, grid.edges[hit as usize])?;
         }
         Ok(())
@@ -334,10 +355,11 @@ impl<'a> NominalAnchorPaths<'a> {
     fn grid_inputs<'s>(
         paths: &'s [NominalPath<'a>],
         grid: &'s grid::EdgeGrid,
+        hits: &'s [u32],
         prefix: &'s [usize],
         floor: LowerFloor,
     ) -> impl Iterator<Item = AnchorInput> + 's {
-        let mut hits = grid.hits.iter().copied().peekable();
+        let mut hits = hits.iter().copied().peekable();
         let mut whole = grid
             .whole
             .iter()
@@ -501,6 +523,120 @@ impl AnchorWorkspace {
         self.gaps_floor(candidate, floor, paths, work, cancel)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared query passes explicit floor, immutable inventory, per-thread scratch and work accounting"
+    )]
+    pub(in crate::planner::support) fn gaps_supplied_contacts_shared(
+        &mut self,
+        candidate: AnchorCandidate,
+        lower_z: f64,
+        contacts: bool,
+        paths: &NominalAnchorPaths<'_>,
+        scratch: &mut EdgeCollectScratch,
+        work: &mut usize,
+        cancel: &AtomicBool,
+    ) -> Result<&[AnchorGap], ManufacturingError> {
+        let floor = LowerFloor {
+            z: lower_z,
+            contacts,
+            supplied: true,
+        };
+        self.gaps_floor_shared(candidate, floor, paths, scratch, work, cancel)
+    }
+
+    pub(in crate::planner::support) fn gaps_nominal_shared(
+        &mut self,
+        candidate: AnchorCandidate,
+        lower_z: f64,
+        paths: &NominalAnchorPaths<'_>,
+        scratch: &mut EdgeCollectScratch,
+        work: &mut usize,
+        cancel: &AtomicBool,
+    ) -> Result<&[AnchorGap], ManufacturingError> {
+        let floor = LowerFloor {
+            z: lower_z,
+            contacts: true,
+            supplied: false,
+        };
+        self.gaps_floor_shared(candidate, floor, paths, scratch, work, cancel)
+    }
+
+    pub(in crate::planner::support) fn gaps_floor_shared(
+        &mut self,
+        candidate: AnchorCandidate,
+        floor: LowerFloor,
+        paths: &NominalAnchorPaths<'_>,
+        scratch: &mut EdgeCollectScratch,
+        work: &mut usize,
+        cancel: &AtomicBool,
+    ) -> Result<&[AnchorGap], ManufacturingError> {
+        let limit = self.record_limit;
+        self.record_limit -= paths.reserved_records;
+        let [a, b] = candidate.endpoints_mm;
+        let radius = candidate.bead_width_mm * 0.5;
+        let indexed = paths.grid.is_some()
+            && radius.is_finite()
+            && radius > 0.0
+            && radius <= grid::INDEXED_MAGNITUDE_MM
+            && [a[0], a[1], b[0], b[1]]
+                .iter()
+                .all(|x| x.abs() <= grid::INDEXED_MAGNITUDE_MM)
+            && (a[0] != b[0] || a[1] != b[1]);
+        let result = if indexed
+            && let Some(grid) = paths.grid.as_ref()
+            && let Some((floor_pos, total_eligible, has_whole)) = grid.cached_floor(floor)
+        {
+            let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let can_fast = grid.all_xyz6_safe
+                && !has_whole
+                && a[2].is_finite()
+                && b[2].is_finite()
+                && length.is_finite()
+                && length > 0.0
+                && [a[0], a[1], b[0], b[1]]
+                    .iter()
+                    .all(|x| x.abs() <= MAX_XYZ6_COORDINATE_MM)
+                && total_eligible <= self.record_limit
+                && growth_capacity(self.intervals.capacity(), total_eligible)
+                    .saturating_add(self.uncovered.capacity())
+                    <= self.record_limit;
+            if can_fast {
+                grid.collect_unsorted_into(candidate, floor, &paths.paths, scratch);
+                self.gaps_grid_fast(
+                    candidate,
+                    length,
+                    &scratch.hits,
+                    &grid.edges,
+                    &paths.paths,
+                    total_eligible,
+                    work,
+                    cancel,
+                )
+            } else if let Some(prefix) = grid.prefix_opt(floor_pos) {
+                grid.collect_into(candidate, floor, &paths.paths, scratch);
+                let inputs = NominalAnchorPaths::grid_inputs(
+                    &paths.paths,
+                    grid,
+                    &scratch.hits,
+                    prefix,
+                    floor,
+                );
+                self.gaps_inputs(candidate, inputs, work, cancel)
+                    .map(|_| ())
+            } else {
+                self.gaps_inputs(candidate, paths.inputs(candidate, floor), work, cancel)
+                    .map(|_| ())
+            }
+        } else {
+            self.gaps_inputs(candidate, paths.inputs(candidate, floor), work, cancel)
+                .map(|_| ())
+        };
+        self.record_limit = limit;
+        result?;
+        Ok(&self.uncovered)
+    }
+
     pub(in crate::planner::support) fn gaps_floor(
         &mut self,
         candidate: AnchorCandidate,
@@ -545,7 +681,7 @@ impl AnchorWorkspace {
                 self.gaps_grid_fast(
                     candidate,
                     length,
-                    &grid.hits,
+                    &grid.scratch.hits,
                     &grid.edges,
                     &paths.paths,
                     total_eligible,
@@ -558,6 +694,7 @@ impl AnchorWorkspace {
                 let inputs = NominalAnchorPaths::grid_inputs(
                     &paths.paths,
                     grid,
+                    &grid.scratch.hits,
                     grid.prefix_at(floor_pos),
                     floor,
                 );

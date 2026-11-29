@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Spiling contributors
 // SPDX-License-Identifier: OSL-3.0
 
-use super::anchors::{AnchorGap, InventoryStats, LowerFloor, NominalAnchorPaths};
+use super::anchors::{
+    AnchorGap, EdgeCollectScratch, InventoryStats, LowerFloor, NominalAnchorPaths,
+};
 use super::{AnchorCandidate, AnchorWorkspace};
 use crate::check_cancel;
 use crate::planner::OFFSET_TOLERANCE_MM;
@@ -241,6 +243,54 @@ where
         )
     }
 
+    /// Admit the nominal inventory, ensure its edge grid is built, and cache
+    /// every distinct query floor so `shared_inventory()` can be queried
+    /// concurrently across worker threads with zero index duplication.
+    pub(super) fn prepare_shared_floors(
+        &mut self,
+        candidates: usize,
+        floors: impl IntoIterator<Item = LowerFloor>,
+        anchors: &AnchorWorkspace,
+        cancel: &AtomicBool,
+    ) -> Result<Option<usize>, ManufacturingError> {
+        if !self.admit_inventory(anchors, cancel)? {
+            return Ok(None);
+        }
+        let inventory = self.inventory.as_mut().expect("admitted anchor inventory");
+        inventory.index_for(candidates, cancel)?;
+        let mut seen: Vec<(u64, bool, bool)> = Vec::new();
+        let mut max_eligible = 0usize;
+        for floor in floors {
+            let key = (floor.z.to_bits(), floor.contacts, floor.supplied);
+            if !seen.contains(&key) {
+                seen.push(key);
+                max_eligible = max_eligible.max(inventory.prepare_floor(floor));
+            }
+        }
+        Ok(Some(max_eligible))
+    }
+
+    pub(super) fn shared_inventory(&self) -> Option<&NominalAnchorPaths<'a>> {
+        self.inventory.as_ref()
+    }
+
+    pub(super) fn prepare_shared(
+        &mut self,
+        candidates: usize,
+        floors: impl IntoIterator<Item = LowerFloor>,
+        anchors: &AnchorWorkspace,
+        cancel: &AtomicBool,
+    ) -> Result<Option<(&NominalAnchorPaths<'a>, usize)>, ManufacturingError> {
+        let Some(max_eligible) = self.prepare_shared_floors(candidates, floors, anchors, cancel)?
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .inventory
+            .as_ref()
+            .map(|inventory| (inventory, max_eligible)))
+    }
+
     pub(in crate::planner) fn analyze(
         &mut self,
         paths: &[DepositionPath],
@@ -273,6 +323,61 @@ where
         if paths.is_empty() {
             return Ok(result);
         }
+        let mut todo: Vec<usize> = Vec::with_capacity(paths.len());
+        let mut reused_bridges: Vec<usize> = Vec::new();
+        for (path_index, path) in paths.iter().enumerate() {
+            check_cancel(cancel)?;
+            if let Some(bridge) = reuse(path_index, path) {
+                if bridge {
+                    reused_bridges.push(path_index);
+                }
+            } else {
+                todo.push(path_index);
+            }
+        }
+        if todo.is_empty() {
+            result.bridges = reused_bridges;
+            return Ok(result);
+        }
+        if todo.len() >= 16
+            && let Some((inventory, max_eligible)) = self.prepare_shared(
+                todo.len(),
+                todo.iter().map(|&idx| LowerFloor {
+                    z: paths[idx].physical_z_mm[0],
+                    contacts: true,
+                    supplied: false,
+                }),
+                anchors,
+                cancel,
+            )?
+        {
+            let groups = (todo.len() / 8).min(rayon::current_num_threads()).min(16);
+            if groups >= 2 {
+                let worker_budget = anchors.record_limit() / groups;
+                let needed_records = inventory
+                    .reserved_records()
+                    .saturating_add(max_eligible.saturating_mul(2))
+                    .saturating_add(64);
+                let scratch_bytes = groups
+                    .saturating_mul(inventory.edge_count())
+                    .saturating_mul(std::mem::size_of::<u32>());
+                if worker_budget >= needed_records
+                    && scratch_bytes <= crate::working_set::bytes() / 16
+                {
+                    return analyze_todo_parallel(
+                        paths,
+                        &todo,
+                        reused_bridges,
+                        inventory,
+                        recipe,
+                        groups,
+                        worker_budget,
+                        work,
+                        cancel,
+                    );
+                }
+            }
+        }
         let admitted = self.admit_inventory(anchors, cancel)?;
         let Self {
             previous,
@@ -281,14 +386,13 @@ where
             ..
         } = self;
         let mut prepared = if admitted { inventory.as_mut() } else { None };
-        for (path_index, path) in paths.iter().enumerate() {
-            check_cancel(cancel)?;
-            if let Some(bridge) = reuse(path_index, path) {
-                if bridge {
-                    result.bridges.push(path_index);
-                }
-                continue;
+        let mut reused_iter = reused_bridges.into_iter().peekable();
+        for path_index in todo {
+            while reused_iter.peek().is_some_and(|&idx| idx < path_index) {
+                result.bridges.push(reused_iter.next().expect("peeked"));
             }
+            let path = &paths[path_index];
+            check_cancel(cancel)?;
             let mut has_bridge = false;
             let mut unanchored = false;
             // A curved Gyroid road cannot become a taut straight bridge merely
@@ -442,8 +546,283 @@ where
                 result.unanchored.push(path_index);
             }
         }
+        result.bridges.extend(reused_iter);
         Ok(result)
     }
+}
+
+struct PathAnalysis {
+    path_index: usize,
+    has_bridge: bool,
+    unanchored: bool,
+    is_curved: bool,
+    worst_unanchored_mm: f64,
+    failure: Option<Failure>,
+    error: Option<ManufacturingError>,
+}
+
+/// Non-speculative parallel stroke analysis over one shared immutable
+/// `NominalAnchorPaths`. Every path in `todo` is analyzed exactly once (1.00x
+/// total work) and reduced in ascending `path_index` order so bridges,
+/// unanchored indices, failure selection, worst span, errors, and work charges
+/// match the serial pass bit-for-bit.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Explicit shared inventory, recipe, worker budget and work accounting"
+)]
+fn analyze_todo_parallel(
+    paths: &[DepositionPath],
+    todo: &[usize],
+    reused_bridges: Vec<usize>,
+    inventory: &NominalAnchorPaths<'_>,
+    recipe: &PlanarPrintRecipe,
+    groups: usize,
+    worker_budget: usize,
+    work: &mut usize,
+    cancel: &AtomicBool,
+) -> Result<Admission, ManufacturingError> {
+    use rayon::prelude::*;
+    let working_set = crate::working_set::current();
+    let per_group: Vec<(Vec<PathAnalysis>, usize)> = (0..groups)
+        .into_par_iter()
+        .map(|group| {
+            crate::working_set::scope(working_set, || {
+                let mut local_anchors = AnchorWorkspace::default();
+                local_anchors.set_budget(worker_budget);
+                let mut scratch = EdgeCollectScratch::default();
+                let mut local_work = 0usize;
+                let mut outcomes = Vec::with_capacity(todo.len().div_ceil(groups));
+                for slot in (group..todo.len()).step_by(groups) {
+                    let path_index = todo[slot];
+                    let path = &paths[path_index];
+                    if let Err(err) = check_cancel(cancel) {
+                        outcomes.push(PathAnalysis {
+                            path_index,
+                            has_bridge: false,
+                            unanchored: false,
+                            is_curved: false,
+                            worst_unanchored_mm: 0.0,
+                            failure: None,
+                            error: Some(err),
+                        });
+                        break;
+                    }
+                    let curved_fill = path.kind == DepositionKind::SparseFill
+                        && matches!(
+                            recipe.sparse_infill,
+                            spiling_contracts::manufacturing::SparseInfillPolicy::Gyroid
+                                | spiling_contracts::manufacturing::SparseInfillPolicy::WebRoof { .. }
+                        );
+                    let straight_diagonal_fill = path.kind == DepositionKind::SparseFill
+                        && matches!(
+                            recipe.sparse_infill,
+                            spiling_contracts::manufacturing::SparseInfillPolicy::CrossHatch
+                                | spiling_contracts::manufacturing::SparseInfillPolicy::Lightning
+                        );
+                    let mut has_bridge = false;
+                    let mut unanchored = false;
+                    let mut worst_unanchored_mm = 0.0_f64;
+                    let mut failure: Option<Failure> = None;
+                    let mut curved_gap = 0.0_f64;
+                    let mut path_error = None;
+                    let runs = match StrokeRuns::for_path(path) {
+                        Ok(runs) => runs,
+                        Err(err) => {
+                            outcomes.push(PathAnalysis {
+                                path_index,
+                                has_bridge: false,
+                                unanchored: false,
+                                is_curved: curved_fill,
+                                worst_unanchored_mm: 0.0,
+                                failure: None,
+                                error: Some(err),
+                            });
+                            continue;
+                        }
+                    };
+                    'runs: for (first, last, width_mm) in runs {
+                        let a = path.points_mm[first];
+                        let b = path.points_mm[last];
+                        let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+                        let mut bridge = false;
+                        let mut demand = false;
+                        let candidate = AnchorCandidate {
+                            endpoints_mm: [a, b],
+                            bead_width_mm: width_mm,
+                        };
+                        let gaps = match local_anchors.gaps_nominal_shared(
+                            candidate,
+                            path.physical_z_mm[0],
+                            inventory,
+                            &mut scratch,
+                            &mut local_work,
+                            cancel,
+                        ) {
+                            Ok(gaps) => gaps,
+                            Err(err) => {
+                                path_error = Some(err);
+                                break 'runs;
+                            }
+                        };
+                        let mut cursor = 0.0;
+                        for gap in gaps {
+                            let start = gap.start;
+                            let end = gap.end;
+                            let span = (end - start) * length;
+                            if curved_fill {
+                                if start > cursor {
+                                    curved_gap = 0.0;
+                                }
+                                curved_gap += span;
+                                let exceeded =
+                                    curved_gap > MAX_SPARSE_UNSUPPORTED_RUN_WIDTHS * width_mm
+                                        && !matches!(
+                                            gap_kind(gap, curved_gap, width_mm, 0.0),
+                                            GapKind::Supported
+                                        );
+                                unanchored |= exceeded;
+                                if exceeded
+                                    && failure.as_ref().is_none_or(|old| curved_gap > old.span)
+                                {
+                                    failure = Some(Failure {
+                                        path: path_index,
+                                        first,
+                                        last,
+                                        start,
+                                        end,
+                                        span: curved_gap,
+                                    });
+                                    worst_unanchored_mm = worst_unanchored_mm.max(curved_gap);
+                                }
+                                cursor = end;
+                                continue;
+                            }
+                            if path.kind == DepositionKind::SeparatorWall
+                                && !matches!(
+                                    gap_kind(
+                                        gap,
+                                        span,
+                                        width_mm,
+                                        recipe.process.max_bridge_span_mm
+                                    ),
+                                    GapKind::Supported
+                                )
+                            {
+                                path_error = Some(crate::error(
+                                    spiling_contracts::manufacturing::ManufacturingErrorCode::UnsupportedGeometry,
+                                    "UnsupportedInterface: permanent separator needs actual lower strokes; Bridge/support substitution is not authorized",
+                                ));
+                                break 'runs;
+                            }
+                            match gap_kind(gap, span, width_mm, recipe.process.max_bridge_span_mm) {
+                                GapKind::Supported => {}
+                                GapKind::Contact => bridge |= path.kind == DepositionKind::Bridge,
+                                GapKind::Bridge => {
+                                    if !straight_diagonal_fill {
+                                        bridge = true;
+                                    }
+                                }
+                                GapKind::Demand => {
+                                    if straight_diagonal_fill
+                                        && span <= MAX_SPARSE_UNSUPPORTED_RUN_WIDTHS * width_mm
+                                    {
+                                        continue;
+                                    }
+                                    demand = true;
+                                    unanchored = true;
+                                    worst_unanchored_mm = worst_unanchored_mm.max(span);
+                                    if failure.is_none() {
+                                        failure = Some(Failure {
+                                            path: path_index,
+                                            first,
+                                            last,
+                                            start,
+                                            end,
+                                            span,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if curved_fill && cursor < 1.0 {
+                            curved_gap = 0.0;
+                        }
+                        if !demand {
+                            has_bridge |= bridge;
+                        }
+                    }
+                    outcomes.push(PathAnalysis {
+                        path_index,
+                        has_bridge,
+                        unanchored,
+                        is_curved: curved_fill,
+                        worst_unanchored_mm,
+                        failure,
+                        error: path_error,
+                    });
+                }
+                (outcomes, local_work)
+            })
+        })
+        .collect();
+
+    let mut ordered: Vec<Option<PathAnalysis>> = (0..todo.len()).map(|_| None).collect();
+    let mut total_work = 0usize;
+    for (group, (outcomes, local_work)) in per_group.into_iter().enumerate() {
+        total_work = total_work.checked_add(local_work).ok_or_else(|| {
+            crate::error(
+                spiling_contracts::manufacturing::ManufacturingErrorCode::ResourceLimit,
+                "cumulative deposited-stroke anchor work counter overflow",
+            )
+        })?;
+        for (k, outcome) in outcomes.into_iter().enumerate() {
+            let slot = group + k * groups;
+            ordered[slot] = Some(outcome);
+        }
+    }
+    let mut result = Admission {
+        bridges: Vec::new(),
+        unanchored: Vec::new(),
+        failure: None,
+        worst_unanchored_mm: 0.0,
+    };
+    let mut reused_iter = reused_bridges.into_iter().peekable();
+    for entry in ordered {
+        let Some(p) = entry else {
+            return Err(crate::error(
+                spiling_contracts::manufacturing::ManufacturingErrorCode::Cancelled,
+                "support stroke analysis cancelled",
+            ));
+        };
+        if let Some(err) = p.error {
+            return Err(err);
+        }
+        while reused_iter.peek().is_some_and(|&idx| idx < p.path_index) {
+            result.bridges.push(reused_iter.next().expect("peeked"));
+        }
+        if p.has_bridge {
+            result.bridges.push(p.path_index);
+        }
+        if p.unanchored {
+            result.unanchored.push(p.path_index);
+        }
+        if p.is_curved {
+            if let Some(f) = p.failure
+                && result.failure.as_ref().is_none_or(|old| f.span > old.span)
+            {
+                result.worst_unanchored_mm = result.worst_unanchored_mm.max(f.span);
+                result.failure = Some(f);
+            }
+        } else {
+            result.worst_unanchored_mm = result.worst_unanchored_mm.max(p.worst_unanchored_mm);
+            if result.failure.is_none() {
+                result.failure = p.failure;
+            }
+        }
+    }
+    result.bridges.extend(reused_iter);
+    super::anchors::charge_pairs(work, total_work)?;
+    Ok(result)
 }
 
 /// Maximal straight strokes, including across the seam of a closed contour.
@@ -1153,5 +1532,172 @@ mod dimension_tests {
             separated.failure.is_some(),
             "a nonadjacent previous capsule is not a direct anchor"
         );
+    }
+
+    #[test]
+    fn parallel_analyze_matches_serial_bit_for_bit() {
+        let cancel = AtomicBool::new(false);
+        let mut recipe = crate::planner::tests::recipe(0.2);
+        recipe.process.max_bridge_span_mm = 4.0;
+        recipe.sparse_infill = spiling_contracts::manufacturing::SparseInfillPolicy::Gyroid;
+        // >= 64 lower edges so NominalAnchorPaths + EdgeGrid is admitted.
+        let lower: Vec<DepositionPath> = (0..72)
+            .map(|i| {
+                let x = i as f64 * 2.0;
+                DepositionPath {
+                    material_domain: None,
+                    kind: DepositionKind::Perimeter,
+                    owner: None,
+                    width: WidthProfile::Constant { width_mm: 0.4 },
+                    physical_z_mm: [0.0, 0.2],
+                    points_mm: vec![[x, -2.0, 0.2], [x, 10.0, 0.2]],
+                    arcs: Vec::new(),
+                    exposed: false,
+                    connectors: Vec::new(),
+                    overhangs: Vec::new(),
+                }
+            })
+            .collect();
+        // 40 upper candidates exercising supported, bridge, demand, gyroid, and reuse.
+        let upper: Vec<DepositionPath> = (0..40)
+            .map(|i| {
+                let (kind, pts) = match i % 5 {
+                    // Fully anchored along x = 2*k
+                    0 => {
+                        let x = (i as f64) * 2.0;
+                        (
+                            DepositionKind::Perimeter,
+                            vec![[x, 0.0, 0.4], [x, 4.0, 0.4]],
+                        )
+                    }
+                    // Bridge spanning 2mm gap between lower ribs
+                    1 => (
+                        DepositionKind::SolidFill,
+                        vec![[0.0, (i as f64) * 0.2, 0.4], [2.0, (i as f64) * 0.2, 0.4]],
+                    ),
+                    // Demand (span > max_bridge_span_mm off the right edge)
+                    2 => (
+                        DepositionKind::SolidFill,
+                        vec![
+                            [142.0, (i as f64) * 0.2, 0.4],
+                            [150.0 + i as f64 * 0.1, (i as f64) * 0.2, 0.4],
+                        ],
+                    ),
+                    // Curved Gyroid fill with unanchored run
+                    3 => (
+                        DepositionKind::SparseFill,
+                        vec![
+                            [142.0, (i as f64) * 0.2, 0.4],
+                            [147.0, (i as f64) * 0.2, 0.4],
+                            [152.0 + i as f64 * 0.1, (i as f64) * 0.2, 0.4],
+                        ],
+                    ),
+                    // Reused bridge slot
+                    _ => (
+                        DepositionKind::SolidFill,
+                        vec![[0.0, 1.0, 0.4], [2.0, 1.0, 0.4]],
+                    ),
+                };
+                DepositionPath {
+                    material_domain: None,
+                    kind,
+                    owner: None,
+                    width: WidthProfile::Constant { width_mm: 0.4 },
+                    physical_z_mm: [0.2, 0.4],
+                    points_mm: pts,
+                    arcs: Vec::new(),
+                    exposed: false,
+                    connectors: Vec::new(),
+                    overhangs: Vec::new(),
+                }
+            })
+            .collect();
+
+        let reuse_fn = |idx: usize, _path: &DepositionPath| -> Option<bool> {
+            (idx % 5 == 4).then_some(idx.is_multiple_of(2))
+        };
+
+        let mut par_lower = LowerStrokes::new(lower.iter(), std::iter::empty());
+        let mut par_anchors = AnchorWorkspace::default();
+        let mut par_work = 0usize;
+        let par = par_lower
+            .analyze_reusing(
+                &upper,
+                &recipe,
+                &mut par_anchors,
+                &mut par_work,
+                &cancel,
+                reuse_fn,
+            )
+            .unwrap();
+
+        // Force serial by checking one path at a time or via analyze_reusing on a
+        // budget just below parallel threshold (actually compare against explicit
+        // sequential single-path-reuse simulation).
+        let mut ser_lower = LowerStrokes::new(lower.iter(), std::iter::empty());
+        let mut ser_anchors = AnchorWorkspace::default();
+        let mut ser_work = 0usize;
+        let mut ser_bridges = Vec::new();
+        let mut ser_unanchored = Vec::new();
+        let mut ser_failure: Option<Failure> = None;
+        let mut ser_worst = 0.0_f64;
+        for (idx, path) in upper.iter().enumerate() {
+            if let Some(b) = reuse_fn(idx, path) {
+                if b {
+                    ser_bridges.push(idx);
+                }
+                continue;
+            }
+            let one = ser_lower
+                .analyze(
+                    std::slice::from_ref(path),
+                    &recipe,
+                    &mut ser_anchors,
+                    &mut ser_work,
+                    &cancel,
+                )
+                .unwrap();
+            if !one.bridges.is_empty() {
+                ser_bridges.push(idx);
+            }
+            if !one.unanchored.is_empty() {
+                ser_unanchored.push(idx);
+            }
+            let is_curved = path.kind == DepositionKind::SparseFill;
+            if is_curved {
+                if let Some(mut f) = one.failure
+                    && ser_failure.as_ref().is_none_or(|old| f.span > old.span)
+                {
+                    f.path = idx;
+                    ser_worst = ser_worst.max(f.span);
+                    ser_failure = Some(f);
+                }
+            } else {
+                ser_worst = ser_worst.max(one.worst_unanchored_mm);
+                if ser_failure.is_none()
+                    && let Some(mut f) = one.failure
+                {
+                    f.path = idx;
+                    ser_failure = Some(f);
+                }
+            }
+        }
+
+        assert_eq!(par.bridges, ser_bridges);
+        assert_eq!(par.unanchored, ser_unanchored);
+        assert_eq!(par.worst_unanchored_mm.to_bits(), ser_worst.to_bits());
+        assert_eq!(par_work, ser_work);
+        match (par.failure, ser_failure) {
+            (Some(a), Some(b)) => {
+                assert_eq!(a.path, b.path);
+                assert_eq!(a.first, b.first);
+                assert_eq!(a.last, b.last);
+                assert_eq!(a.start.to_bits(), b.start.to_bits());
+                assert_eq!(a.end.to_bits(), b.end.to_bits());
+                assert_eq!(a.span.to_bits(), b.span.to_bits());
+            }
+            (None, None) => {}
+            _ => panic!("parallel and serial failure presence differed"),
+        }
     }
 }

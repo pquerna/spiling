@@ -676,6 +676,14 @@ pub(super) fn scan<'a>(
     )
 }
 
+enum LowerSource<'a, 'b, P, C> {
+    Mutable(&'b mut strokes::LowerStrokes<'a, P, C>),
+    Shared(
+        &'b super::anchors::NominalAnchorPaths<'a>,
+        &'b mut super::anchors::EdgeCollectScratch,
+    ),
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Deposited support and established part cells retain distinct anchor provenance"
@@ -694,6 +702,36 @@ pub(super) fn scan_with_lower<'a>(
     cancel: &AtomicBool,
     first: bool,
 ) -> Result<Option<strokes::Failure>, ManufacturingError> {
+    scan_with_source(
+        paths,
+        &mut LowerSource::Mutable(lower),
+        cells,
+        recipe,
+        anchors,
+        work,
+        cancel,
+        first,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Deposited support and established part cells retain distinct anchor provenance"
+)]
+fn scan_with_source<'a, P, C>(
+    paths: &[DepositionPath],
+    lower: &mut LowerSource<'a, '_, P, C>,
+    cells: Option<&super::established::CellContacts<'_, '_>>,
+    recipe: &PlanarPrintRecipe,
+    anchors: &mut AnchorWorkspace,
+    work: &mut usize,
+    cancel: &AtomicBool,
+    first: bool,
+) -> Result<Option<strokes::Failure>, ManufacturingError>
+where
+    P: Iterator<Item = &'a DepositionPath> + Clone,
+    C: Iterator<Item = &'a DepositionPath> + Clone,
+{
     let mut worst: Option<strokes::Failure> = None;
     let mut pieces = Vec::new();
     let mut intervals = Vec::new();
@@ -703,17 +741,30 @@ pub(super) fn scan_with_lower<'a>(
         for (first_point, last, width_mm) in StrokeRuns::for_path(path)? {
             let a = path.points_mm[first_point];
             let b = path.points_mm[last];
-            let gaps = lower.gaps_supplied_contacts(
-                AnchorCandidate {
-                    endpoints_mm: [a, b],
-                    bead_width_mm: width_mm,
-                },
-                path.physical_z_mm[0],
-                path.kind != DepositionKind::Support,
-                anchors,
-                work,
-                cancel,
-            )?;
+            let candidate = AnchorCandidate {
+                endpoints_mm: [a, b],
+                bead_width_mm: width_mm,
+            };
+            let contacts = path.kind != DepositionKind::Support;
+            let gaps = match lower {
+                LowerSource::Mutable(lower) => lower.gaps_supplied_contacts(
+                    candidate,
+                    path.physical_z_mm[0],
+                    contacts,
+                    anchors,
+                    work,
+                    cancel,
+                )?,
+                LowerSource::Shared(inventory, scratch) => anchors.gaps_supplied_contacts_shared(
+                    candidate,
+                    path.physical_z_mm[0],
+                    contacts,
+                    inventory,
+                    scratch,
+                    work,
+                    cancel,
+                )?,
+            };
             // A fully anchored run needs no part-contact raster. When it has
             // gaps, borrow a single outside piece if no contact is eligible.
             if gaps.is_empty() {
@@ -773,6 +824,129 @@ pub(super) fn scan_with_lower<'a>(
     Ok(worst)
 }
 
+/// Check which support paths in `support_paths` are already anchored solely by
+/// `lower` (no part contacts). Returns `(all_anchored, mask)` so passing paths
+/// are never re-scanned if reconciliation proceeds to `retain_anchored_skipping`.
+pub(super) fn scan_anchored_mask<'a, P, C>(
+    support_paths: &[DepositionPath],
+    lower_support_unchanged: bool,
+    lower: &mut strokes::LowerStrokes<'a, P, C>,
+    recipe: &PlanarPrintRecipe,
+    anchors: &mut AnchorWorkspace,
+    work: &mut usize,
+    cancel: &AtomicBool,
+) -> Result<(bool, Vec<bool>), ManufacturingError>
+where
+    P: Iterator<Item = &'a DepositionPath> + Clone,
+    C: Iterator<Item = &'a DepositionPath> + Clone,
+{
+    let mut mask = vec![true; support_paths.len()];
+    let mut to_check: Vec<usize> = Vec::new();
+    for (idx, path) in support_paths.iter().enumerate() {
+        if !(lower_support_unchanged && path.kind == DepositionKind::Support) {
+            to_check.push(idx);
+        }
+    }
+    if to_check.is_empty() {
+        return Ok((true, mask));
+    }
+    if to_check.len() >= 16
+        && let Some((inventory, max_eligible)) = lower.prepare_shared(
+            to_check.len(),
+            to_check.iter().map(|&idx| super::anchors::LowerFloor {
+                z: support_paths[idx].physical_z_mm[0],
+                contacts: support_paths[idx].kind != DepositionKind::Support,
+                supplied: true,
+            }),
+            anchors,
+            cancel,
+        )?
+    {
+        let groups = (to_check.len() / 8)
+            .min(rayon::current_num_threads())
+            .min(16);
+        let worker_budget = anchors.record_limit() / groups.max(1);
+        let needed_records = inventory
+            .reserved_records()
+            .saturating_add(max_eligible.saturating_mul(2))
+            .saturating_add(64);
+        let scratch_bytes = groups
+            .saturating_mul(inventory.edge_count())
+            .saturating_mul(std::mem::size_of::<u32>());
+        if groups >= 2
+            && worker_budget >= needed_records
+            && scratch_bytes <= crate::working_set::bytes() / 16
+        {
+            use rayon::prelude::*;
+            let working_set = crate::working_set::current();
+            type GroupMaskResult = Result<(Vec<(usize, bool)>, usize), ManufacturingError>;
+            let per_group: Vec<GroupMaskResult> = (0..groups)
+                .into_par_iter()
+                .map(|group| {
+                    crate::working_set::scope(working_set, || {
+                        let mut local_anchors = AnchorWorkspace::default();
+                        local_anchors.set_budget(worker_budget);
+                        let mut scratch = super::anchors::EdgeCollectScratch::default();
+                        let mut local_work = 0usize;
+                        let mut out = Vec::with_capacity(to_check.len().div_ceil(groups));
+                        for slot in (group..to_check.len()).step_by(groups) {
+                            check_cancel(cancel)?;
+                            let idx = to_check[slot];
+                            let mut source = LowerSource::<P, C>::Shared(inventory, &mut scratch);
+                            let anchored = scan_with_source(
+                                std::slice::from_ref(&support_paths[idx]),
+                                &mut source,
+                                None,
+                                recipe,
+                                &mut local_anchors,
+                                &mut local_work,
+                                cancel,
+                                true,
+                            )?
+                            .is_none();
+                            out.push((idx, anchored));
+                        }
+                        Ok((out, local_work))
+                    })
+                })
+                .collect();
+            let mut total_work = 0usize;
+            let mut all_anchored = true;
+            for group_result in per_group {
+                let (entries, local_work) = group_result?;
+                total_work = total_work
+                    .checked_add(local_work)
+                    .ok_or_else(|| resource("support anchoring work counter overflow"))?;
+                for (idx, anchored) in entries {
+                    mask[idx] = anchored;
+                    all_anchored &= anchored;
+                }
+            }
+            *work = work
+                .checked_add(total_work)
+                .ok_or_else(|| resource("support anchoring work counter overflow"))?;
+            return Ok((all_anchored, mask));
+        }
+    }
+    let mut all_anchored = true;
+    for idx in to_check {
+        let anchored = scan_with_lower(
+            std::slice::from_ref(&support_paths[idx]),
+            lower,
+            None,
+            recipe,
+            anchors,
+            work,
+            cancel,
+            true,
+        )?
+        .is_none();
+        mask[idx] = anchored;
+        all_anchored &= anchored;
+    }
+    Ok((all_anchored, mask))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Retention binds original wall accounting, immutable lower/contact authority and caller-owned proof resources"
@@ -786,6 +960,42 @@ pub(super) fn retain_anchored<'a>(
         impl Iterator<Item = &'a DepositionPath> + Clone + Send + Sync,
     >,
     cells: Option<&super::established::CellContacts<'_, '_>>,
+    recipe: &PlanarPrintRecipe,
+    retained: usize,
+    owned_bytes: usize,
+    anchors: &mut AnchorWorkspace,
+    work: &mut usize,
+    cancel: &AtomicBool,
+) -> Result<RetainedSupport, ManufacturingError> {
+    retain_anchored_skipping(
+        paths,
+        wall_paths,
+        lower,
+        cells,
+        None,
+        recipe,
+        retained,
+        owned_bytes,
+        anchors,
+        work,
+        cancel,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Retention binds original wall accounting, immutable lower/contact authority, pre-proved skip mask and caller-owned proof resources"
+)]
+pub(super) fn retain_anchored_skipping<'a>(
+    paths: &mut Vec<DepositionPath>,
+    wall_paths: usize,
+    lower: &mut strokes::LowerStrokes<
+        'a,
+        impl Iterator<Item = &'a DepositionPath> + Clone + Send + Sync,
+        impl Iterator<Item = &'a DepositionPath> + Clone + Send + Sync,
+    >,
+    cells: Option<&super::established::CellContacts<'_, '_>>,
+    skip_anchored: Option<&[bool]>,
     recipe: &PlanarPrintRecipe,
     retained: usize,
     owned_bytes: usize,
@@ -808,8 +1018,10 @@ pub(super) fn retain_anchored<'a>(
         wall_paths,
         lower,
         cells,
+        skip_anchored,
         recipe,
         [original_units, original_bytes],
+        anchors,
         work,
         cancel,
     )? {
@@ -823,6 +1035,7 @@ pub(super) fn retain_anchored<'a>(
     for (path_index, path) in original.into_iter().enumerate() {
         anchors.set_budget(candidate_budget(paths, original_units, original_bytes)?);
         if !super::support_role(path.kind)
+            || skip_anchored.is_some_and(|mask| mask.get(path_index).copied().unwrap_or(false))
             || scan_with_lower(
                 std::slice::from_ref(&path),
                 lower,
@@ -960,6 +1173,30 @@ fn trim_row_ends<'a>(
     work: &mut usize,
     cancel: &AtomicBool,
 ) -> Result<Option<DepositionPath>, ManufacturingError> {
+    trim_row_ends_with(
+        path,
+        &mut LowerSource::Mutable(lower),
+        cells,
+        recipe,
+        anchors,
+        work,
+        cancel,
+    )
+}
+
+fn trim_row_ends_with<'a, P, C>(
+    path: &DepositionPath,
+    lower: &mut LowerSource<'a, '_, P, C>,
+    cells: Option<&super::established::CellContacts<'_, '_>>,
+    recipe: &PlanarPrintRecipe,
+    anchors: &mut AnchorWorkspace,
+    work: &mut usize,
+    cancel: &AtomicBool,
+) -> Result<Option<DepositionPath>, ManufacturingError>
+where
+    P: Iterator<Item = &'a DepositionPath> + Clone,
+    C: Iterator<Item = &'a DepositionPath> + Clone,
+{
     if !super::support_role(path.kind) || !matches!(path.width, WidthProfile::Constant { .. }) {
         return Ok(None);
     }
@@ -979,7 +1216,7 @@ fn trim_row_ends<'a>(
         if (b[0] - a[0]).hypot(b[1] - a[1]) < recipe.bead_width_mm {
             return Ok(None);
         }
-        let Some(failure) = scan_with_lower(
+        let Some(failure) = scan_with_source(
             std::slice::from_ref(&row),
             lower,
             cells,
@@ -1031,7 +1268,7 @@ fn straight_ends(points: &[[f64; 3]]) -> Option<[[f64; 3]; 2]> {
 const STRAIGHT_ROW_MM: f64 = 1e-6;
 
 /// Least support candidates per anchoring group.
-const ANCHOR_GROUP_PATHS: usize = 16;
+const ANCHOR_GROUP_PATHS: usize = 8;
 
 /// What anchoring decided for one staged path.
 enum Verdict {
@@ -1075,14 +1312,11 @@ fn run_fragment(path: &DepositionPath, first: usize, last: usize, width_mm: f64)
 }
 
 /// [`retain_anchored`] judged by groups of paths (every `groups`-th path)
-/// on separate threads, each with its own inventory over the same immutable
-/// lower strokes, then applied in path order. Each path's verdict depends
-/// only on that path and the lower strokes, so the result, the omitted
-/// length (summed in path order) and the charged work equal the serial
-/// pass. Groups are admitted as if every staged path were retained, the
-/// remaining records divided evenly between them; `None` (serial pass
-/// instead, with only its own charges) when the layer is too small to split
-/// or a group is not admitted.
+/// on separate threads sharing one immutable `NominalAnchorPaths` and its
+/// `EdgeGrid` (with per-thread `EdgeCollectScratch`), then applied in path
+/// order. Each path's verdict depends only on that path and the lower strokes,
+/// so the result, the omitted length (summed in path order) and the charged
+/// work equal the serial pass.
 #[expect(
     clippy::too_many_arguments,
     reason = "The serial pass's operands stay explicit beside its live inventory"
@@ -1090,10 +1324,12 @@ fn run_fragment(path: &DepositionPath, first: usize, last: usize, width_mm: f64)
 fn retain_in_groups<'a, P, C>(
     paths: &mut Vec<DepositionPath>,
     wall_paths: usize,
-    lower: &strokes::LowerStrokes<'a, P, C>,
+    lower: &mut strokes::LowerStrokes<'a, P, C>,
     cells: Option<&super::established::CellContacts<'_, '_>>,
+    skip_anchored: Option<&[bool]>,
     recipe: &PlanarPrintRecipe,
     [original_units, original_bytes]: [usize; 2],
+    anchors: &mut AnchorWorkspace,
     work: &mut usize,
     cancel: &AtomicBool,
 ) -> Result<Option<RetainedSupport>, ManufacturingError>
@@ -1104,9 +1340,15 @@ where
     use rayon::prelude::*;
     let candidates = paths
         .iter()
-        .filter(|path| super::support_role(path.kind))
+        .enumerate()
+        .filter(|&(index, path)| {
+            super::support_role(path.kind)
+                && !skip_anchored.is_some_and(|mask| mask.get(index).copied().unwrap_or(false))
+        })
         .count();
-    let groups = (candidates / ANCHOR_GROUP_PATHS).min(rayon::current_num_threads());
+    let groups = (candidates / ANCHOR_GROUP_PATHS)
+        .min(rayon::current_num_threads())
+        .min(16);
     if groups < 2 {
         return Ok(None);
     }
@@ -1120,6 +1362,40 @@ where
         return Ok(None);
     };
     let share = budget / groups;
+    // Build the nominal inventory and edge grid ONCE on the main thread when
+    // admitted, so worker threads share `&NominalAnchorPaths` without
+    // rebuilding `EdgeGrid` per group.
+    anchors.set_budget(budget);
+    let prepared_max_eligible = {
+        let floors = paths
+            .iter()
+            .enumerate()
+            .filter(|&(index, path)| {
+                super::support_role(path.kind)
+                    && !skip_anchored.is_some_and(|mask| mask.get(index).copied().unwrap_or(false))
+            })
+            .map(|(_, path)| super::anchors::LowerFloor {
+                z: path.physical_z_mm[0],
+                contacts: path.kind != DepositionKind::Support,
+                supplied: true,
+            });
+        lower.prepare_shared_floors(candidates, floors, anchors, cancel)?
+    };
+    let lower_ref: &strokes::LowerStrokes<'a, P, C> = &*lower;
+    let shared_inventory = prepared_max_eligible.and_then(|max_eligible| {
+        let inventory = lower_ref.shared_inventory()?;
+        let worker_budget = budget.saturating_sub(inventory.reserved_records()) / groups
+            + inventory.reserved_records();
+        let needed = inventory
+            .reserved_records()
+            .saturating_add(max_eligible.saturating_mul(2))
+            .saturating_add(64);
+        let scratch_bytes = groups
+            .saturating_mul(inventory.edge_count())
+            .saturating_mul(std::mem::size_of::<u32>());
+        (worker_budget >= needed && scratch_bytes <= crate::working_set::bytes() / 16)
+            .then_some((inventory, worker_budget))
+    });
     let contact_work =
         cells.map(|cells| cells.raster.work.load(std::sync::atomic::Ordering::Relaxed));
     let working_set = crate::working_set::current();
@@ -1128,7 +1404,9 @@ where
         .into_par_iter()
         .map(|group| {
             crate::working_set::scope(working_set, || {
-                let mut lower = lower.fresh();
+                let mut owned_lower = shared_inventory.is_none().then(|| lower_ref.fresh());
+                let mut scratch = super::anchors::EdgeCollectScratch::default();
+                let worker_budget = shared_inventory.map_or(share, |(_, wb)| wb);
                 let mut anchors = AnchorWorkspace::default();
                 let mut out = GroupVerdicts {
                     verdicts: Vec::new(),
@@ -1139,19 +1417,30 @@ where
                     .map_err(|_| resource("support anchoring verdicts allocation refused"))?;
                 for index in (group..staged.len()).step_by(groups) {
                     let path = &staged[index];
-                    anchors.set_budget(share);
                     if !super::support_role(path.kind)
-                        || scan_with_lower(
-                            std::slice::from_ref(path),
-                            &mut lower,
-                            cells,
-                            recipe,
-                            &mut anchors,
-                            &mut out.work,
-                            cancel,
-                            true,
-                        )?
-                        .is_none()
+                        || skip_anchored
+                            .is_some_and(|mask| mask.get(index).copied().unwrap_or(false))
+                    {
+                        out.verdicts.push((index, Verdict::Keep));
+                        continue;
+                    }
+                    anchors.set_budget(worker_budget);
+                    let mut source = match (shared_inventory, owned_lower.as_mut()) {
+                        (Some((inventory, _)), _) => LowerSource::Shared(inventory, &mut scratch),
+                        (None, Some(fresh)) => LowerSource::Mutable(fresh),
+                        (None, None) => unreachable!("owned_lower initialized when shared is None"),
+                    };
+                    if scan_with_source(
+                        std::slice::from_ref(path),
+                        &mut source,
+                        cells,
+                        recipe,
+                        &mut anchors,
+                        &mut out.work,
+                        cancel,
+                        true,
+                    )?
+                    .is_none()
                     {
                         out.verdicts.push((index, Verdict::Keep));
                         continue;
@@ -1171,10 +1460,10 @@ where
                             {
                                 return Ok(None);
                             }
-                            anchors.set_budget(share);
-                            if scan_with_lower(
+                            anchors.set_budget(worker_budget);
+                            if scan_with_source(
                                 std::slice::from_ref(&fragment),
-                                &mut lower,
+                                &mut source,
                                 cells,
                                 recipe,
                                 &mut anchors,
@@ -1205,10 +1494,10 @@ where
                         }
                     }
                     if index >= wall_paths {
-                        anchors.set_budget(share);
-                        if let Some(row) = trim_row_ends(
+                        anchors.set_budget(worker_budget);
+                        if let Some(row) = trim_row_ends_with(
                             path,
-                            &mut lower,
+                            &mut source,
                             cells,
                             recipe,
                             &mut anchors,

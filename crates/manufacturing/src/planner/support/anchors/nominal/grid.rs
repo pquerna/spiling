@@ -34,9 +34,38 @@ struct FloorCache {
     prefix: Option<Vec<usize>>,
 }
 
+#[derive(Default)]
+pub(in crate::planner::support) struct EdgeCollectScratch {
+    stamp: Vec<u32>,
+    query: u32,
+    pub(super) hits: Vec<u32>,
+}
+
+impl EdgeCollectScratch {
+    fn begin(&mut self, edges: usize) -> u32 {
+        self.hits.clear();
+        if self.stamp.len() < edges {
+            self.stamp.resize(edges, 0);
+        }
+        self.query = self.query.wrapping_add(1);
+        if self.query == 0 {
+            self.stamp.fill(0);
+            self.query = 1;
+        }
+        self.query
+    }
+
+    fn retained_bytes(&self) -> usize {
+        use super::super::super::vec_bytes;
+
+        vec_bytes(&self.stamp) + vec_bytes(&self.hits)
+    }
+}
+
 pub(super) struct EdgeGrid {
     origin: [f64; 2],
     cell: f64,
+    inv_cell: f64,
     dims: [usize; 2],
     offsets: Vec<u32>,
     entries: Vec<u32>,
@@ -50,9 +79,7 @@ pub(super) struct EdgeGrid {
     /// exceeds the zero-length projection screen, so endpoint projection
     /// cannot raise a typed refusal on any indexed edge.
     pub(super) all_xyz6_safe: bool,
-    stamp: Vec<u32>,
-    query: u32,
-    pub(super) hits: Vec<u32>,
+    pub(super) scratch: EdgeCollectScratch,
     floors: Vec<FloorCache>,
 }
 
@@ -65,8 +92,7 @@ impl EdgeGrid {
             + vec_bytes(&self.edges)
             + vec_bytes(&self.first_edge)
             + vec_bytes(&self.whole)
-            + vec_bytes(&self.stamp)
-            + vec_bytes(&self.hits)
+            + self.scratch.retained_bytes()
             + vec_bytes(&self.floors)
             + self
                 .floors
@@ -201,16 +227,19 @@ impl EdgeGrid {
         let mut grid = Self {
             origin: [0.0; 2],
             cell: 1.0,
+            inv_cell: 1.0,
             dims: [1, 1],
             offsets: Vec::new(),
             entries: Vec::new(),
-            stamp: vec![0; edges.len()],
+            scratch: EdgeCollectScratch {
+                stamp: vec![0; edges.len()],
+                query: 0,
+                hits: Vec::new(),
+            },
             edges,
             first_edge,
             whole,
             all_xyz6_safe,
-            query: 0,
-            hits: Vec::new(),
             floors: Vec::new(),
         };
         let reach = max_radius + 2.0 * COVER_SLACK_MM;
@@ -231,6 +260,7 @@ impl EdgeGrid {
             }
             grid.origin = lo;
             grid.cell = cell;
+            grid.inv_cell = 1.0 / cell;
             grid.dims = [
                 (extent[0] / cell).floor() as usize + 1,
                 (extent[1] / cell).floor() as usize + 1,
@@ -265,7 +295,7 @@ impl EdgeGrid {
             return Ok(None);
         }
         if let Some((count_edges, _)) = budget
-            && grid.hits.try_reserve_exact(count_edges).is_err()
+            && grid.scratch.hits.try_reserve_exact(count_edges).is_err()
         {
             return Ok(None);
         }
@@ -285,8 +315,9 @@ impl EdgeGrid {
         Ok(Some(grid))
     }
 
+    #[inline(always)]
     fn index(&self, value: f64, axis: usize) -> usize {
-        let cell = ((value - self.origin[axis]) / self.cell).floor();
+        let cell = ((value - self.origin[axis]) * self.inv_cell).floor();
         if cell <= 0.0 {
             0
         } else {
@@ -353,7 +384,7 @@ impl EdgeGrid {
             .whole
             .iter()
             .any(|&path| nominal[path as usize].eligible(floor));
-        if self.floors.len() == 8 {
+        if self.floors.len() == 64 {
             self.floors.remove(0);
         }
         self.floors.push(FloorCache {
@@ -364,6 +395,31 @@ impl EdgeGrid {
         });
         let position = self.floors.len() - 1;
         (position, total_eligible, has_whole)
+    }
+
+    /// Ensure floor metadata (and fallback prefix if whole paths or non-XYZ6
+    /// edges exist) is populated for immutable shared queries.
+    pub(super) fn prepare_floor(
+        &mut self,
+        floor: super::LowerFloor,
+        nominal: &[super::NominalPath<'_>],
+    ) -> usize {
+        let (position, total_eligible, has_whole) = self.floor_info(floor, nominal);
+        if !self.all_xyz6_safe || has_whole {
+            self.ensure_prefix(position, floor, nominal);
+        }
+        total_eligible
+    }
+
+    pub(super) fn cached_floor(&self, floor: super::LowerFloor) -> Option<(usize, usize, bool)> {
+        let key = (floor.z.to_bits(), floor.contacts, floor.supplied);
+        self.floors
+            .iter()
+            .position(|entry| entry.key == key)
+            .map(|position| {
+                let entry = &self.floors[position];
+                (position, entry.total_eligible, entry.has_whole)
+            })
     }
 
     /// Lazily build and return the z-eligible edge prefix array for the ordered
@@ -396,20 +452,21 @@ impl EdgeGrid {
             .expect("prefix ensured")
     }
 
+    pub(super) fn prefix_opt(&self, position: usize) -> Option<&[usize]> {
+        self.floors[position].prefix.as_deref()
+    }
+
     /// Collect global edges whose unchanged per-edge broad box admits the
-    /// candidate, restricted to z-eligible indexed paths, without sorting.
-    pub(super) fn collect_unsorted(
-        &mut self,
+    /// candidate, restricted to z-eligible indexed paths, without sorting,
+    /// into caller-owned scratch so `&self` can be shared across threads.
+    pub(super) fn collect_unsorted_into(
+        &self,
         candidate: AnchorCandidate,
         floor: super::LowerFloor,
         nominal: &[super::NominalPath<'_>],
+        scratch: &mut EdgeCollectScratch,
     ) {
-        self.hits.clear();
-        self.query = self.query.wrapping_add(1);
-        if self.query == 0 {
-            self.stamp.fill(0);
-            self.query = 1;
-        }
+        let query = scratch.begin(self.edges.len());
         let [a, b] = candidate.endpoints_mm;
         let a2 = [a[0], a[1]];
         let b2 = [b[0], b[1]];
@@ -424,13 +481,12 @@ impl EdgeGrid {
         let delta = [b2[0] - a2[0], b2[1] - a2[1]];
         // An axial stroke already has the tighter world-axis box below.
         let frame = (delta[0] != 0.0 && delta[1] != 0.0).then(|| {
-            let length = delta[0].hypot(delta[1]);
+            let length = (delta[0] * delta[0] + delta[1] * delta[1]).sqrt();
             let unit = [delta[0] / length, delta[1] / length];
             ([dot(unit, a2), cross(unit, a2), dot(unit, b2)], unit)
         });
-        let mut hits = std::mem::take(&mut self.hits);
-        let query = self.query;
-        let mut stamp = std::mem::take(&mut self.stamp);
+        let hits = &mut scratch.hits;
+        let stamp = &mut scratch.stamp;
         self.cover(a2, b2, radius, |cell| {
             let range = self.offsets[cell] as usize..self.offsets[cell + 1] as usize;
             for &index in &self.entries[range] {
@@ -469,8 +525,30 @@ impl EdgeGrid {
                 hits.push(index);
             }
         });
-        self.stamp = stamp;
-        self.hits = hits;
+    }
+
+    pub(super) fn collect_into(
+        &self,
+        candidate: AnchorCandidate,
+        floor: super::LowerFloor,
+        nominal: &[super::NominalPath<'_>],
+        scratch: &mut EdgeCollectScratch,
+    ) {
+        self.collect_unsorted_into(candidate, floor, nominal, scratch);
+        scratch.hits.sort_unstable();
+    }
+
+    /// Collect global edges whose unchanged per-edge broad box admits the
+    /// candidate, restricted to z-eligible indexed paths, without sorting.
+    pub(super) fn collect_unsorted(
+        &mut self,
+        candidate: AnchorCandidate,
+        floor: super::LowerFloor,
+        nominal: &[super::NominalPath<'_>],
+    ) {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        self.collect_unsorted_into(candidate, floor, nominal, &mut scratch);
+        self.scratch = scratch;
     }
 
     /// Ascending global edges whose unchanged per-edge broad box admits the
@@ -482,7 +560,7 @@ impl EdgeGrid {
         nominal: &[super::NominalPath<'_>],
     ) {
         self.collect_unsorted(candidate, floor, nominal);
-        self.hits.sort_unstable();
+        self.scratch.hits.sort_unstable();
     }
 }
 

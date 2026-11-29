@@ -2886,43 +2886,32 @@ fn reconcile_layer_roots(
         )?);
         let (prior, remaining) = layers.split_at_mut(index);
         let layer = remaining.first_mut().expect("final support layer");
-        let mut continuing = true;
-        if index > 0 {
-            // One lower inventory for every path on this layer.
-            let mut lower = strokes::LowerStrokes::new(
-                prior[index - 1]
-                    .paths
-                    .iter()
-                    .filter(|path| support_role(path.kind)),
-                std::iter::empty(),
-            );
-            // Bulk support never reads part contacts. Its raster admission
-            // still applies when the ordered lower support roads survived.
-            for path in layer
+        if index == 0 {
+            return Ok(true);
+        }
+        // One lower inventory for every path on this layer, reused across the
+        // initial continuing check and any subsequent retention pass.
+        let mut lower = strokes::LowerStrokes::new(
+            prior[index - 1]
                 .paths
                 .iter()
-                .take_while(|path| support_role(path.kind))
-            {
-                if lower_support_unchanged && path.kind == DepositionKind::Support {
-                    continue;
-                }
-                if raster::scan_with_lower(
-                    std::slice::from_ref(path),
-                    &mut lower,
-                    None,
-                    recipe,
-                    anchors,
-                    work,
-                    cancel,
-                    true,
-                )?
-                .is_some()
-                {
-                    continuing = false;
-                    break;
-                }
-            }
-        }
+                .filter(|path| support_role(path.kind)),
+            std::iter::empty(),
+        );
+        let support_count = layer
+            .paths
+            .iter()
+            .take_while(|path| support_role(path.kind))
+            .count();
+        let (continuing, anchored_mask) = raster::scan_anchored_mask(
+            &layer.paths[..support_count],
+            lower_support_unchanged,
+            &mut lower,
+            recipe,
+            anchors,
+            work,
+            cancel,
+        )?;
         if continuing {
             return Ok(true);
         }
@@ -2955,6 +2944,7 @@ fn reconcile_layer_roots(
             let mut donors = Vec::new();
             let contact_cells = match contact_raster.as_ref().zip(part_contact) {
                 Some((raster, proposal)) => {
+                    let mut donor_layers = Vec::new();
                     for &root_index in &proposal.roots {
                         let Root::Part {
                             object_layer,
@@ -2990,7 +2980,7 @@ fn reconcile_layer_roots(
                             },
                             trace,
                         )?;
-                        extra_cache.store(cached_bytes - cached_before, Relaxed);
+                        extra_cache.store(cached_bytes.saturating_sub(cached_before), Relaxed);
                         // Keep the exact contact predicate's original root order.
                         reserve_owned(
                             &mut donors,
@@ -2998,8 +2988,11 @@ fn reconcile_layer_roots(
                             outside.saturating_add(extra_cache.load(Relaxed)),
                         )?;
                         donors.extend_from_slice(prepared);
+                        donor_layers.push(object_layer);
                     }
-                    let cells = established::inward_donors(raster, &donors)?;
+                    let (cells, cached_bytes) =
+                        donor_cache.inward_cells(&donor_layers, &donors, raster)?;
+                    extra_cache.store(cached_bytes.saturating_sub(cached_before), Relaxed);
                     *work = work.saturating_add(raster.take_work());
                     Some(cells)
                 }
@@ -3011,17 +3004,12 @@ fn reconcile_layer_roots(
                 .map(|(raster, cells)| established::CellContacts::new(raster, cells, &donors, None))
                 .transpose()?;
             let old_segments = path_segments(&layer.paths);
-            let kept = raster::retain_anchored(
+            let kept = raster::retain_anchored_skipping(
                 &mut layer.paths,
                 wall_paths[index],
-                &mut strokes::LowerStrokes::new(
-                    prior[index - 1]
-                        .paths
-                        .iter()
-                        .filter(|path| support_role(path.kind)),
-                    std::iter::empty(),
-                ),
+                &mut lower,
                 contacts.as_ref(),
+                Some(&anchored_mask),
                 recipe,
                 retained_units,
                 outside

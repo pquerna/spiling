@@ -1237,9 +1237,16 @@ impl Raster<'_> {
         let row_last = row0 + rows - 1;
         let col_origin = ledge.word0 * 64;
         let col_last = (col_origin + width * 64).min(frame.cols) - 1;
+        let ledge_x0 = frame.x(col_origin as f64);
+        let ledge_x1 = frame.x((col_last + 1) as f64);
+        let ledge_y0 = frame.y(row0 as f64);
+        let ledge_y1 = frame.y((row_last + 1) as f64);
 
         let stamp_capsule = |data: &mut [u64], a: [f64; 2], b: [f64; 2], radius: f64| {
             if radius <= 0.0 {
+                return;
+            }
+            if a[0].max(b[0]) + radius < ledge_x0 || a[0].min(b[0]) - radius > ledge_x1 {
                 return;
             }
             let r_lo = ((a[1].min(b[1]) - radius - frame.origin[1]) * inv - 0.5).ceil();
@@ -1251,6 +1258,12 @@ impl Raster<'_> {
             let r_hi = (r_hi.min(row_last as f64) as usize).min(row_last);
             let cap = Capsule::new(a, b, radius);
             for row in r_lo..=r_hi {
+                let local_row = row - row0;
+                // Skip rows where the ledge itself has zero bits set.
+                let ledge_row = &ledge.data[local_row * width..(local_row + 1) * width];
+                if ledge_row.iter().all(|&w| w == 0) {
+                    continue;
+                }
                 let my = frame.y(row as f64 + 0.5);
                 let Some((x_lo, x_hi)) = cap.band([my, my]) else {
                     continue;
@@ -1263,7 +1276,7 @@ impl Raster<'_> {
                 let c_lo = (c_lo.max(col_origin as f64) as usize).max(col_origin);
                 let c_hi = (c_hi.min(col_last as f64) as usize).min(col_last);
                 if c_lo <= c_hi {
-                    let row_slice = &mut data[(row - row0) * width..(row - row0 + 1) * width];
+                    let row_slice = &mut data[local_row * width..(local_row + 1) * width];
                     set_range(row_slice, c_lo - col_origin, c_hi - col_origin + 1);
                 }
             }
@@ -1306,6 +1319,13 @@ impl Raster<'_> {
             }
             let CapsuleInput { a, b, radius } = *capsule;
             if !(a.iter().chain(&b).all(|v| v.is_finite()) && radius.is_finite() && radius > 0.0) {
+                continue;
+            }
+            if a[0].max(b[0]) + radius < ledge_x0
+                || a[0].min(b[0]) - radius > ledge_x1
+                || a[1].max(b[1]) + radius < ledge_y0
+                || a[1].min(b[1]) - radius > ledge_y1
+            {
                 continue;
             }
             max_radius = max_radius.max(radius);

@@ -25,6 +25,10 @@ struct DonorSlot {
 pub(super) struct DonorCache {
     slots: Vec<DonorSlot>,
     donor_bytes: usize,
+    /// Cached `inward_donors` bitsets keyed by the exact ordered donor-layer
+    /// sequence, evicted as soon as any constituent donor layer is released.
+    inward_cache: Vec<(Vec<usize>, super::grid::Bits)>,
+    inward_bytes: usize,
 }
 
 pub(super) struct DonorInput<'a> {
@@ -61,11 +65,54 @@ impl DonorCache {
         Ok(Self {
             slots,
             donor_bytes: 0,
+            inward_cache: Vec::new(),
+            inward_bytes: 0,
         })
     }
 
     pub(super) fn bytes(&self) -> usize {
-        vec_bytes(&self.slots).saturating_add(self.donor_bytes)
+        vec_bytes(&self.slots)
+            .saturating_add(self.donor_bytes)
+            .saturating_add(self.inward_bytes)
+    }
+
+    /// Return cached `inward_donors` cells for `donor_layers` (building once
+    /// if absent), keeping memory strictly accounted and released on last use.
+    pub(super) fn inward_cells(
+        &mut self,
+        donor_layers: &[usize],
+        donors: &[Donor],
+        raster: &super::grid::Raster<'_>,
+    ) -> Result<(super::grid::Bits, usize), ManufacturingError> {
+        if let Some((_, cached)) = self
+            .inward_cache
+            .iter()
+            .find(|(key, _)| key.as_slice() == donor_layers)
+        {
+            return Ok((cached.clone(), self.bytes()));
+        }
+        let built = established::inward_donors(raster, donors)?;
+        let entry_bytes = built
+            .bytes()
+            .saturating_add(std::mem::size_of_val(donor_layers));
+        // Only cache non-empty reusable donor sets when byte-admitted.
+        if !donor_layers.is_empty() && (raster.admit)(entry_bytes).is_ok() {
+            if self.inward_cache.len() >= 8 {
+                let (old_key, old_bits) = self.inward_cache.remove(0);
+                self.inward_bytes = self.inward_bytes.saturating_sub(
+                    old_bits
+                        .bytes()
+                        .saturating_add(old_key.capacity() * std::mem::size_of::<usize>()),
+                );
+            }
+            let key = donor_layers.to_vec();
+            let added = built
+                .bytes()
+                .saturating_add(key.capacity() * std::mem::size_of::<usize>());
+            self.inward_bytes = self.inward_bytes.saturating_add(added);
+            self.inward_cache.push((key, built.clone()));
+        }
+        Ok((built, self.bytes()))
     }
 
     /// The donor layer, the immediately lower deposition and its selected
@@ -84,7 +131,6 @@ impl DonorCache {
             raster,
             owned_bytes,
         } = input;
-        let slot_bytes = vec_bytes(&self.slots);
         let slot = &mut self.slots[target];
         if matches!(slot.receipt, Receipt::Pending) {
             let started = trace.start();
@@ -102,8 +148,9 @@ impl DonorCache {
             slot.receipt = Receipt::Ready(donors);
             trace.finish(LayerStep::DonorPreparation, target, started);
         }
-        match &slot.receipt {
-            Receipt::Ready(donors) => Ok((donors, slot_bytes.saturating_add(self.donor_bytes))),
+        let total_bytes = self.bytes();
+        match &self.slots[target].receipt {
+            Receipt::Ready(donors) => Ok((donors, total_bytes)),
             Receipt::Pending | Receipt::Released => Err(error(
                 ManufacturingErrorCode::NativeAnalysisIndeterminate,
                 "final part donors were requested after their last receiver",
@@ -128,6 +175,17 @@ impl DonorCache {
                         std::mem::replace(&mut slot.receipt, Receipt::Released)
                 {
                     self.donor_bytes -= vec_bytes(&donors);
+                    self.inward_cache.retain(|(key, bits)| {
+                        if key.contains(&object_layer) {
+                            self.inward_bytes = self.inward_bytes.saturating_sub(
+                                bits.bytes()
+                                    .saturating_add(key.capacity() * std::mem::size_of::<usize>()),
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    });
                 }
             }
         }
