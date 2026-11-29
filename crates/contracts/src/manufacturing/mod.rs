@@ -50,6 +50,13 @@ mod resolution;
 pub use resolution::*;
 mod columns;
 pub use columns::encode_bundle;
+pub mod plan_arena;
+pub use plan_arena::{
+    ArenaPathInput, DEFAULT_TARGET_PAGE_POINTS, HeightEntry, PLAN_ARENA_MAGIC, PLAN_ARENA_REVISION,
+    PlanArena, PlanArenaBuilder, PlanLayerRow, PlanPathRow, PointPage, path_flags,
+};
+pub mod region_arena;
+pub use region_arena::RegionArena;
 mod diaphragm;
 mod web_roof;
 pub use diaphragm::*;

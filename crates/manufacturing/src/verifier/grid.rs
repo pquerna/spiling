@@ -3,6 +3,7 @@ use spiling_contracts::manufacturing::{
     ManufacturingError, ManufacturingErrorCode, SUPPORT_GRID_CELL_XYZ6,
     program_coordinates::xyz6_coordinate_error_mm,
 };
+use spiling_contracts::units::{MAX_NM, NM_PER_MM, Nm};
 use spiling_geometry::PlanarCapsuleMm;
 use std::cmp::Ordering;
 use std::sync::atomic::AtomicBool;
@@ -12,7 +13,7 @@ mod clearance;
 pub(super) use clearance::{Clearance, RoadInput};
 
 const CELL_TICKS: i64 = SUPPORT_GRID_CELL_XYZ6 as i64;
-const MAX_XYZ6_TICKS: i64 = 1 << 52;
+const MAX_XYZ6_TICKS: i64 = MAX_NM;
 
 type Point = [i64; 2];
 
@@ -26,31 +27,18 @@ fn validate_cell_size(recorded: u32) -> Result<(), ManufacturingError> {
 }
 
 pub(super) fn xyz6_ticks(text: &str) -> Result<i64, &'static str> {
-    let unsigned = text
-        .strip_prefix('+')
-        .or_else(|| text.strip_prefix('-'))
-        .unwrap_or(text);
-    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-    let range_error = "command coordinate exceeds the exact XYZ6 grid range";
-    let whole = whole.parse::<i64>().map_err(|_| range_error)?;
-    let fraction_ticks = if fraction.is_empty() {
-        0
-    } else {
-        let digits = u32::try_from(fraction.len()).map_err(|_| range_error)?;
-        let padding = 6u32.checked_sub(digits).ok_or(range_error)?;
-        fraction.parse::<i64>().map_err(|_| range_error)? * 10i64.pow(padding)
-    };
-    let ticks = whole
-        .checked_mul(1_000_000)
-        .and_then(|scaled| scaled.checked_add(fraction_ticks))
-        .filter(|magnitude| (0..=MAX_XYZ6_TICKS).contains(magnitude))
-        .ok_or(range_error)?;
-    Ok(if text.starts_with('-') { -ticks } else { ticks })
+    Nm::parse_decimal_mm(text)
+        .map(Nm::raw)
+        .map_err(|_| "command coordinate exceeds the exact XYZ6 grid range")
 }
 
 pub(super) fn virtual_arc_xyz6(point: [f64; 3], decoded_z: i64) -> [i64; 3] {
     let [x, y, _] = point;
-    let [x, y] = [x, y].map(|coordinate| (coordinate * 1_000_000.0).round() as i64);
+    let [x, y] = [x, y].map(|coordinate| {
+        Nm::from_mm(coordinate)
+            .map(Nm::raw)
+            .unwrap_or_else(|_| (coordinate * NM_PER_MM as f64).round() as i64)
+    });
     [x, y, decoded_z]
 }
 

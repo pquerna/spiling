@@ -8,7 +8,7 @@ use spiling_contracts::manufacturing::{
 };
 use std::sync::atomic::AtomicBool;
 
-const TICKS_PER_MM: f64 = 1_000_000.0;
+const TICKS_PER_MM: f64 = spiling_contracts::units::NM_PER_MM as f64;
 const FRACTION_TICKS: u64 = 1 << 53;
 
 #[derive(Clone, Copy)]

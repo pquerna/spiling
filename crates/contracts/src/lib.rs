@@ -23,6 +23,7 @@ pub mod process;
 pub mod project;
 pub mod stock;
 pub mod surface;
+pub mod units;
 pub use native::{
     NativeOperationView, domain_error, domain_status, native_metadata, native_operation_view,
     native_result,
