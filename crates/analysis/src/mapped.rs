@@ -14,7 +14,7 @@ pub(crate) fn stiffness(
     if tensor.iter().flatten().any(|value| !value.is_finite()) {
         return Err("InvalidMappedCell: nonfinite constitutive tensor".into());
     }
-    let mut matrix = vec![0.0; 81 * 81];
+    let mut samples = Vec::with_capacity(75);
     let mut error = None;
     chart::quadrature(midpoint_weight, |point, weight| {
         if error.is_some() {
@@ -27,36 +27,12 @@ pub(crate) fn stiffness(
                 return;
             }
         };
-        let mut kinematic = [[0.0; 81]; 6];
-        for (node, gradient) in mapped.gradients.iter().enumerate() {
-            for axis in 0..3 {
-                kinematic[axis][3 * node + axis] = gradient[axis];
-            }
-            for (strain, (first, second)) in [(1, 2), (0, 2), (0, 1)].into_iter().enumerate() {
-                kinematic[3 + strain][3 * node + first] = gradient[second];
-                kinematic[3 + strain][3 * node + second] = gradient[first];
-            }
-        }
-        let constitutive: [[f64; 81]; 6] = std::array::from_fn(|row| {
-            std::array::from_fn(|dof| {
-                (0..6)
-                    .map(|column| tensor[row][column] * kinematic[column][dof])
-                    .sum()
-            })
-        });
-        for row in 0..81 {
-            for column in 0..=row {
-                matrix[81 * row + column] += weight
-                    * mapped.determinant
-                    * (0..6)
-                        .map(|strain| kinematic[strain][row] * constitutive[strain][column])
-                        .sum::<f64>();
-            }
-        }
+        samples.push((mapped.gradients, weight * mapped.determinant));
     });
     if let Some(reason) = error {
         return Err(reason);
     }
+    let matrix = element::stiffness_from_quadrature(tensor, &samples);
     if matrix.iter().any(|value| !value.is_finite()) {
         return Err("UnresolvedJacobian: nonfinite mapped stiffness integral".into());
     }

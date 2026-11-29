@@ -287,20 +287,18 @@ impl Interval {
         }
         // Divide endpoints directly: forming 1/denominator first can overflow
         // even when a ratio of two subnormal homogeneous coefficients is finite.
-        let quotients = [
-            self.lo / other.lo,
-            self.lo / other.hi,
-            self.hi / other.lo,
-            self.hi / other.hi,
-        ];
-        if quotients.into_iter().any(f64::is_nan) {
+        let q1 = self.lo / other.lo;
+        let q2 = self.lo / other.hi;
+        let q3 = self.hi / other.lo;
+        let q4 = self.hi / other.hi;
+        if q1.is_nan() || q2.is_nan() || q3.is_nan() || q4.is_nan() {
             return Err(GeometryError::new(
                 GeometryErrorCode::ConditioningFailure,
                 "indeterminate interval quotient",
             ));
         }
-        let lo = quotients.into_iter().fold(f64::INFINITY, f64::min);
-        let hi = quotients.into_iter().fold(f64::NEG_INFINITY, f64::max);
+        let lo = q1.min(q2).min(q3).min(q4);
+        let hi = q1.max(q2).max(q3).max(q4);
         Ok(Self {
             lo: down(lo),
             hi: up(hi),

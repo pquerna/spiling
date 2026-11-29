@@ -65,6 +65,20 @@ pub(super) fn tessellate(
             faces: candidates,
             stats,
         } = candidate::plan(definition, tolerance, PROOF_BYTES, work, cancel)?;
+        let total_vertices: u64 = candidates.iter().map(|c| c.positions.len() as u64).sum();
+        let total_triangles: u64 = candidates.iter().map(|c| c.triangles.len() as u64).sum();
+        let min_packed_bytes = (spiling_contracts::display::MESH_HEADER_BYTES as u64)
+            .saturating_add(total_vertices.saturating_mul(24))
+            .saturating_add(total_triangles.saturating_mul(16));
+        if total_vertices > u64::from(budget.vertices)
+            || total_triangles > u64::from(budget.triangles)
+            || min_packed_bytes > u64::from(budget.bytes)
+        {
+            return Err(resource(format!(
+                "preview candidate ({total_vertices} vertices, {total_triangles} triangles, >={min_packed_bytes} bytes) exceeds display budget ({} bytes)",
+                budget.bytes
+            )));
+        }
         let trim = edge_deviation(definition, &kernel, &edges, work, cancel)?;
         if !trim.is_finite() || trim < 0.0 {
             return Err(invalid("preview edge has no finite measured deviation"));

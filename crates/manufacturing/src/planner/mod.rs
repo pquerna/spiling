@@ -1754,6 +1754,8 @@ fn admit_schedule<'model>(
                             retained_points: retained_wall_points,
                             owned_bytes: wall_owned_bytes,
                         },
+                        envelope_key,
+                        wall_memo,
                         neighborhoods.work_mut(),
                         cancel,
                     ).map_err(|mut failure| {
@@ -4096,7 +4098,7 @@ fn prefill_walls(
                         cancel,
                     )
                     .and_then(|required| {
-                        construction.walls(
+                        walls::plan_section_walls(
                             walls::WallRequest {
                                 material: &sections[current].material,
                                 required: &required,
@@ -4157,18 +4159,52 @@ fn material_hash(material: &MultiPolygon<f64>) -> u64 {
 
 type MemoEntry = (Arc<MultiPolygon<f64>>, [u64; 4], Arc<walls::WallPlan>);
 
+type DomainMemoEntry = (MultiPolygon<f64>, [u64; 5], walls::WallPlan);
+
 /// Wall plans by bit-identical material and width envelope, kept across
 /// schedule retries of one lane. Hashing only buckets; equality decides.
 #[derive(Default)]
 pub(super) struct WallMemo {
     plans: std::collections::HashMap<u64, Vec<MemoEntry>>,
+    domain_plans: std::collections::HashMap<u64, Vec<DomainMemoEntry>>,
 }
 
 impl WallMemo {
     fn payload_bytes(&self) -> usize {
-        self.plans.values().flatten().fold(0usize, |total, entry| {
+        let base = self.plans.values().flatten().fold(0usize, |total, entry| {
             total.saturating_add(entry.2.retained_bytes)
-        })
+        });
+        self.domain_plans
+            .values()
+            .flatten()
+            .fold(base, |total, entry| {
+                total.saturating_add(entry.2.retained_bytes)
+            })
+    }
+
+    fn find_domain(&self, material: &MultiPolygon<f64>, key: [u64; 5]) -> Option<&walls::WallPlan> {
+        self.domain_plans
+            .get(&material_hash(material))?
+            .iter()
+            .find(|(m, k, _)| *k == key && m.0 == material.0)
+            .map(|(_, _, plan)| plan)
+    }
+
+    fn insert_domain(
+        &mut self,
+        material: &MultiPolygon<f64>,
+        key: [u64; 5],
+        plan: walls::WallPlan,
+    ) {
+        if (self.payload_bytes().saturating_add(plan.retained_bytes)) as u64
+            > crate::working_set::bytes_u64() / 4
+        {
+            return;
+        }
+        self.domain_plans
+            .entry(material_hash(material))
+            .or_default()
+            .push((material.clone(), key, plan));
     }
 
     fn find(

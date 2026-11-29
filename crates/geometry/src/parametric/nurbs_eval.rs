@@ -440,6 +440,11 @@ pub(crate) fn validate_knots(
 
 /// Cox-de Boor on one literal nonzero knot span. Recurrences and knot differences
 /// are interval operations; no Bezier conversion or rounded control net is trusted.
+/// Writes active rows into `values[..=degree]`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Out-parameter avoids returning a 2 KiB stack array by value across hot NURBS span evaluations"
+)]
 pub(crate) fn basis_jet(
     knots: &[f64],
     degree: usize,
@@ -448,36 +453,49 @@ pub(crate) fn basis_jet(
     order: usize,
     work: &GeometryWorkBudget,
     cancel: &AtomicBool,
-) -> Result<[[Interval; 4]; MAX_INTERVAL_DEGREE + 2], GeometryError> {
+    values: &mut [[Interval; 4]; MAX_INTERVAL_DEGREE + 2],
+) -> Result<(), GeometryError> {
     let t = Interval::new(range[0], range[1])?;
-    let mut values = [[ZERO; 4]; MAX_INTERVAL_DEGREE + 2];
+    let total_steps = (degree * (degree + 3) / 2) as u64;
+    if total_steps != 0 {
+        work.charge(total_steps, cancel)?;
+    }
+    for row in &mut values[..degree + 1] {
+        *row = [ZERO; 4];
+    }
     values[degree][0] = Interval::point(1.0);
     let start = span - degree;
-    for d in 1..=degree {
-        for j in degree - d..=degree {
-            work.charge(1, cancel)?;
+    for d in 1..degree + 1 {
+        let j_min = degree - d;
+        for j in j_min..degree + 1 {
             let i = start + j;
             let mut value = [ZERO; 4];
-            for (next, a, b, slope) in [(j, i, i + d, 1.0), (j + 1, i + 1, i + d + 1, -1.0)] {
-                if knots[a] == knots[b] {
-                    continue;
+            if j > j_min && knots[i] != knots[i + d] {
+                let denominator = Interval::point(knots[i + d]).sub(Interval::point(knots[i]));
+                let factor = t.sub(Interval::point(knots[i])).div(denominator)?;
+                let prev = values[j];
+                value[0] = value[0].add(factor.mul(prev[0]));
+                if order > 0 {
+                    let derivative = Interval::point(1.0).div(denominator)?;
+                    for n in 1..order + 1 {
+                        value[n] = value[n]
+                            .add(factor.mul(prev[n]))
+                            .add(Interval::point(n as f64).mul(derivative).mul(prev[n - 1]));
+                    }
                 }
-                let denominator = Interval::point(knots[b]).sub(Interval::point(knots[a]));
-                let factor = if slope > 0.0 {
-                    t.sub(Interval::point(knots[a]))
-                } else {
-                    Interval::point(knots[b]).sub(t)
-                }
-                .div(denominator)?;
-                let derivative = Interval::point(slope).div(denominator)?;
-                for n in 0..=order {
-                    value[n] = value[n].add(factor.mul(values[next][n]));
-                    if n > 0 {
-                        value[n] = value[n].add(
-                            Interval::point(n as f64)
-                                .mul(derivative)
-                                .mul(values[next][n - 1]),
-                        );
+            }
+            if j < degree && knots[i + 1] != knots[i + d + 1] {
+                let denominator =
+                    Interval::point(knots[i + d + 1]).sub(Interval::point(knots[i + 1]));
+                let factor = Interval::point(knots[i + d + 1]).sub(t).div(denominator)?;
+                let prev = values[j + 1];
+                value[0] = value[0].add(factor.mul(prev[0]));
+                if order > 0 {
+                    let derivative = Interval::point(-1.0).div(denominator)?;
+                    for n in 1..order + 1 {
+                        value[n] = value[n]
+                            .add(factor.mul(prev[n]))
+                            .add(Interval::point(n as f64).mul(derivative).mul(prev[n - 1]));
                     }
                 }
             }
@@ -486,7 +504,7 @@ pub(crate) fn basis_jet(
             values[j] = value;
         }
     }
-    Ok(values)
+    Ok(())
 }
 
 pub(crate) fn binomial(n: usize, k: usize) -> f64 {
@@ -594,28 +612,31 @@ pub(super) fn evaluate_nurbs_surface_tensor_about(
     let v_spans = closed_span_range(vk, q, nv, uv[1], work, cancel)?;
     let mut result: Option<SurfaceTensor> = None;
     let mut derivative_controls = [[[ZERO; 3]; 4]; 4];
+    let mut ub = [[ZERO; 4]; MAX_INTERVAL_DEGREE + 2];
+    let mut vb = [[ZERO; 4]; MAX_INTERVAL_DEGREE + 2];
     for us in u_spans {
-        work.charge(1, cancel)?;
+        work.charge_mut(1, cancel)?;
         if uk[us] == uk[us + 1] || uk[us] > uv[0][1] || uk[us + 1] < uv[0][0] {
             continue;
         }
         let ur = [uv[0][0].max(uk[us]), uv[0][1].min(uk[us + 1])];
-        let ub = basis_jet(uk, p, us, ur, order, work, cancel)?;
+        basis_jet(uk, p, us, ur, order, work, cancel, &mut ub)?;
         for vs in v_spans.clone() {
-            work.charge(1, cancel)?;
+            work.charge_mut(1, cancel)?;
             if vk[vs] == vk[vs + 1] || vk[vs] > uv[1][1] || vk[vs + 1] < uv[1][0] {
                 continue;
             }
             let vr = [uv[1][0].max(vk[vs]), uv[1][1].min(vk[vs + 1])];
-            let vb = basis_jet(vk, q, vs, vr, order, work, cancel)?;
+            basis_jet(vk, q, vs, vr, order, work, cancel, &mut vb)?;
             // Unit weights on every coefficient active on this knot rectangle make its
             // denominator the basis partition of unity: the span is exactly polynomial (the
             // kernel stores even an unweighted record spline this way).
             let rational = stored_rational && {
                 let mut weighted = false;
-                'net: for i in 0..=p {
-                    for j in 0..=q {
-                        work.charge(1, cancel)?;
+                let mut checked = 0u64;
+                'net: for i in 0..p + 1 {
+                    for j in 0..q + 1 {
+                        checked += 1;
                         let c = surface
                             .cpt(us - p + i, vs - q + j)
                             .map_err(|_| conditioning("missing native control point"))?;
@@ -625,6 +646,7 @@ pub(super) fn evaluate_nurbs_surface_tensor_about(
                         }
                     }
                 }
+                work.charge_mut(checked, cancel)?;
                 weighted
             };
             let mut h = [[[ZERO; 4]; 4]; 4];
@@ -634,8 +656,8 @@ pub(super) fn evaluate_nurbs_surface_tensor_about(
             // On a full-multiplicity knot line the basis is exactly one-hot: recentre on that
             // active coefficient so the line reproduces its own row exactly (a row on a carrier
             // level stays on it), instead of carrying the span's first row through the quotient.
-            let hot_u = one_hot(&ub[..=p]);
-            let hot_v = one_hot(&vb[..=q]);
+            let hot_u = one_hot(&ub[..p + 1]);
+            let hot_v = one_hot(&vb[..q + 1]);
             let center = if hot_u.is_some() || hot_v.is_some() {
                 surface
                     .cpt(us - p + hot_u.unwrap_or(0), vs - q + hot_v.unwrap_or(0))
@@ -665,14 +687,14 @@ pub(super) fn evaluate_nurbs_surface_tensor_about(
             // repeats along an active axis has zero derivatives in that axis.
             // Compare RAW coefficients, before recentering widens them.
             let mut invariant = [if order == 0 { 0_u8 } else { 15_u8 }; 2];
+            let mut span_work = ((p + 1) * (q + 1)) as u64;
             #[expect(
                 clippy::needless_range_loop,
                 reason = "Keep u/v coefficient, basis and invariant-row indices aligned throughout the homogeneous tensor accumulation"
             )]
-            for i in 0..=p {
+            for i in 0..p + 1 {
                 let mut row_first = [0.0; 4];
-                for j in 0..=q {
-                    work.charge(1, cancel)?;
+                for j in 0..q + 1 {
                     let c = if i == 0 && j == 0 {
                         anchor
                     } else {
@@ -693,7 +715,7 @@ pub(super) fn evaluate_nurbs_surface_tensor_about(
                         Interval::new(a, a)?;
                     }
                     if i > 0 && invariant[0] != 0 {
-                        work.charge(1, cancel)?;
+                        span_work += 1;
                         let first = surface.cpt(us - p, vs - q + j).map_err(|_| {
                             conditioning("missing native invariant-axis coefficient")
                         })?;
@@ -722,22 +744,23 @@ pub(super) fn evaluate_nurbs_surface_tensor_about(
                     }
                     let wi = Interval::point(w);
                     weight_hull = Some(weight_hull.map_or(wi, |old| old.hull(wi)));
-                    for a in 0..=order {
-                        for b in 0..=order - a {
+                    let recentered = [
+                        Interval::point(coeff[0]).sub(Interval::point(origin[0]).mul(wi)),
+                        Interval::point(coeff[1]).sub(Interval::point(origin[1]).mul(wi)),
+                        Interval::point(coeff[2]).sub(Interval::point(origin[2]).mul(wi)),
+                        wi,
+                    ];
+                    for a in 0..order + 1 {
+                        for b in 0..order - a + 1 {
                             let basis = ub[i][a].mul(vb[j][b]);
                             for k in 0..4 {
-                                let coefficient = if k < 3 {
-                                    Interval::point(coeff[k])
-                                        .sub(Interval::point(origin[k]).mul(wi))
-                                } else {
-                                    wi
-                                };
-                                h[a][b][k] = h[a][b][k].add(basis.mul(coefficient));
+                                h[a][b][k] = h[a][b][k].add(basis.mul(recentered[k]));
                             }
                         }
                     }
                 }
             }
+            work.charge_mut(span_work, cancel)?;
             if !rational {
                 // Exact coefficient invariance also removes the zero-order
                 // basis sum on that axis. Keeping a fictitious independent sum
@@ -920,12 +943,14 @@ pub(super) fn evaluate_nurbs_surface_functionals<const N: usize>(
     let u_spans = closed_span_range(uk, p, nu, uv[0], work, cancel)?;
     let v_spans = closed_span_range(vk, q, nv, uv[1], work, cancel)?;
     let mut result: Option<[super::SurfaceFunctionalEnclosure; N]> = None;
+    let mut ub = [[ZERO; 4]; MAX_INTERVAL_DEGREE + 2];
+    let mut vb = [[ZERO; 4]; MAX_INTERVAL_DEGREE + 2];
     for us in u_spans {
-        work.charge(1, cancel)?;
+        work.charge_mut(1, cancel)?;
         if uk[us] == uk[us + 1] || uk[us] > uv[0][1] || uk[us + 1] < uv[0][0] {
             continue;
         }
-        let ub = basis_jet(
+        basis_jet(
             uk,
             p,
             us,
@@ -933,13 +958,14 @@ pub(super) fn evaluate_nurbs_surface_functionals<const N: usize>(
             1,
             work,
             cancel,
+            &mut ub,
         )?;
         for vs in v_spans.clone() {
-            work.charge(1, cancel)?;
+            work.charge_mut(1, cancel)?;
             if vk[vs] == vk[vs + 1] || vk[vs] > uv[1][1] || vk[vs + 1] < uv[1][0] {
                 continue;
             }
-            let vb = basis_jet(
+            basis_jet(
                 vk,
                 q,
                 vs,
@@ -947,19 +973,20 @@ pub(super) fn evaluate_nurbs_surface_functionals<const N: usize>(
                 1,
                 work,
                 cancel,
+                &mut vb,
             )?;
             let mut numerators = [[ZERO; 3]; N];
             let mut weights = [ZERO; 3];
             let mut hull: Option<Interval> = None;
             let mut control_positions = [None; N];
             let mut control_positions_valid = true;
+            let mut span_work = ((p + 1) * (q + 1)) as u64 * (1 + N as u64);
             #[expect(
                 clippy::needless_range_loop,
                 reason = "Functional coefficient sums share the original u/v basis indices and fixed accumulation order"
             )]
-            for i in 0..=p {
-                for j in 0..=q {
-                    work.charge(1 + N as u64, cancel)?;
+            for i in 0..p + 1 {
+                for j in 0..q + 1 {
                     let c = surface
                         .cpt(us - p + i, vs - q + j)
                         .map_err(|_| conditioning("missing functional coefficient"))?;
@@ -990,7 +1017,7 @@ pub(super) fn evaluate_nurbs_surface_functionals<const N: usize>(
                             sum.add(f.direction[k].mul(coordinates[k].sub(f.origin[k].mul(w))))
                         });
                         if control_positions_valid {
-                            work.charge(1, cancel)?;
+                            span_work += 1;
                             match coefficient.div(w) {
                                 Ok(value) if value.lo.is_finite() && value.hi.is_finite() => {
                                     control_positions[row] = Some(
@@ -1010,6 +1037,7 @@ pub(super) fn evaluate_nurbs_surface_functionals<const N: usize>(
                     }
                 }
             }
+            work.charge_mut(span_work, cancel)?;
             if !surface.is_rational() {
                 weights = [Interval::point(1.0), ZERO, ZERO];
             }

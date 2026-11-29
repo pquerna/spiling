@@ -1697,6 +1697,7 @@ fn balanced_native_top_is_preserved_and_only_the_working_set_bounds_layers() {
 /// Stress: a fine-resolution printer slices the 8 mm box into more than the
 /// former 4096-layer ceiling, and the independent verifier accepts it.
 #[test]
+#[ignore = "oversized layer-count stress; run node tools/run.mjs test:manufacturing-stress"]
 fn fine_layers_beyond_the_former_layer_ceiling_compile_and_verify() {
     let scene = NativeScene::new(BOX, &[RigidPoseMm::IDENTITY]);
     let mut intent = intent(false);

@@ -15,5 +15,6 @@ spiling-contracts.workspace = true
 spiling-geometry.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+rayon.workspace = true
 faer = { version = "=0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
 dyn-stack = "=0.13.2"

@@ -321,6 +321,30 @@ async function main() {
         ],
       ]);
       break;
+    case "test:manufacturing-stress":
+      await runTestSuites([
+        [
+          "oversized fine-layer manufacturing compile",
+          () =>
+            run(
+              "cargo",
+              [
+                "test",
+                "--locked",
+                "-p",
+                "spiling-manufacturing",
+                "--lib",
+                "planner::native_tests::fine_layers_beyond_the_former_layer_ceiling_compile_and_verify",
+                "--",
+                "--exact",
+                "--ignored",
+                "--test-threads=1",
+              ],
+              { env: testEnvironment },
+            ),
+        ],
+      ]);
+      break;
     case "test:hardware":
       await contracts(true);
       await stageEngine();

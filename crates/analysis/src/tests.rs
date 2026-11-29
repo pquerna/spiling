@@ -521,13 +521,32 @@ fn attachment_native_plate(
     cancel: &AtomicBool,
 ) -> (native::NativePrism, AnalysisCase, AnalysisRunSettings) {
     use spiling_contracts::analysis::fastener::*;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/geometry/independent-exporters/occt-through-hole-mm.step");
-    let definition = spiling_geometry::from_step_file(&path).unwrap();
+    use std::sync::OnceLock;
+    static CACHED: OnceLock<(
+        native::NativePrism,
+        spiling_contracts::geometry::DefinitionId,
+        spiling_contracts::geometry::SourceHash,
+    )> = OnceLock::new();
+    let (prism, def_id, source_hash) = CACHED.get_or_init(|| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/geometry/independent-exporters/occt-through-hole-mm.step");
+        let definition = spiling_geometry::from_step_file(&path).unwrap();
+        let prism = native::capture(
+            &definition,
+            spiling_contracts::geometry::OccurrenceId::new(1).unwrap(),
+            cancel,
+        )
+        .unwrap();
+        (
+            prism,
+            definition.id().clone(),
+            definition.provenance().source_hash.clone(),
+        )
+    });
     let mut case = case();
-    case.definition_id = definition.id().clone();
-    case.source_hash = definition.provenance().source_hash.clone();
-    let prism = native::capture(&definition, case.occurrence_id, cancel).unwrap();
+    case.definition_id = def_id.clone();
+    case.source_hash = source_hash.clone();
+    let prism = prism.clone();
     let bore = prism.bore.as_ref().unwrap();
     case.restraints.clear();
     case.loads[0].face_id = bore.outer_faces()[1].clone();

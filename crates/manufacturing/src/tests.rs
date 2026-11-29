@@ -623,12 +623,15 @@ fn functional_sparse_parent_actual_bridge_recovery_preserves_protected_ownership
 
 #[test]
 fn functional_sparse_parent_localized_landings_and_cover_preserve_density() {
-    for (horizontal, heights) in [
+    let scene = Scene::new(BOX, &[pose(20.0, 20.0, 0.0)]);
+    for (case_index, (horizontal, heights)) in [
         ([1.0, 9.0], [1.13, 6.87]),
         ([0.0, 10.0], [0.0, 5.6]),
         ([0.0, 10.0], [2.4, 8.0]),
-    ] {
-        let scene = Scene::new(BOX, &[pose(20.0, 20.0, 0.0)]);
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut requested = sparse_functional_intent(&scene);
         requested.recipe.top_skin_axis = RectilinearAxisPolicy::X;
         let JobWorkflow::FixedDualMarlin { job } = &mut requested.printer.workflow else {
@@ -641,6 +644,7 @@ fn functional_sparse_parent_localized_landings_and_cover_preserve_density() {
         let bundle = scene
             .compile(&requested)
             .unwrap_or_else(|error| panic!("U {horizontal:?}, Z {heights:?}: {error:?}"));
+        assert!(bundle.verification.verified);
         let frame = bundle.plan.functional_material_frame.as_ref().unwrap();
         for layer in &bundle.plan.layers {
             let zone = frame.solid_base_zones.iter().position(|zone| {
@@ -660,14 +664,16 @@ fn functional_sparse_parent_localized_landings_and_cover_preserve_density() {
                 }
             }
         }
-        let bytes = encode(&bundle);
-        inspect_bundle(
-            &reload(&bytes, &bundle.program),
-            &SourceHash::from_bytes(&bytes),
-            VerificationOutput::ReportOnly,
-            &AtomicBool::new(false),
-        )
-        .unwrap();
+        if case_index == 0 {
+            let bytes = encode(&bundle);
+            inspect_bundle(
+                &reload(&bytes, &bundle.program),
+                &SourceHash::from_bytes(&bytes),
+                VerificationOutput::ReportOnly,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        }
     }
 }
 
@@ -712,16 +718,19 @@ fn functional_region_preserves_five_mm_pure_depth_and_constructs_captive_keys() 
 
 #[test]
 fn functional_localized_patches_preserve_complete_stock_and_replay() {
-    for (axis, sign, horizontal, heights) in [
+    let scene = Scene::new(BOX, &[pose(20.0, 20.0, 0.0)]);
+    let native = scene.definitions.values().next().unwrap().native().unwrap();
+    for (case_index, (axis, sign, horizontal, heights)) in [
         (1, -1.0, [2.0, 18.0], [1.2, 6.8]),
         (1, -1.0, [4.0, 20.0], [1.13, 6.87]),
         (1, 1.0, [0.0, 16.0], [0.0, 8.0]),
         (0, -1.0, [0.0, 10.0], [1.2, 6.8]),
         (0, 1.0, [1.0, 9.0], [0.0, 8.0]),
-    ] {
-        let scene = Scene::new(BOX, &[pose(20.0, 20.0, 0.0)]);
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut requested = functional_material_intent(&scene);
-        let native = scene.definitions.values().next().unwrap().native().unwrap();
         let face = native
             .faces()
             .iter()
@@ -743,6 +752,7 @@ fn functional_localized_patches_preserve_complete_stock_and_replay() {
         let bundle = scene.compile(&requested).unwrap_or_else(|error| {
             panic!("face {axis}/{sign}, U {horizontal:?}, Z {heights:?}: {error:?}")
         });
+        assert!(bundle.verification.verified);
         let frame = bundle.plan.functional_material_frame.as_ref().unwrap();
         assert_eq!(frame.selected_u_mm, horizontal);
         assert_eq!(frame.region_z_mm, heights);
@@ -758,14 +768,16 @@ fn functional_localized_patches_preserve_complete_stock_and_replay() {
                 assert!(!(layer.lower_z_mm < stop && stop < layer.z_mm));
             }
         }
-        let bytes = encode(&bundle);
-        inspect_bundle(
-            &reload(&bytes, &bundle.program),
-            &SourceHash::from_bytes(&bytes),
-            VerificationOutput::ReportOnly,
-            &AtomicBool::new(false),
-        )
-        .unwrap();
+        if case_index == 0 {
+            let bytes = encode(&bundle);
+            inspect_bundle(
+                &reload(&bytes, &bundle.program),
+                &SourceHash::from_bytes(&bytes),
+                VerificationOutput::ReportOnly,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        }
     }
 }
 

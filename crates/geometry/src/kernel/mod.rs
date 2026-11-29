@@ -40,12 +40,29 @@ fn prepare_finish_source<'d>(
 /// the spatial boundary (follow an axial generator for a cylinder). Whole
 /// circles deliberately enclose all branches; this does not select a trim,
 /// prove UV embedding, or mint a raw/material directional-bounds receipt.
+const AXIS_DIRECTIONS: [[f64; 3]; 5] = [
+    [1.0, 0.0, 0.0],
+    [-1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, -1.0, 0.0],
+    [0.0, 0.0, 1.0],
+];
+
 fn finish_support_extent(
     definition: &Definition,
     direction: [f64; 3],
     work: &mut crate::GeometryWorkBudget,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<[f64; 2], crate::GeometryError> {
+    Ok(finish_support_extents(definition, &[direction], work, cancel)?[0])
+}
+
+fn finish_support_extents(
+    definition: &Definition,
+    directions: &[[f64; 3]],
+    work: &mut crate::GeometryWorkBudget,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<[f64; 2]>, crate::GeometryError> {
     use crate::{exact_coefficient::ExactCoefficient, parametric::Interval};
     use solidcore_step::geom::{Curve, Surface};
     use spiling_contracts::geometry::GeometryErrorCode;
@@ -70,7 +87,12 @@ fn finish_support_extent(
                 sum.add(Interval::point(term))
             })
     };
-    let mut extent = [f64::INFINITY, f64::NEG_INFINITY];
+    let project_dir = |direction: [f64; 3], position: [Interval; 3]| {
+        (0..3).fold(Interval::point(0.0), |sum, axis| {
+            sum.add(position[axis].mul(Interval::point(direction[axis])))
+        })
+    };
+    let mut extents = vec![[f64::INFINITY, f64::NEG_INFINITY]; directions.len()];
     for face in &definition.original_source().faces {
         work.charge(1, cancel)?;
         if !matches!(
@@ -102,12 +124,7 @@ fn finish_support_extent(
                         return Err(unavailable());
                     }
                 }
-                let project = |position: [Interval; 3]| {
-                    (0..3).fold(Interval::point(0.0), |sum, axis| {
-                        sum.add(position[axis].mul(Interval::point(direction[axis])))
-                    })
-                };
-                let projection = if let Some(pcurve) = selected_master {
+                if let Some(pcurve) = selected_master {
                     let finite = source_operand::original_curve_parameter_restriction(curve)?
                         .map(|[a, b]| [a.min(b), a.max(b)]);
                     let range = match finite {
@@ -123,22 +140,25 @@ fn finish_support_extent(
                         )?;
                         if let Some(affine) = selected.exact_affine_coefficients(work, cancel)? {
                             let denominator = coefficient(&affine.denominator);
-                            let position = project(std::array::from_fn(|axis| {
-                                coefficient(&affine.position[axis])
-                            }))
-                            .div(denominator)?;
-                            let velocity = project(std::array::from_fn(|axis| {
-                                coefficient(&affine.derivative[axis])
-                            }))
-                            .div(denominator)?;
-                            let a = position.add(velocity.mul(Interval::point(range[0])));
-                            let b = position.add(velocity.mul(Interval::point(range[1])));
-                            Interval {
-                                lo: a.lo.min(b.lo),
-                                hi: a.hi.max(b.hi),
+                            let pos_vec =
+                                std::array::from_fn(|axis| coefficient(&affine.position[axis]));
+                            let vel_vec =
+                                std::array::from_fn(|axis| coefficient(&affine.derivative[axis]));
+                            for (extent, &direction) in extents.iter_mut().zip(directions) {
+                                let position = project_dir(direction, pos_vec).div(denominator)?;
+                                let velocity = project_dir(direction, vel_vec).div(denominator)?;
+                                let a = position.add(velocity.mul(Interval::point(range[0])));
+                                let b = position.add(velocity.mul(Interval::point(range[1])));
+                                extent[0] = extent[0].min(a.lo.min(b.lo));
+                                extent[1] = extent[1].max(a.hi.max(b.hi));
                             }
                         } else {
-                            project(selected.position_bounds(range, work, cancel)?)
+                            let bounds = selected.position_bounds(range, work, cancel)?;
+                            for (extent, &direction) in extents.iter_mut().zip(directions) {
+                                let projection = project_dir(direction, bounds);
+                                extent[0] = extent[0].min(projection.lo);
+                                extent[1] = extent[1].max(projection.hi);
+                            }
                         }
                     } else {
                         let selected = source_operand::PreparedOriginalCurve::new(
@@ -184,12 +204,7 @@ fn finish_support_extent(
                         let norm = velocity
                             .iter()
                             .fold(Interval::point(0.0), |sum, value| sum.add(value.square()));
-                        let origin_projection = project(origin);
-                        let velocity_projection = project(velocity);
-                        let mut result = Interval {
-                            lo: f64::INFINITY,
-                            hi: f64::NEG_INFINITY,
-                        };
+                        let mut params = Vec::with_capacity(edge.vertex_points_mm.len());
                         for point in edge.vertex_points_mm {
                             let parameter = (0..3)
                                 .fold(Interval::point(0.0), |sum, axis| {
@@ -200,11 +215,18 @@ fn finish_support_extent(
                                     )
                                 })
                                 .div(norm)?;
-                            let value = origin_projection.add(velocity_projection.mul(parameter));
-                            result.lo = result.lo.min(value.lo);
-                            result.hi = result.hi.max(value.hi);
+                            params.push(parameter);
                         }
-                        result
+                        for (extent, &direction) in extents.iter_mut().zip(directions) {
+                            let origin_projection = project_dir(direction, origin);
+                            let velocity_projection = project_dir(direction, velocity);
+                            for &parameter in &params {
+                                let value =
+                                    origin_projection.add(velocity_projection.mul(parameter));
+                                extent[0] = extent[0].min(value.lo);
+                                extent[1] = extent[1].max(value.hi);
+                            }
+                        }
                     }
                 } else {
                     match curve {
@@ -217,18 +239,16 @@ fn finish_support_extent(
                             )?
                             .ok_or_else(unavailable)?;
                             let denominator = coefficient(&affine.denominator);
-                            let start = project(std::array::from_fn(|axis| {
-                                coefficient(&affine.position[axis])
-                            }))
-                            .div(denominator)?;
-                            let delta = project(std::array::from_fn(|axis| {
-                                coefficient(&affine.derivative[axis])
-                            }))
-                            .div(denominator)?;
-                            let end = start.add(delta);
-                            Interval {
-                                lo: start.lo.min(end.lo),
-                                hi: start.hi.max(end.hi),
+                            let pos_vec =
+                                std::array::from_fn(|axis| coefficient(&affine.position[axis]));
+                            let del_vec =
+                                std::array::from_fn(|axis| coefficient(&affine.derivative[axis]));
+                            for (extent, &direction) in extents.iter_mut().zip(directions) {
+                                let start = project_dir(direction, pos_vec).div(denominator)?;
+                                let delta = project_dir(direction, del_vec).div(denominator)?;
+                                let end = start.add(delta);
+                                extent[0] = extent[0].min(start.lo.min(end.lo));
+                                extent[1] = extent[1].max(start.hi.max(end.hi));
                             }
                         }
                         Curve::Circle { .. } => {
@@ -239,24 +259,30 @@ fn finish_support_extent(
                                 work,
                                 cancel,
                             )?;
-                            project(circle.position_bounds(
+                            let bounds = circle.position_bounds(
                                 [0.0, std::f64::consts::TAU],
                                 work,
                                 cancel,
-                            )?)
+                            )?;
+                            for (extent, &direction) in extents.iter_mut().zip(directions) {
+                                let projection = project_dir(direction, bounds);
+                                extent[0] = extent[0].min(projection.lo);
+                                extent[1] = extent[1].max(projection.hi);
+                            }
                         }
                         _ => return Err(unavailable()),
                     }
-                };
-                extent[0] = extent[0].min(projection.lo);
-                extent[1] = extent[1].max(projection.hi);
+                }
             }
         }
     }
-    if !extent.iter().all(|value| value.is_finite()) {
+    if extents
+        .iter()
+        .any(|extent| !extent.iter().all(|value| value.is_finite()))
+    {
         return Err(unavailable());
     }
-    Ok(extent)
+    Ok(extents)
 }
 
 /// Immutable native definition. Kernel representation never leaves this crate.

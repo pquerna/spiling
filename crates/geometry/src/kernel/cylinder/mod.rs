@@ -132,7 +132,7 @@ impl Definition {
         work: &mut GeometryWorkBudget,
         cancel: &AtomicBool,
     ) -> Result<VerticalCylinderFace, GeometryError> {
-        self.cylinder_faces_with_work(std::slice::from_ref(face_id), false, work, cancel)
+        self.cylinder_faces_with_work(std::slice::from_ref(face_id), false, None, work, cancel)
             .map(|(cylinder, _)| cylinder)
     }
 
@@ -142,6 +142,7 @@ impl Definition {
         &self,
         face_ids: &[FaceId],
         inward: bool,
+        mut precomputed_axes: Option<&mut Option<[[f64; 2]; 5]>>,
         work: &mut GeometryWorkBudget,
         cancel: &AtomicBool,
     ) -> Result<(VerticalCylinderFace, Vec<crate::BoreFaceAngles>), GeometryError> {
@@ -319,7 +320,24 @@ impl Definition {
             let z = if let Some(z) = source_height {
                 z
             } else {
-                let z = super::finish_support_extent(self, [0.0, 0.0, 1.0], work, cancel)?;
+                let z = if let Some(slot) = precomputed_axes.as_deref_mut() {
+                    let axes = if let Some(axes) = *slot {
+                        axes
+                    } else {
+                        let computed = super::finish_support_extents(
+                            self,
+                            &super::AXIS_DIRECTIONS,
+                            work,
+                            cancel,
+                        )?;
+                        let axes: [[f64; 2]; 5] = computed.try_into().unwrap();
+                        *slot = Some(axes);
+                        axes
+                    };
+                    axes[4]
+                } else {
+                    super::finish_support_extent(self, [0.0, 0.0, 1.0], work, cancel)?
+                };
                 if !z.iter().all(|v| v.is_finite()) || z[1] - z[0] <= 2.0 * RESIDUAL_MM {
                     return Err(unsupported("cylinder has no finite full source height"));
                 }

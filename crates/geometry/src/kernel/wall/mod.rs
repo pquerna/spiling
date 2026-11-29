@@ -178,7 +178,25 @@ impl Definition {
         work: &mut GeometryWorkBudget,
         cancel: &AtomicBool,
     ) -> Result<VerticalWallFace, GeometryError> {
-        let face = self.rectangular_face_with_work(face_id, true, work, cancel)?;
+        self.vertical_wall_face_with_context(face_id, None, None, work, cancel)
+    }
+
+    pub(super) fn vertical_wall_face_with_context<'d>(
+        &'d self,
+        face_id: &FaceId,
+        precomputed_axes: Option<[[f64; 2]; 5]>,
+        precomputed_source: Option<&super::PreparedNativeTrimSource<'d>>,
+        work: &mut GeometryWorkBudget,
+        cancel: &AtomicBool,
+    ) -> Result<VerticalWallFace, GeometryError> {
+        let face = self.rectangular_face_with_work(
+            face_id,
+            true,
+            precomputed_axes,
+            precomputed_source,
+            work,
+            cancel,
+        )?;
         Ok(VerticalWallFace {
             origin_mm: face.origin_mm,
             horizontal_direction: face.horizontal_direction,
@@ -195,13 +213,15 @@ impl Definition {
         work: &mut GeometryWorkBudget,
         cancel: &AtomicBool,
     ) -> Result<VerticalRectangularFace, GeometryError> {
-        self.rectangular_face_with_work(face_id, false, work, cancel)
+        self.rectangular_face_with_work(face_id, false, None, None, work, cancel)
     }
 
-    fn rectangular_face_with_work(
-        &self,
+    fn rectangular_face_with_work<'d>(
+        &'d self,
         face_id: &FaceId,
         require_supporting_plane: bool,
+        precomputed_axes: Option<[[f64; 2]; 5]>,
+        precomputed_source: Option<&super::PreparedNativeTrimSource<'d>>,
         work: &mut GeometryWorkBudget,
         cancel: &AtomicBool,
     ) -> Result<VerticalRectangularFace, GeometryError> {
@@ -401,25 +421,41 @@ impl Definition {
             }
         }
         let mut current = first;
-        let source = if require_supporting_plane {
-            super::prepare_finish_source(self, work, cancel)
+        let owned_source = if let Some(source) = precomputed_source
+            && require_supporting_plane
+        {
+            let _ = source;
+            None
         } else {
-            let allowance = crate::analysis::MAX_SCRATCH_ALLOCATION_BYTES
-                .checked_sub(self.retained_query_proof_bytes())
-                .ok_or_else(|| {
+            Some(
+                if require_supporting_plane {
+                    super::prepare_finish_source(self, work, cancel)
+                } else {
+                    let allowance = crate::analysis::MAX_SCRATCH_ALLOCATION_BYTES
+                        .checked_sub(self.retained_query_proof_bytes())
+                        .ok_or_else(|| {
+                            GeometryError::new(
+                                GeometryErrorCode::ResourceLimit,
+                                "retained native proof exhausts rectangular-face allowance",
+                            )
+                        })?;
+                    super::PreparedNativeTrimSource::prepare_material(self, allowance, work, cancel)
+                }
+                .map_err(|error| {
                     GeometryError::new(
-                        GeometryErrorCode::ResourceLimit,
-                        "retained native proof exhausts rectangular-face allowance",
+                        error.code,
+                        format!("rectangular face source: {}", error.message),
                     )
-                })?;
-            super::PreparedNativeTrimSource::prepare_material(self, allowance, work, cancel)
-        }
-        .map_err(|error| {
-            GeometryError::new(
-                error.code,
-                format!("rectangular face source: {}", error.message),
+                })?,
             )
-        })?;
+        };
+        let source = if require_supporting_plane {
+            precomputed_source
+                .or(owned_source.as_ref())
+                .expect("supporting-plane source prepared")
+        } else {
+            owned_source.as_ref().expect("material source prepared")
+        };
         let remaining = crate::analysis::MAX_SCRATCH_ALLOCATION_BYTES
             .checked_sub(self.retained_query_proof_bytes())
             .and_then(|bytes| bytes.checked_sub(source.retained_bytes()))
@@ -657,15 +693,25 @@ impl Definition {
                 "native rectangular trim is not the oriented outer material boundary",
             ));
         }
-        drop(source);
+        let _ = source;
+        drop(owned_source);
         let z_span = if require_supporting_plane {
-            let z_span = super::finish_support_extent(self, [0.0, 0.0, 1.0], work, cancel)?;
+            let (z_span, support_span) = if let Some(axes) = precomputed_axes
+                && let Some(idx) = super::AXIS_DIRECTIONS
+                    .iter()
+                    .position(|dir| *dir == outward)
+            {
+                (axes[4], axes[idx])
+            } else {
+                let spans =
+                    super::finish_support_extents(self, &[[0.0, 0.0, 1.0], outward], work, cancel)?;
+                (spans[0], spans[1])
+            };
             if (min_z - z_span[0]).abs() > RESIDUAL_MM || (max_z - z_span[1]).abs() > RESIDUAL_MM {
                 return Err(unsupported(
                     "surface finish requires a native wall spanning the complete local source height",
                 ));
             }
-            let support_span = super::finish_support_extent(self, outward, work, cancel)?;
             let support = dot(points[origin_index], outward);
             if !support.is_finite() || (support_span[1] - support).abs() > RESIDUAL_MM {
                 return Err(unsupported(

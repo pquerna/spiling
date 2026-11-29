@@ -57,38 +57,72 @@ pub fn quadrature(mut visit: impl FnMut([f64; 3], f64)) {
     }
 }
 
-pub fn stiffness(size: [f64; 3], tensor: &Tensor) -> Vec<f64> {
+/// Assemble the lower-triangle 81×81 element stiffness matrix `K = Σ (w*det) B^T D B`
+/// using one BLAS-3 `faer::linalg::matmul::matmul` across all quadrature points.
+/// Upper-triangle entries (`column > row`) remain exact `0.0`.
+pub(crate) fn stiffness_from_quadrature(
+    tensor: &Tensor,
+    samples: &[([[f64; 3]; 27], f64)],
+) -> Vec<f64> {
+    let rows = 6 * samples.len();
+    let mut b_all = faer::Mat::<f64>::zeros(rows, 81);
+    let mut c_all = faer::Mat::<f64>::zeros(rows, 81);
+    for (q, (gradients, scale)) in samples.iter().enumerate() {
+        let base = 6 * q;
+        let s = *scale;
+        for (node, gradient) in gradients.iter().enumerate() {
+            let [gx, gy, gz] = *gradient;
+            let c0 = 3 * node;
+            let c1 = c0 + 1;
+            let c2 = c0 + 2;
+
+            // Strain ordering: [exx, eyy, ezz, gyz, gxz, gxy]
+            b_all[(base, c0)] = gx;
+            b_all[(base + 4, c0)] = gz;
+            b_all[(base + 5, c0)] = gy;
+
+            b_all[(base + 1, c1)] = gy;
+            b_all[(base + 3, c1)] = gz;
+            b_all[(base + 5, c1)] = gx;
+
+            b_all[(base + 2, c2)] = gz;
+            b_all[(base + 3, c2)] = gy;
+            b_all[(base + 4, c2)] = gx;
+
+            for r in 0..6 {
+                let d = &tensor[r];
+                c_all[(base + r, c0)] = s * (d[0] * gx + d[4] * gz + d[5] * gy);
+                c_all[(base + r, c1)] = s * (d[1] * gy + d[3] * gz + d[5] * gx);
+                c_all[(base + r, c2)] = s * (d[2] * gz + d[3] * gy + d[4] * gx);
+            }
+        }
+    }
+    let mut k_mat = faer::Mat::<f64>::zeros(81, 81);
+    faer::linalg::matmul::matmul(
+        k_mat.as_mut(),
+        faer::Accum::Replace,
+        b_all.transpose(),
+        c_all.as_ref(),
+        1.0,
+        faer::Par::Seq,
+    );
     let mut matrix = vec![0.0; 81 * 81];
+    for row in 0..81 {
+        for column in 0..=row {
+            matrix[81 * row + column] = k_mat[(row, column)];
+        }
+    }
+    matrix
+}
+
+pub fn stiffness(size: [f64; 3], tensor: &Tensor) -> Vec<f64> {
+    let volume = size.iter().product::<f64>();
+    let mut samples = Vec::with_capacity(27);
     quadrature(|point, weight| {
         let (_, gradients) = basis(point, size);
-        let mut kinematic = [[0.0; 81]; 6];
-        for (node, gradient) in gradients.iter().enumerate() {
-            for axis in 0..3 {
-                kinematic[axis][3 * node + axis] = gradient[axis];
-            }
-            for (strain, (first, second)) in [(1, 2), (0, 2), (0, 1)].into_iter().enumerate() {
-                kinematic[3 + strain][3 * node + first] = gradient[second];
-                kinematic[3 + strain][3 * node + second] = gradient[first];
-            }
-        }
-        let constitutive: [[f64; 81]; 6] = std::array::from_fn(|row| {
-            std::array::from_fn(|dof| {
-                (0..6)
-                    .map(|column| tensor[row][column] * kinematic[column][dof])
-                    .sum()
-            })
-        });
-        for row in 0..81 {
-            for column in 0..=row {
-                matrix[81 * row + column] += weight
-                    * size.iter().product::<f64>()
-                    * (0..6)
-                        .map(|strain| kinematic[strain][row] * constitutive[strain][column])
-                        .sum::<f64>();
-            }
-        }
+        samples.push((gradients, weight * volume));
     });
-    matrix
+    stiffness_from_quadrature(tensor, &samples)
 }
 
 pub fn state(

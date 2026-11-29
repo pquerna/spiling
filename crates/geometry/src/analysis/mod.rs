@@ -122,27 +122,46 @@ impl GeometryWorkBudget {
         )
     }
     pub fn charge(&self, amount: u64, cancel: &AtomicBool) -> Result<(), GeometryError> {
-        let mut current = self.consumed.load(Ordering::Acquire);
+        let Some(maximum) = self.maximum else {
+            if amount != 0 {
+                let mut current = self.consumed.load(Ordering::Relaxed);
+                if amount < (u64::MAX >> 2) && current < (u64::MAX >> 2) {
+                    self.consumed.fetch_add(amount, Ordering::Relaxed);
+                } else {
+                    loop {
+                        let next = current.saturating_add(amount);
+                        match self.consumed.compare_exchange_weak(
+                            current,
+                            next,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => current = actual,
+                        }
+                    }
+                }
+            }
+            return check_cancel(cancel);
+        };
+        let mut current = self.consumed.load(Ordering::Relaxed);
         loop {
-            let next = current.saturating_add(amount);
-            if self
-                .maximum
-                .is_some_and(|maximum| amount > maximum.saturating_sub(current))
-            {
+            if amount > maximum.saturating_sub(current) {
                 check_cancel(cancel)?;
                 return Err(GeometryError::new(
                     GeometryErrorCode::ResourceLimit,
                     format!(
                         "cumulative geometry work exhausted: consumed={current} requested={amount} remaining={}",
-                        self.maximum.unwrap().saturating_sub(current)
+                        maximum.saturating_sub(current)
                     ),
                 ));
             }
+            let next = current.saturating_add(amount);
             match self.consumed.compare_exchange_weak(
                 current,
                 next,
                 Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::Relaxed,
             ) {
                 Ok(_) => {
                     // Debit completed native work even when cancellation arrived inside it.
@@ -153,6 +172,27 @@ impl GeometryWorkBudget {
                 }
             }
         }
+    }
+
+    /// Non-atomic fast path when the caller holds exclusive `&mut` access.
+    #[inline]
+    pub fn charge_mut(&mut self, amount: u64, cancel: &AtomicBool) -> Result<(), GeometryError> {
+        let consumed = self.consumed.get_mut();
+        if let Some(maximum) = self.maximum
+            && amount > maximum.saturating_sub(*consumed)
+        {
+            check_cancel(cancel)?;
+            return Err(GeometryError::new(
+                GeometryErrorCode::ResourceLimit,
+                format!(
+                    "cumulative geometry work exhausted: consumed={} requested={amount} remaining={}",
+                    *consumed,
+                    maximum.saturating_sub(*consumed)
+                ),
+            ));
+        }
+        *consumed = consumed.saturating_add(amount);
+        check_cancel(cancel)
     }
 }
 

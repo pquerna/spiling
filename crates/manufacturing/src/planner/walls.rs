@@ -52,7 +52,7 @@ pub(super) struct TransitionCorridor {
     pub(super) outgoing_count: usize,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct WallPlan {
     pub(super) paths: Vec<DepositionPath>,
     pub(super) fill: MultiPolygon<f64>,

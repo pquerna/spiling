@@ -37,6 +37,7 @@ pub struct PreparedOperator {
     pub fixed: Vec<bool>,
     pub(crate) connectors: Connectors,
     free: Vec<usize>,
+    original_matrix: Option<SparseColMat<usize, f64>>,
     symbolic: SymbolicCholesky<usize>,
     factors: Vec<f64>,
     pub ranks: Vec<u32>,
@@ -284,28 +285,71 @@ pub fn prepare(
     for (index, &dof) in free.iter().enumerate() {
         mapped[dof] = index;
     }
-    let mut kernels = BTreeMap::new();
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    enum StiffnessKey {
+        Affine([u64; 3], usize),
+        Curved(Box<[[u64; 3]; 27]>, u64, usize),
+    }
+    enum StiffnessTask {
+        Affine([f64; 3], usize),
+        Curved(Box<[[f64; 3]; 27]>, f64, usize),
+    }
+    let mut key_to_slot: BTreeMap<StiffnessKey, usize> = BTreeMap::new();
+    let mut tasks: Vec<StiffnessTask> = Vec::new();
+    let mut element_slots: Vec<usize> = Vec::with_capacity(mesh.elements.len());
+    for hex in &mesh.elements {
+        budget.check()?;
+        let slot = if hex.midpoint_weight == 1.0 {
+            let key = StiffnessKey::Affine(hex.size.map(f64::to_bits), hex.role);
+            *key_to_slot.entry(key).or_insert_with(|| {
+                let idx = tasks.len();
+                tasks.push(StiffnessTask::Affine(hex.size, hex.role));
+                idx
+            })
+        } else {
+            let nodes = hex.nodes.map(|node| mesh.nodes[node]);
+            let z0 = nodes[0][2];
+            // Extruded curved elements stacked along Z share identical XY coordinates and
+            // identical relative Z offsets, hence identical stiffness matrices.
+            let rel = nodes.map(|[x, y, z]| [x.to_bits(), y.to_bits(), (z - z0).to_bits()]);
+            let key = StiffnessKey::Curved(Box::new(rel), hex.midpoint_weight.to_bits(), hex.role);
+            *key_to_slot.entry(key).or_insert_with(|| {
+                let idx = tasks.len();
+                tasks.push(StiffnessTask::Curved(
+                    Box::new(nodes),
+                    hex.midpoint_weight,
+                    hex.role,
+                ));
+                idx
+            })
+        };
+        element_slots.push(slot);
+    }
+    let unique_matrices: Vec<Vec<f64>> = {
+        use rayon::prelude::*;
+        tasks
+            .into_par_iter()
+            .map(|task| -> Result<Vec<f64>, String> {
+                budget.check()?;
+                match task {
+                    StiffnessTask::Affine(size, role) => {
+                        Ok(element::stiffness(size, &tensors[role]))
+                    }
+                    StiffnessTask::Curved(nodes, weight, role) => {
+                        crate::mapped::stiffness(&nodes, weight, &tensors[role])
+                    }
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
     let mut original_diagonal = vec![0.0; free.len()];
     let mut entries = Vec::new();
     entries
         .try_reserve_exact(mesh.elements.len() * 3321)
         .map_err(|_| "ResourceLimit: sparse assembly reservation")?;
-    for hex in &mesh.elements {
+    for (hex, &slot) in mesh.elements.iter().zip(&element_slots) {
         budget.check()?;
-        let key = (hex.size.map(f64::to_bits), hex.role);
-        let curved_matrix;
-        let matrix = if hex.midpoint_weight == 1.0 {
-            kernels
-                .entry(key)
-                .or_insert_with(|| element::stiffness(hex.size, &tensors[hex.role]))
-        } else {
-            curved_matrix = crate::mapped::stiffness(
-                &hex.nodes.map(|node| mesh.nodes[node]),
-                hex.midpoint_weight,
-                &tensors[hex.role],
-            )?;
-            &curved_matrix
-        };
+        let matrix = &unique_matrices[slot];
         for local_row in 0..81 {
             let row = mapped[3 * hex.nodes[local_row / 3] + local_row % 3];
             if row == usize::MAX {
@@ -327,6 +371,15 @@ pub fn prepare(
             }
         }
     }
+    drop(unique_matrices);
+    let original_matrix = if !connectors.rows.is_empty() {
+        Some(
+            SparseColMat::<usize, f64>::try_new_from_triplets(free.len(), free.len(), &entries)
+                .map_err(|error| format!("ResourceLimit: original sparse assembly {error:?}"))?,
+        )
+    } else {
+        None
+    };
     // This scale is numerical augmentation only. Exact Schur elimination below
     // enforces C u = 0 and all final checks use the original K, not this A.
     if !connectors.rows.is_empty() {
@@ -385,7 +438,6 @@ pub fn prepare(
         SparseColMat::<usize, f64>::try_new_from_triplets(free.len(), free.len(), &entries)
             .map_err(|error| format!("ResourceLimit: sparse assembly {error:?}"))?;
     drop(entries);
-    drop(kernels);
     budget.check()?;
     let symbolic = cholesky::factorize_symbolic_cholesky(
         matrix.symbolic(),
@@ -460,6 +512,7 @@ pub fn prepare(
         fixed,
         connectors,
         free,
+        original_matrix,
         symbolic,
         factors,
         ranks,
@@ -798,12 +851,12 @@ pub fn solve(
     if !multipliers.is_empty() {
         for _ in 0..3 {
             budget.check()?;
-            let internal = original_action(operator, &displacement_mm, budget)?;
+            let internal_free = original_action_free(operator, &displacement_mm)?;
             let reaction = operator.connectors.forces(&multipliers, mesh.nodes.len());
             let constraint = operator.connectors.constraint_values(&displacement_mm);
             let mut residual = Mat::from_fn(operator.free.len(), 1, |i, _| {
                 let dof = operator.free[i];
-                loads[dof / 3][dof % 3] + reaction[dof / 3][dof % 3] - internal[dof / 3][dof % 3]
+                loads[dof / 3][dof % 3] + reaction[dof / 3][dof % 3] - internal_free[i]
             });
             factor_solve(&operator.symbolic, &operator.factors, &mut residual)?;
             let mut correction = vec![[0.0; 3]; mesh.nodes.len()];
@@ -837,63 +890,95 @@ pub fn solve(
     let mut internal = vec![[0.0; 3]; mesh.nodes.len()];
     let mut energy = [0.0; 3];
     let mut volumes = [0.0; 3];
-    let mut fields = Vec::new();
+    let mut fields = Vec::with_capacity(mesh.elements.len());
     let mut samples = Vec::new();
-    for hex in &mesh.elements {
-        budget.check()?;
-        let local = hex.nodes.map(|node| displacement_mm[node]);
-        let mut volume = 0.0;
-        let mut element_energy = 0.0;
-        let mut mapping_error = None;
-        spiling_contracts::analysis::chart::quadrature(hex.midpoint_weight, |point, weight| {
-            let mapped = match evaluate(mesh, hex, point) {
-                Ok(mapped) => mapped,
-                Err(reason) => {
-                    mapping_error = Some(reason);
-                    return;
+    let per_element: Vec<_> = {
+        use rayon::prelude::*;
+        mesh.elements
+            .par_iter()
+            .map(|hex| -> Result<_, String> {
+                budget.check()?;
+                let local = hex.nodes.map(|node| displacement_mm[node]);
+                let mut local_internal = [[0.0; 3]; 27];
+                let mut volume = 0.0;
+                let mut element_energy = 0.0;
+                let mut element_samples = Vec::new();
+                let mut mapping_error = None;
+                spiling_contracts::analysis::chart::quadrature(
+                    hex.midpoint_weight,
+                    |point, weight| {
+                        let mapped = match evaluate(mesh, hex, point) {
+                            Ok(mapped) => mapped,
+                            Err(reason) => {
+                                mapping_error = Some(reason);
+                                return;
+                            }
+                        };
+                        let physical_weight = weight * mapped.determinant;
+                        volume += physical_weight;
+                        let (strain, stress) =
+                            element::state(&mapped.gradients, &local, &operator.tensors[hex.role]);
+                        let density = 0.5
+                            * (0..6)
+                                .map(|index| strain[index] * stress[index])
+                                .sum::<f64>();
+                        element_energy += density * physical_weight;
+                        for local_idx in 0..27 {
+                            let force = element::force(mapped.gradients[local_idx], stress);
+                            for axis in 0..3 {
+                                local_internal[local_idx][axis] += force[axis] * physical_weight;
+                            }
+                        }
+                        let fraction = if hex.role == 2 {
+                            settings.recipe.infill_fraction
+                        } else {
+                            1.0
+                        };
+                        element_samples.push((
+                            mapped.position,
+                            physical_weight * fraction,
+                            density / fraction,
+                        ));
+                    },
+                );
+                if let Some(reason) = mapping_error {
+                    return Err(reason);
                 }
-            };
-            let physical_weight = weight * mapped.determinant;
-            volume += physical_weight;
-            let (strain, stress) =
-                element::state(&mapped.gradients, &local, &operator.tensors[hex.role]);
-            let density = 0.5
-                * (0..6)
-                    .map(|index| strain[index] * stress[index])
-                    .sum::<f64>();
-            element_energy += density * physical_weight;
-            for local in 0..27 {
-                let force = element::force(mapped.gradients[local], stress);
-                for axis in 0..3 {
-                    internal[hex.nodes[local]][axis] += force[axis] * physical_weight;
-                }
+                let center = evaluate(mesh, hex, [0.0; 3])?;
+                let (_, stress) =
+                    element::state(&center.gradients, &local, &operator.tensors[hex.role]);
+                let field = ElementField {
+                    center_mm: center.position,
+                    role: hex.role as u32,
+                    volume_mm3: volume,
+                    stress_mpa: stress,
+                    energy_n_mm: element_energy,
+                    concentration: 0.0,
+                };
+                Ok((
+                    hex.role,
+                    hex.nodes,
+                    local_internal,
+                    volume,
+                    element_energy,
+                    element_samples,
+                    field,
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for (role, nodes, local_internal, volume, element_energy, mut element_samples, field) in
+        per_element
+    {
+        for (local_idx, &node) in nodes.iter().enumerate() {
+            for axis in 0..3 {
+                internal[node][axis] += local_internal[local_idx][axis];
             }
-            let fraction = if hex.role == 2 {
-                settings.recipe.infill_fraction
-            } else {
-                1.0
-            };
-            samples.push((
-                mapped.position,
-                physical_weight * fraction,
-                density / fraction,
-            ));
-        });
-        if let Some(reason) = mapping_error {
-            return Err(reason);
         }
-        energy[hex.role] += element_energy;
-        volumes[hex.role] += volume;
-        let center = evaluate(mesh, hex, [0.0; 3])?;
-        let (_, stress) = element::state(&center.gradients, &local, &operator.tensors[hex.role]);
-        fields.push(ElementField {
-            center_mm: center.position,
-            role: hex.role as u32,
-            volume_mm3: volume,
-            stress_mpa: stress,
-            energy_n_mm: element_energy,
-            concentration: 0.0,
-        });
+        energy[role] += element_energy;
+        volumes[role] += volume;
+        samples.append(&mut element_samples);
+        fields.push(field);
     }
     let connector_forces = operator.connectors.forces(&multipliers, mesh.nodes.len());
     let free_residual_n = norm(operator.free.iter().map(|dof| {
@@ -1079,37 +1164,35 @@ fn factor_solve(
     Ok(())
 }
 
-fn original_action(
+fn original_action_free(
     operator: &PreparedOperator,
     displacement: &[[f64; 3]],
-    budget: &Budget,
-) -> Result<Vec<[f64; 3]>, String> {
-    let mesh = &operator.mesh;
-    let mut internal = vec![[0.0; 3]; mesh.nodes.len()];
-    for hex in &mesh.elements {
-        budget.check()?;
-        let local = hex.nodes.map(|node| displacement[node]);
-        let mut error = None;
-        spiling_contracts::analysis::chart::quadrature(hex.midpoint_weight, |point, weight| {
-            let mapped = match evaluate(mesh, hex, point) {
-                Ok(mapped) => mapped,
-                Err(reason) => {
-                    error = Some(reason);
-                    return;
-                }
-            };
-            let (_, stress) =
-                element::state(&mapped.gradients, &local, &operator.tensors[hex.role]);
-            for node in 0..27 {
-                let force = element::force(mapped.gradients[node], stress);
-                for axis in 0..3 {
-                    internal[hex.nodes[node]][axis] += weight * mapped.determinant * force[axis];
-                }
+) -> Result<Vec<f64>, String> {
+    let matrix = operator.original_matrix.as_ref().ok_or_else(|| {
+        "Internal: missing unaugmented stiffness matrix for saddle refinement".to_owned()
+    })?;
+    let n = operator.free.len();
+    let u_free: Vec<f64> = operator
+        .free
+        .iter()
+        .map(|&dof| displacement[dof / 3][dof % 3])
+        .collect();
+    let mut y = vec![0.0; n];
+    let sym = matrix.symbolic();
+    let values = matrix.val();
+    // `original_matrix` stores the lower triangle (row >= col) in CSC form.
+    for col in 0..n {
+        let u_col = u_free[col];
+        let mut col_dot = 0.0;
+        let rows = sym.row_idx_of_col_raw(col);
+        let vals = &values[sym.col_range(col)];
+        for (&row, &val) in rows.iter().zip(vals) {
+            y[row] += val * u_col;
+            if row != col {
+                col_dot += val * u_free[row];
             }
-        });
-        if let Some(reason) = error {
-            return Err(reason);
         }
+        y[col] += col_dot;
     }
-    Ok(internal)
+    Ok(y)
 }

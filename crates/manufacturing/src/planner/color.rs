@@ -88,22 +88,32 @@ pub(super) fn capture(
         ..Construction::default()
     };
     let mut bands = Vec::new();
+    let mut certified_faces: std::collections::BTreeMap<
+        spiling_contracts::geometry::FaceId,
+        spiling_geometry::VerticalWallFace,
+    > = std::collections::BTreeMap::new();
     for (construction_index, construction) in job.surface_constructions.iter().enumerate() {
         let mut faces = Vec::new();
         for face in &construction.faces {
             check_cancel(cancel)?;
-            let cert = definition
-                .vertical_wall_face_with_work(&face.face_id, geometry_work, cancel)
-                .map_err(|e| super::native_error(e, "surface native-face certificate"))?;
-            surface::admit_extrusion(
-                input,
-                occurrence,
-                bounds,
-                &face.face_id,
-                cert.min_z_mm,
-                cert.max_z_mm,
-                cancel,
-            )?;
+            let cert = if let Some(cached) = certified_faces.get(&face.face_id) {
+                *cached
+            } else {
+                let cert = definition
+                    .vertical_wall_face_with_work(&face.face_id, geometry_work, cancel)
+                    .map_err(|e| super::native_error(e, "surface native-face certificate"))?;
+                surface::admit_extrusion(
+                    input,
+                    occurrence,
+                    bounds,
+                    &face.face_id,
+                    cert.min_z_mm,
+                    cert.max_z_mm,
+                    cancel,
+                )?;
+                certified_faces.insert(face.face_id.clone(), cert);
+                cert
+            };
             let u = face
                 .mask
                 .as_ref()
@@ -350,12 +360,21 @@ impl Construction {
     pub(super) fn walls(
         &self,
         request: walls::WallRequest<'_>,
+        envelope_key: [u64; 4],
+        wall_memo: &mut super::WallMemo,
         work: &mut usize,
         cancel: &AtomicBool,
     ) -> Result<walls::WallPlan, ManufacturingError> {
         if self.domains.is_empty() {
             return walls::plan_section_walls(request, work, cancel);
         }
+        let domain_key = [
+            envelope_key[0],
+            envelope_key[1],
+            envelope_key[2],
+            envelope_key[3],
+            (request.upper_z - request.lower_z).to_bits(),
+        ];
         let mut paths = Vec::new();
         let mut fill = MultiPolygon(Vec::new());
         let mut retained_points = 0;
@@ -387,27 +406,42 @@ impl Construction {
                 .as_deref()
                 .unwrap_or(std::slice::from_ref(&domain.material));
             for material in materials {
-                let required = region::RequiredMaterial::from_section(material);
-                let mut layout = walls::plan_material_domain_walls(
-                    walls::WallRequest {
-                        material,
-                        required: &required,
-                        owned_bytes: request.owned_bytes
-                            + retained_bytes
-                            + cell_bytes
-                            + paths.capacity() * size_of::<DepositionPath>()
-                            + fill.0.capacity() * size_of::<Polygon<f64>>(),
-                        retained_points: request.retained_points + retained_points + cell_points,
-                        ..request
-                    },
-                    work,
-                    cancel,
-                )
-                .map_err(|mut e| {
-                    e.message =
-                        format!("{:?} material domain: {}", domain.reference.role, e.message);
-                    e
-                })?;
+                let mut layout = if let Some(cached) = wall_memo.find_domain(material, domain_key) {
+                    let mut cloned = cached.clone();
+                    for path in &mut cloned.paths {
+                        path.physical_z_mm = [request.lower_z, request.upper_z];
+                        for point in &mut path.points_mm {
+                            point[2] = request.upper_z;
+                        }
+                    }
+                    cloned
+                } else {
+                    let required = region::RequiredMaterial::from_section(material);
+                    let computed = walls::plan_material_domain_walls(
+                        walls::WallRequest {
+                            material,
+                            required: &required,
+                            owned_bytes: request.owned_bytes
+                                + retained_bytes
+                                + cell_bytes
+                                + paths.capacity() * size_of::<DepositionPath>()
+                                + fill.0.capacity() * size_of::<Polygon<f64>>(),
+                            retained_points: request.retained_points
+                                + retained_points
+                                + cell_points,
+                            ..request
+                        },
+                        work,
+                        cancel,
+                    )
+                    .map_err(|mut e| {
+                        e.message =
+                            format!("{:?} material domain: {}", domain.reference.role, e.message);
+                        e
+                    })?;
+                    wall_memo.insert_domain(material, domain_key, computed.clone());
+                    computed
+                };
                 for path in &mut layout.paths {
                     path.material_domain = Some(domain.reference);
                 }

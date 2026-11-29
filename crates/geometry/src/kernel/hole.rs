@@ -104,11 +104,18 @@ impl Definition {
         }
         // Every cylinder belongs to this one bore; stepped/second holes cannot
         // be dropped from the census. Coefficient disagreement is terminal.
+        let mut axes = None;
         let (bore, bore_face_angles) =
-            self.cylinder_faces_with_work(&bore_faces, true, work, cancel)?;
+            self.cylinder_faces_with_work(&bore_faces, true, Some(&mut axes), work, cancel)?;
         let height = [bore.min_z_mm, bore.max_z_mm];
-        let x = super::finish_support_extent(self, [1.0, 0.0, 0.0], work, cancel)?;
-        let y = super::finish_support_extent(self, [0.0, 1.0, 0.0], work, cancel)?;
+        let axes = match axes {
+            Some(axes) => axes,
+            None => super::finish_support_extents(self, &super::AXIS_DIRECTIONS, work, cancel)?
+                .try_into()
+                .unwrap(),
+        };
+        let x = axes[0];
+        let y = axes[2];
         let xy = [[x[0], y[0]], [x[1], y[1]]];
         for axis in [0, 1] {
             if !xy[0][axis].is_finite()
@@ -125,6 +132,7 @@ impl Definition {
         let mut caps = [None; 2];
         let mut outer = [None; 4];
         let mut roles = Vec::with_capacity(self.faces().len());
+        let mut finish_source = None;
         for (index, info) in self.faces().iter().enumerate() {
             work.charge(1, cancel)?;
             if bore_faces.contains(&info.face_id) {
@@ -229,7 +237,24 @@ impl Definition {
                 }
                 roles.push(Role::Cap(side));
             } else {
-                let wall = self.vertical_wall_face_with_work(&info.face_id, work, cancel)?;
+                let source = match &finish_source {
+                    Some(source) => source,
+                    None => finish_source.insert(
+                        super::prepare_finish_source(self, work, cancel).map_err(|error| {
+                            GeometryError::new(
+                                error.code,
+                                format!("rectangular face source: {}", error.message),
+                            )
+                        })?,
+                    ),
+                };
+                let wall = self.vertical_wall_face_with_context(
+                    &info.face_id,
+                    Some(axes),
+                    Some(source),
+                    work,
+                    cancel,
+                )?;
                 let axis = if wall.outward_normal[0].abs() >= 1.0 - ANGULAR {
                     0
                 } else if wall.outward_normal[1].abs() >= 1.0 - ANGULAR {

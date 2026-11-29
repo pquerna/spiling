@@ -1277,12 +1277,13 @@ fn spline_curve(
     let count = s.points.len();
     validate_knots(knots, p, count, range, work, cancel)?;
     let mut result = None;
+    let mut basis = [[ZERO; 4]; crate::parametric::nurbs_eval::MAX_INTERVAL_DEGREE + 2];
     for span in p..count {
-        work.charge(1, cancel)?;
+        work.charge_mut(1, cancel)?;
         if knots[span] == knots[span + 1] || knots[span] > range[1] || knots[span + 1] < range[0] {
             continue;
         }
-        let basis = basis_jet(
+        basis_jet(
             knots,
             p,
             span,
@@ -1290,17 +1291,18 @@ fn spline_curve(
             order,
             work,
             cancel,
+            &mut basis,
         )?;
         let origin = s.points[span - p];
         finite(origin)?;
         let mut h = [[ZERO; 4]; 4];
         let mut weight_hull: Option<Interval> = None;
+        work.charge_mut((p + 1) as u64, cancel)?;
         #[expect(
             clippy::needless_range_loop,
             reason = "Original control points and every derivative basis row share this span-relative coefficient index and accumulation order"
         )]
-        for i in 0..=p {
-            work.charge(1, cancel)?;
+        for i in 0..p + 1 {
             let at = span - p + i;
             finite(s.points[at])?;
             let w = s.weights.as_ref().map_or(1.0, |weights| weights[at]);
@@ -1316,7 +1318,7 @@ fn spline_curve(
                         .mul(w)
                 }
             });
-            for n in 0..=order {
+            for n in 0..order + 1 {
                 for k in 0..4 {
                     h[n][k] = h[n][k].add(basis[i][n].mul(coefficients[k]));
                 }
@@ -1556,12 +1558,14 @@ fn spline_surface(
     validate_knots(uk, p, nu, uv[0], work, cancel)?;
     validate_knots(vk, q, nv, uv[1], work, cancel)?;
     let mut result: Option<SurfaceTensor> = None;
+    let mut ub = [[ZERO; 4]; crate::parametric::nurbs_eval::MAX_INTERVAL_DEGREE + 2];
+    let mut vb = [[ZERO; 4]; crate::parametric::nurbs_eval::MAX_INTERVAL_DEGREE + 2];
     for us in p..nu {
-        work.charge(1, cancel)?;
+        work.charge_mut(1, cancel)?;
         if uk[us] == uk[us + 1] || uk[us] > uv[0][1] || uk[us + 1] < uv[0][0] {
             continue;
         }
-        let ub = basis_jet(
+        basis_jet(
             uk,
             p,
             us,
@@ -1569,13 +1573,14 @@ fn spline_surface(
             order,
             work,
             cancel,
+            &mut ub,
         )?;
         for vs in q..nv {
-            work.charge(1, cancel)?;
+            work.charge_mut(1, cancel)?;
             if vk[vs] == vk[vs + 1] || vk[vs] > uv[1][1] || vk[vs + 1] < uv[1][0] {
                 continue;
             }
-            let vb = basis_jet(
+            basis_jet(
                 vk,
                 q,
                 vs,
@@ -1583,18 +1588,19 @@ fn spline_surface(
                 order,
                 work,
                 cancel,
+                &mut vb,
             )?;
             let origin = s.points[us - p][vs - q];
             finite(origin)?;
             let mut h = [[[ZERO; 4]; 4]; 4];
             let mut weights: Option<Interval> = None;
+            work.charge_mut(((p + 1) * (q + 1)) as u64, cancel)?;
             #[expect(
                 clippy::needless_range_loop,
                 reason = "The original surface coefficient net and derivative basis tables share explicit u/v indices and a fixed summation order"
             )]
-            for i in 0..=p {
-                for j in 0..=q {
-                    work.charge(1, cancel)?;
+            for i in 0..p + 1 {
+                for j in 0..q + 1 {
                     let at = [us - p + i, vs - q + j];
                     let point = s.points[at[0]][at[1]];
                     finite(point)?;
@@ -1614,8 +1620,8 @@ fn spline_surface(
                                 .mul(w)
                         }
                     });
-                    for a in 0..=order {
-                        for b in 0..=order - a {
+                    for a in 0..order + 1 {
+                        for b in 0..order - a + 1 {
                             let basis = ub[i][a].mul(vb[j][b]);
                             for k in 0..4 {
                                 h[a][b][k] = h[a][b][k].add(basis.mul(c[k]));

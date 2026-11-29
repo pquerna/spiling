@@ -217,13 +217,16 @@ pub(super) fn validated_nurbs_jet(
         .max(degree);
     let end = knots.partition_point(|k| *k <= range[1]).min(count);
     let mut result: Option<[[Interval; 3]; 4]> = None;
+    let mut basis = [[ZERO; 4]; super::nurbs_eval::MAX_INTERVAL_DEGREE + 2];
     for span in first..end {
-        work.charge(1, cancel)?;
+        work.charge_mut(1, cancel)?;
         if knots[span] == knots[span + 1] || knots[span] > range[1] || knots[span + 1] < range[0] {
             continue;
         }
         let clipped = [range[0].max(knots[span]), range[1].min(knots[span + 1])];
-        let basis = basis_jet(knots, degree, span, clipped, order, work, cancel)?;
+        basis_jet(
+            knots, degree, span, clipped, order, work, cancel, &mut basis,
+        )?;
         let mut h = [[ZERO; 4]; 4];
         let anchor = nurb.cpts()[span - degree];
         let anchor_w = if nurb.is_rational() { anchor.w } else { 1.0 };
