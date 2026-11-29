@@ -156,6 +156,12 @@ pub(crate) fn plan<'a>(
         hatch_keys,
     } = plan_with(input, cancel, geometry_work)?;
     timing.mark("construction");
+    // Canonicalize constructed paths and layer heights onto the 1 nm PlanArena
+    // lattice before arc attachment, bed exclusion, and realization (seam
+    // selection / routing) so every downstream stage and independent verifier
+    // evaluate bit-identical coordinates.
+    let pre_arena = PlanArena::from_layers(&plan.layers)?;
+    pre_arena.sync_layers(&mut plan.layers)?;
     if crate::realization::arc_firmware(input.intent).is_some() {
         // Walls follow the BREP's own circles.
         let sources: Vec<_> = input
