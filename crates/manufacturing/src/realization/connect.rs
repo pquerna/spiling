@@ -172,8 +172,18 @@ impl SegmentGrid {
     }
 }
 
-fn eligible(path: &DepositionPath, policy: &SparseInfillPolicy, layer: &PrintLayer) -> bool {
+fn eligible(
+    path: &DepositionPath,
+    policy: &SparseInfillPolicy,
+    monotonic_top: bool,
+    layer: &PrintLayer,
+) -> bool {
     let kind_ok = match (path.kind, path.owner) {
+        (DepositionKind::TopSkin, Some(DepositionOwner::MandatorySkin { .. }))
+            if monotonic_top && path.exposed =>
+        {
+            false
+        }
         (
             DepositionKind::BottomSkin | DepositionKind::TopSkin,
             Some(DepositionOwner::MandatorySkin { .. }),
@@ -737,8 +747,9 @@ fn plan_connection(
     {
         return Ok(None);
     }
+    let monotonic_top = intent.recipe.top_surface.monotonic;
     let candidates: Vec<usize> = (0..layer.paths.len())
-        .filter(|i| eligible(&layer.paths[*i], &policy, layer))
+        .filter(|i| eligible(&layer.paths[*i], &policy, monotonic_top, layer))
         .collect();
     if candidates.len() < 2 {
         return Ok(None);

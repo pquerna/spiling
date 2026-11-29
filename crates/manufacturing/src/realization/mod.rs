@@ -359,8 +359,17 @@ fn lower_arcs(
                     .find(|r| r.first <= target && target < r.last)
                     .map_or(0, |r| r.band)
             };
+            let scarf_prefix =
+                if matches!(intent.printer.workflow, JobWorkflow::FixedDualMarlin { .. }) {
+                    0
+                } else {
+                    scarf_prefix_edge_count(intent.recipe.scarf_seam, layer.index, path)
+                };
             path.arcs.retain(|run| {
                 let (first, last) = (run.first as usize, run.last as usize);
+                if first < scarf_prefix {
+                    return false;
+                }
                 let first_band = band_at(first);
                 if (first + 1..last).any(|i| band_at(i) != first_band) {
                     return false;
@@ -387,7 +396,7 @@ fn lower_arcs(
                 // chords covered by retained commanded arcs, after seams.
                 let edges = path.checked_edges()?;
                 let process = intent.process_for_path(path)?;
-                let flow = speeds::flow_factor(&process, path.kind, layer.index);
+                let flow = speeds::flow_factor(&intent.recipe, &process, path.kind, layer.index);
                 let bambu_ams = match &intent.printer.workflow {
                     JobWorkflow::CompleteMarlin { job } => job.bambu_ams(),
                     _ => None,
@@ -647,7 +656,21 @@ pub(crate) fn stream(
                     }
                 }
                 let process = intent.process_for_path(path)?;
-                let target = path.points_mm[0];
+                let scarf = if routed.is_some() {
+                    None
+                } else {
+                    scarf_ramp_plan(recipe.scarf_seam, layer.index, path)
+                };
+                let target = if let Some(ref sr) = scarf {
+                    let p0 = path.points_mm[0];
+                    [
+                        p0[0],
+                        p0[1],
+                        path.physical_z_mm[0] + sr.start_height_fraction * path.height_mm(),
+                    ]
+                } else {
+                    path.points_mm[0]
+                };
                 let role = speeds::speed_role(recipe, layer, path.kind, path.owner);
                 let pwm =
                     speeds::path_fan_pwm(process.policy, role, layer.index, cooling.fan_blend);
@@ -806,7 +829,7 @@ pub(crate) fn stream(
                 let base =
                     speeds::base_speed_mm_s(recipe, &process, role, path.exposed, layer.index)
                         .min(intent.printer.max_print_feed_mm_s);
-                let flow = speeds::flow_factor(&process, path.kind, layer.index);
+                let flow = speeds::flow_factor(&intent.recipe, &process, path.kind, layer.index);
                 let height = path.height_mm();
                 let edge_speed = |width: f64, band: u8| {
                     let edge_base = if routed.is_some() {
@@ -878,8 +901,25 @@ pub(crate) fn stream(
                         resume = last;
                         continue;
                     }
-                    let from = project_xyz6_point_mm(edge.points_mm[0])?;
-                    let to = project_xyz6_point_mm(edge.points_mm[1])?;
+                    let (p0, p1, scarf_frac) = if let Some(ref sr) = scarf
+                        && index < sr.prefix_edges
+                    {
+                        let z0 = path.physical_z_mm[0] + sr.vertex_height_fraction(index) * height;
+                        let z1 = if index + 1 == sr.prefix_edges {
+                            path.physical_z_mm[1]
+                        } else {
+                            path.physical_z_mm[0] + sr.vertex_height_fraction(index + 1) * height
+                        };
+                        (
+                            [edge.points_mm[0][0], edge.points_mm[0][1], z0],
+                            [edge.points_mm[1][0], edge.points_mm[1][1], z1],
+                            sr.ramp_edge_fraction(index),
+                        )
+                    } else {
+                        (edge.points_mm[0], edge.points_mm[1], 1.0)
+                    };
+                    let from = project_xyz6_point_mm(p0)?;
+                    let to = project_xyz6_point_mm(p1)?;
                     let command_length = distance(from, to);
                     if !program_coordinates::meets_minimum_command(command_length) {
                         return Err(error(
@@ -888,12 +928,12 @@ pub(crate) fn stream(
                                 "deposition edge is below the declared software minimum command length: layer={} kind={:?} source={:?} xyz6={from:?}->{to:?} length_mm={command_length:.17e} minimum_mm={:.17e}",
                                 layer.index,
                                 path.kind,
-                                edge.points_mm,
+                                [p0, p1],
                                 program_coordinates::MIN_DEPOSITION_COMMAND_MM,
                             ),
                         ));
                     }
-                    let area = bead_area(edge.width_mm, height, flow);
+                    let area = bead_area(edge.width_mm, height, flow * scarf_frac);
                     // Constant-section G1 deposits along the actual XYZ6 chord,
                     // not its unrounded source proposal. Otherwise a circular bead
                     // can become wholly sub-circular merely through XY rounding.
@@ -911,15 +951,40 @@ pub(crate) fn stream(
                     );
                     extrusion += command_length * area / filament_area;
                     emit(Event::Deposit(
-                        edge.points_mm[1],
+                        p1,
                         extrusion,
                         edge_speed(edge.width_mm, band),
                     ))?;
                 }
-                let plen = path.points_mm.len();
-                prev_segment =
-                    (plen >= 2).then(|| (path.points_mm[plen - 2], path.points_mm[plen - 1]));
-                position = path.points_mm.last().copied();
+                if let Some(ref sr) = scarf {
+                    let active_filament_area = bambu_ams.map_or(filament_area, |ams| {
+                        ams.slots[usize::from(active_tool)].filament_area_mm2()
+                    });
+                    let edges = path.checked_edges()?;
+                    for index in 0..sr.prefix_edges {
+                        check_cancel(cancel)?;
+                        let edge = edges.edge(index).unwrap();
+                        let from = project_xyz6_point_mm(edge.points_mm[0])?;
+                        let to = project_xyz6_point_mm(edge.points_mm[1])?;
+                        let command_length = distance(from, to);
+                        let tail_frac = 1.0 - sr.ramp_edge_fraction(index);
+                        let area = bead_area(edge.width_mm, height, flow * tail_frac);
+                        extrusion += command_length * area / active_filament_area;
+                        emit(Event::Deposit(
+                            edge.points_mm[1],
+                            extrusion,
+                            edge_speed(edge.width_mm, 0),
+                        ))?;
+                    }
+                    let k = sr.prefix_edges;
+                    prev_segment = Some((path.points_mm[k - 1], path.points_mm[k]));
+                    position = Some(path.points_mm[k]);
+                } else {
+                    let plen = path.points_mm.len();
+                    prev_segment =
+                        (plen >= 2).then(|| (path.points_mm[plen - 2], path.points_mm[plen - 1]));
+                    position = path.points_mm.last().copied();
+                }
             }
         }
     }

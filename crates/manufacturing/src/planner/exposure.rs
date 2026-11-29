@@ -11,7 +11,8 @@
 
 use super::{SectionSpan, span_at};
 use crate::{check_cancel, error};
-use geo::MultiPolygon;
+use geo::{BooleanOps, MultiPolygon};
+use spiling_contracts::manufacturing::program_coordinates;
 use spiling_contracts::manufacturing::*;
 use std::sync::atomic::AtomicBool;
 
@@ -148,6 +149,157 @@ pub(super) fn mark_overhang_walls(
             {
                 path.reverse();
             }
+        }
+    }
+    Ok(())
+}
+
+/// Plan 45° diagonal micro-extrusion ironing passes over each layer's exposed
+/// top cap when `intent.recipe.top_surface.ironing` is enabled (single-tool
+/// jobs only). Paths are non-model (`DepositionKind::Ironing`) and stay
+/// strictly inside the exposed cap, build envelope and outside bed exclusions.
+pub(super) fn plan_top_ironing(
+    layers: &mut [PrintLayer],
+    sections: &[SectionSpan],
+    intent: &ManufacturingIntent,
+    cancel: &AtomicBool,
+) -> Result<(), ManufacturingError> {
+    let Some(iron) = intent.recipe.top_surface.ironing else {
+        return Ok(());
+    };
+    if matches!(intent.printer.workflow, JobWorkflow::FixedDualMarlin { .. }) {
+        return Ok(());
+    }
+    let width = intent.recipe.bead_width_mm;
+    let margin = 0.5 * width;
+    let min_chord = (2.0 * width).max(0.2);
+    let envelope = &intent.printer.build_envelope;
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    let count = layers.len();
+    for (index, layer) in layers.iter_mut().enumerate() {
+        check_cancel(cancel)?;
+        if !layer
+            .paths
+            .iter()
+            .any(|p| p.kind == DepositionKind::TopSkin && p.exposed)
+        {
+            continue;
+        }
+        let current = span_at(sections, index as u32);
+        let next = (index + 1 < count).then(|| span_at(sections, index as u32 + 1));
+        if next == Some(current) {
+            continue;
+        }
+        let cap: MultiPolygon<f64> = match next {
+            None => sections[current].material.as_ref().clone(),
+            Some(next_span) => sections[current]
+                .material
+                .as_ref()
+                .difference(sections[next_span].material.as_ref()),
+        };
+        if cap.0.is_empty() {
+            continue;
+        }
+        let cap_grid = BoundaryGrid::new(&cap)?;
+        // Collect all ring edges in 45°-rotated coordinates (u, v):
+        // u = (x + y)/sqrt(2), v = (-x + y)/sqrt(2).
+        let mut edges_uv: Vec<([f64; 2], [f64; 2])> = Vec::new();
+        let mut v_min = f64::INFINITY;
+        let mut v_max = f64::NEG_INFINITY;
+        for poly in &cap.0 {
+            for ring in std::iter::once(poly.exterior()).chain(poly.interiors()) {
+                for pair in ring.0.windows(2) {
+                    let a = [
+                        (pair[0].x + pair[0].y) * inv_sqrt2,
+                        (-pair[0].x + pair[0].y) * inv_sqrt2,
+                    ];
+                    let b = [
+                        (pair[1].x + pair[1].y) * inv_sqrt2,
+                        (-pair[1].x + pair[1].y) * inv_sqrt2,
+                    ];
+                    v_min = v_min.min(a[1]).min(b[1]);
+                    v_max = v_max.max(a[1]).max(b[1]);
+                    edges_uv.push((a, b));
+                }
+            }
+        }
+        if edges_uv.is_empty() || !v_min.is_finite() || v_max - v_min <= 2.0 * margin {
+            continue;
+        }
+        let mut line_idx = 0usize;
+        let mut v = v_min + margin + 0.5 * iron.spacing_mm;
+        let v_end = v_max - margin;
+        let mut xs = Vec::<f64>::new();
+        while v < v_end {
+            check_cancel(cancel)?;
+            xs.clear();
+            for &(a, b) in &edges_uv {
+                let (y0, y1) = (a[1], b[1]);
+                if (y0 <= v && y1 > v) || (y1 <= v && y0 > v) {
+                    let t = (v - y0) / (y1 - y0);
+                    xs.push(a[0] + t * (b[0] - a[0]));
+                }
+            }
+            xs.sort_by(f64::total_cmp);
+            for &[left, right] in xs.as_chunks::<2>().0 {
+                let u0 = left + margin;
+                let u1 = right - margin;
+                if u1 - u0 < min_chord {
+                    continue;
+                }
+                let (ua, ub) = if line_idx.is_multiple_of(2) {
+                    (u0, u1)
+                } else {
+                    (u1, u0)
+                };
+                let p0 = [(ua - v) * inv_sqrt2, (ua + v) * inv_sqrt2, layer.z_mm];
+                let p1 = [(ub - v) * inv_sqrt2, (ub + v) * inv_sqrt2, layer.z_mm];
+                let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
+                if !cap_grid.inside([p0[0], p0[1]])
+                    || !cap_grid.inside([p1[0], p1[1]])
+                    || !cap_grid.inside(mid)
+                {
+                    continue;
+                }
+                let q0 = program_coordinates::project_xyz6_point_mm(p0)?;
+                let q1 = program_coordinates::project_xyz6_point_mm(p1)?;
+                let len = (q1[0] - q0[0]).hypot(q1[1] - q0[1]);
+                if !program_coordinates::meets_minimum_command(len) {
+                    continue;
+                }
+                let in_env = (0..2).all(|axis| {
+                    q0[axis].min(q1[axis]) >= envelope.min[axis] + margin
+                        && q0[axis].max(q1[axis]) <= envelope.max[axis] - margin
+                }) && layer.z_mm >= envelope.min[2]
+                    && layer.z_mm <= envelope.max[2];
+                if !in_env {
+                    continue;
+                }
+                let hits_excl = intent.printer.bed_exclusions.iter().any(|x| {
+                    layer.z_mm > x.max_material_z_mm
+                        && q0[0].max(q1[0]) + margin >= x.min_xy_mm[0]
+                        && q0[0].min(q1[0]) - margin <= x.max_xy_mm[0]
+                        && q0[1].max(q1[1]) + margin >= x.min_xy_mm[1]
+                        && q0[1].min(q1[1]) - margin <= x.max_xy_mm[1]
+                });
+                if hits_excl {
+                    continue;
+                }
+                layer.paths.push(DepositionPath {
+                    kind: DepositionKind::Ironing,
+                    owner: None,
+                    material_domain: None,
+                    exposed: false,
+                    points_mm: vec![p0, p1],
+                    width: WidthProfile::Constant { width_mm: width },
+                    physical_z_mm: [layer.lower_z_mm, layer.z_mm],
+                    arcs: Vec::new(),
+                    connectors: Vec::new(),
+                    overhangs: Vec::new(),
+                });
+            }
+            v += iron.spacing_mm;
+            line_idx += 1;
         }
     }
     Ok(())

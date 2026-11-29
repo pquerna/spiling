@@ -165,6 +165,51 @@ pub(super) fn details(ui: &mut egui::Ui, review: &crate::manufacture::Review) {
             },
             "Material profile",
         );
+        let ts = &recipe.top_surface;
+        let top_label = format!(
+            "{} · {} · {}",
+            if ts.monotonic {
+                "Monotonic"
+            } else {
+                "Shortest path"
+            },
+            if ts.one_wall_top {
+                "1-wall top"
+            } else {
+                "Full walls"
+            },
+            match ts.ironing {
+                Some(i) => format!(
+                    "Ironing {:.0}% @ {:.0} mm/s",
+                    i.flow_fraction * 100.0,
+                    i.speed_mm_s
+                ),
+                None => "No ironing".into(),
+            }
+        );
+        crate::ui::resolved_value(
+            ui,
+            "Top surface",
+            &top_label,
+            &format!("Derived from {}", recipe.priority.label()),
+        );
+        let scarf_label = match recipe.scarf_seam {
+            ScarfSeamPolicy::Disabled => "Disabled".into(),
+            ScarfSeamPolicy::SmoothContours {
+                length_mm,
+                start_height_fraction,
+            } => format!(
+                "Smooth contours · {:.1} mm ramp from {:.0}%",
+                length_mm,
+                start_height_fraction * 100.0
+            ),
+        };
+        crate::ui::resolved_value(
+            ui,
+            "Scarf seam",
+            &scarf_label,
+            &format!("Derived from {}", recipe.priority.label()),
+        );
     });
     ui.collapsing("Actual accounting",|ui|{
         ui.label(format!("Object: {} strokes · {:.4} mm³ · {:.4} mm filament",report.deposition_segments,report.deposited_volume_mm3,report.filament_length_mm));

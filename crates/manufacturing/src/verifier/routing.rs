@@ -655,6 +655,8 @@ impl<'a> RouteState<'a> {
                             owner: None,
                             exposed: false,
                             overhang_band: 0,
+                            scarf_fraction: None,
+                            scarf_tail: false,
                         }),
                     )?;
                 }

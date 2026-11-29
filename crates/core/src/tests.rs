@@ -521,6 +521,8 @@ pub(crate) fn manufacturing_intent() -> ManufacturingIntent {
             wall_order: spiling_contracts::manufacturing::WallOrderPolicy::Auto,
             role_speeds: None,
             role_accelerations: None,
+            top_surface: TopSurfacePolicy::default(),
+            scarf_seam: ScarfSeamPolicy::Disabled,
             first_layer_height_mm: None,
             skirt: None,
             brim: None,

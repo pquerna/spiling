@@ -126,12 +126,9 @@ pub(super) fn refresh_volumes(intent: &ManufacturingIntent, plan: &mut Normalize
                         }
                 })
                 .sum();
-            if matches!(
-                path.kind,
-                DepositionKind::Support | DepositionKind::SupportInterface
-            ) {
+            if path.kind.is_support() {
                 support += volume;
-            } else {
+            } else if path.kind.is_model() {
                 object += volume;
             }
         }
@@ -220,6 +217,8 @@ pub(super) fn fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
             wall_order: WallOrderPolicy::Auto,
             role_speeds: None,
             role_accelerations: None,
+            top_surface: TopSurfacePolicy::default(),
+            scarf_seam: ScarfSeamPolicy::Disabled,
             first_layer_height_mm: None,
             skirt: None,
             brim: None,
@@ -5686,4 +5685,172 @@ fn wipe_while_retracting_sloped_zhop_and_avoid_crossing_walls_verify_independent
     assert!(verify(&bad_wipe, &plan, &intent, &cancel).is_err());
     let bad_hop = program.replacen("Z1.4", "Z1.0", 1);
     assert!(verify(&bad_hop, &plan, &intent, &cancel).is_err());
+}
+
+#[test]
+fn scarf_seam_ramps_z_and_conserves_flow_on_smooth_contours_with_tamper_rejection() {
+    let (mut intent, mut plan) = fixture();
+    intent.recipe.scarf_seam = ScarfSeamPolicy::SmoothContours {
+        length_mm: 8.0,
+        start_height_fraction: 0.15,
+    };
+    intent.recipe.seam_policy = SeamPolicy::AlignedCorner;
+    let cancel = AtomicBool::new(false);
+    // Build a smooth 32-gon circle of radius 10 mm (circumference ~62.8 mm >= 16 mm) on layers 0 & 1.
+    let circle_pts = |z: f64| -> Vec<[f64; 3]> {
+        let mut pts = Vec::with_capacity(33);
+        for i in 0..32 {
+            let a = std::f64::consts::TAU * (i as f64) / 32.0;
+            pts.push([20.0 + 10.0 * a.cos(), 20.0 + 10.0 * a.sin(), z]);
+        }
+        pts.push(pts[0]);
+        pts
+    };
+    let make_loop = |lower_z: f64, z: f64| DepositionPath {
+        material_domain: None,
+        kind: DepositionKind::Perimeter,
+        owner: Some(DepositionOwner::Wall),
+        width: WidthProfile::Constant { width_mm: 1.0 },
+        physical_z_mm: [lower_z, z],
+        points_mm: circle_pts(z),
+        arcs: Vec::new(),
+        exposed: true,
+        connectors: Vec::new(),
+        overhangs: Vec::new(),
+    };
+    plan.layers.truncate(2);
+    plan.layers[0].paths = vec![make_loop(0.0, 1.0)];
+    plan.layers[1].paths = vec![make_loop(1.0, 2.0)];
+    refresh_volumes(&intent, &mut plan);
+
+    crate::realization::canonicalize(&mut plan, &intent, &cancel).unwrap();
+    // Layer 0 is never scarfed; Layer 1 smooth circle gets a scarf prefix.
+    assert_eq!(
+        scarf_prefix_edge_count(intent.recipe.scarf_seam, 0, &plan.layers[0].paths[0]),
+        0
+    );
+    let prefix_k = scarf_prefix_edge_count(intent.recipe.scarf_seam, 1, &plan.layers[1].paths[0]);
+    assert!(
+        prefix_k >= 4,
+        "expected >=4 scarf ramp edges, got {prefix_k}"
+    );
+
+    let program = emit_text(&plan, &intent, &cancel).unwrap();
+    let report = verify(&program, &plan, &intent, &cancel).unwrap();
+    // Segment count includes layer 0 (32) + layer 1 (32 + prefix_k overlap tail).
+    assert_eq!(report.deposition_segments as usize, 64 + prefix_k);
+    // Must contain the initial scarf entry height Z1.15 (= 1.0 + 0.15 * 1.0).
+    assert!(
+        program.contains("Z1.15"),
+        "expected scarf start Z1.15 in:\n{program}"
+    );
+    // Tampering with the scarf Z ramp must be independently rejected.
+    let tampered_z = program.replacen("Z1.15", "Z2", 1);
+    assert!(verify(&tampered_z, &plan, &intent, &cancel).is_err());
+
+    // Sharp 90-degree square corners must NOT be scarfed (corners hide seams naturally).
+    let square = DepositionPath {
+        material_domain: None,
+        kind: DepositionKind::Perimeter,
+        owner: Some(DepositionOwner::Wall),
+        width: WidthProfile::Constant { width_mm: 1.0 },
+        physical_z_mm: [1.0, 2.0],
+        points_mm: vec![
+            [0.0, 0.0, 2.0],
+            [20.0, 0.0, 2.0],
+            [20.0, 20.0, 2.0],
+            [0.0, 20.0, 2.0],
+            [0.0, 0.0, 2.0],
+        ],
+        arcs: Vec::new(),
+        exposed: true,
+        connectors: Vec::new(),
+        overhangs: Vec::new(),
+    };
+    assert_eq!(
+        scarf_prefix_edge_count(intent.recipe.scarf_seam, 1, &square),
+        0
+    );
+}
+
+#[test]
+fn monotonic_top_skin_and_ironing_are_scheduled_and_verified_independently() {
+    let (mut intent, mut plan) = fixture();
+    intent.recipe.top_surface = TopSurfacePolicy {
+        monotonic: true,
+        one_wall_top: false,
+        ironing: Some(IroningPolicy {
+            flow_fraction: 0.10,
+            speed_mm_s: 20.0,
+            spacing_mm: 0.15,
+        }),
+    };
+    let cancel = AtomicBool::new(false);
+    let top_row = |y: f64, x0: f64, x1: f64| DepositionPath {
+        material_domain: None,
+        kind: DepositionKind::TopSkin,
+        owner: Some(DepositionOwner::MandatorySkin {
+            skin: ProcessSkinKind::TopSkin,
+        }),
+        width: WidthProfile::Constant { width_mm: 1.0 },
+        physical_z_mm: [0.0, 1.0],
+        points_mm: vec![[x0, y, 1.0], [x1, y, 1.0]],
+        arcs: Vec::new(),
+        exposed: true,
+        connectors: Vec::new(),
+        overhangs: Vec::new(),
+    };
+    let iron_pass = DepositionPath {
+        material_domain: None,
+        kind: DepositionKind::Ironing,
+        owner: None,
+        width: WidthProfile::Constant { width_mm: 1.0 },
+        physical_z_mm: [0.0, 1.0],
+        points_mm: vec![[2.0, 2.0, 1.0], [8.0, 8.0, 1.0]],
+        arcs: Vec::new(),
+        exposed: false,
+        connectors: Vec::new(),
+        overhangs: Vec::new(),
+    };
+    plan.layers.truncate(1);
+    // Deliberately place ironing first and exposed TopSkin rows out of Y order.
+    plan.layers[0].paths = vec![
+        iron_pass,
+        top_row(8.0, 2.0, 10.0),
+        top_row(2.0, 2.0, 10.0),
+        top_row(5.0, 2.0, 5.0),
+        top_row(5.0, 7.0, 10.0),
+    ];
+    refresh_volumes(&intent, &mut plan);
+
+    crate::realization::canonicalize(&mut plan, &intent, &cancel).unwrap();
+    // Ironing must be scheduled in its own barrier AFTER all TopSkin paths.
+    assert_eq!(
+        plan.layers[0].paths.last().unwrap().kind,
+        DepositionKind::Ironing
+    );
+    // Exposed TopSkin paths must be in non-decreasing Y order: 2 -> 5 -> 5 -> 8.
+    let ys: Vec<f64> = plan.layers[0]
+        .paths
+        .iter()
+        .filter(|p| p.kind == DepositionKind::TopSkin && p.exposed)
+        .map(|p| p.points_mm[0][1])
+        .collect();
+    assert_eq!(ys, vec![2.0, 5.0, 5.0, 8.0]);
+
+    let program = emit_text(&plan, &intent, &cancel).unwrap();
+    verify(&program, &plan, &intent, &cancel).unwrap();
+    // Ironing must emit exact F1200 (= 20 mm/s * 60).
+    assert!(
+        program.contains("F1200"),
+        "expected ironing feed F1200 in:\n{program}"
+    );
+    // Tampering with ironing feed must fail verification.
+    let bad_iron = program.replacen("F1200", "F2400", 1);
+    assert!(verify(&bad_iron, &plan, &intent, &cancel).is_err());
+
+    // Swapping two TopSkin rows out of monotonic order in the plan must fail independent verification.
+    let mut bad_plan = plan.clone();
+    bad_plan.layers[0].paths.swap(0, 3);
+    assert!(verify(&program, &bad_plan, &intent, &cancel).is_err());
 }

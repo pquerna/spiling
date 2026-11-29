@@ -340,6 +340,27 @@ pub fn create_default_intent_with_priority(
             priority,
             wall_order: WallOrderPolicy::Auto,
             role_accelerations,
+            top_surface: TopSurfacePolicy {
+                monotonic: priority != PrintPriority::Fast,
+                one_wall_top: matches!(priority, PrintPriority::Balanced | PrintPriority::Surface),
+                ironing: (priority == PrintPriority::Surface
+                    && !material.polymer_family.eq_ignore_ascii_case("TPU"))
+                .then_some(IroningPolicy {
+                    flow_fraction: 0.10,
+                    speed_mm_s: 30.0_f64.min(printer.max_print_feed_mm_s),
+                    spacing_mm: 0.15,
+                }),
+            },
+            scarf_seam: if matches!(priority, PrintPriority::Surface | PrintPriority::Precision)
+                && !material.polymer_family.eq_ignore_ascii_case("TPU")
+            {
+                ScarfSeamPolicy::SmoothContours {
+                    length_mm: 8.0,
+                    start_height_fraction: 0.15,
+                }
+            } else {
+                ScarfSeamPolicy::Disabled
+            },
         },
         printer,
     };

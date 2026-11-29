@@ -1003,6 +1003,9 @@ fn verify_reader(
         route_router.as_ref(),
         cancel,
     )?;
+    if route_router.is_none() {
+        expected::validate_monotonic_top_skins(plan, recipe, cancel)?;
+    }
     let mut expected =
         expected::Expected::new(plan, intent, initial_position, route_router.as_ref()).peekable();
     // The declared cooling decision of the layer being replayed, and the
@@ -1721,7 +1724,10 @@ fn verify_reader(
                 }
                 max_position_error_mm = max_position_error_mm.max(distance(position, target));
                 let feed = decoded.fields[4].ok_or_else(|| failed("missing feed"))?;
-                let process_flow = speeds::flow_factor(&process, deposition_kind, layer_index);
+                let process_flow =
+                    speeds::flow_factor(recipe, &process, deposition_kind, layer_index);
+                let effective_flow =
+                    process_flow * association.and_then(|a| a.scarf_fraction).unwrap_or(1.0);
                 // The declared speed rule: role speed, the volumetric flow
                 // ceiling at this edge's width and the layer's cooling scale.
                 let mut process_speed = 0.0;
@@ -1762,7 +1768,7 @@ fn verify_reader(
                     let height = association.physical_z[1] - association.physical_z[0];
                     ((association.width - height) * height
                         + std::f64::consts::PI * (height * 0.5).powi(2))
-                        * process_flow
+                        * effective_flow
                 });
                 let expected_feed = 60.0
                     * if source.is_some() {
@@ -1856,10 +1862,10 @@ fn verify_reader(
                             min: [
                                 from[0].min(position[0]) - radius,
                                 from[1].min(position[1]) - radius,
-                                from[2].min(position[2])
-                                    - association.map_or(recipe.layer_height_mm, |a| {
-                                        a.physical_z[1] - a.physical_z[0]
-                                    }),
+                                association.map_or_else(
+                                    || from[2].min(position[2]) - recipe.layer_height_mm,
+                                    |a| a.physical_z[0],
+                                ),
                             ],
                             max: [
                                 from[0].max(position[0]) + radius,
@@ -1874,8 +1880,14 @@ fn verify_reader(
                     let adhesion = deposition_kind.is_adhesion();
                     if support {
                         layer_support_volume += nominal_length * volume_per_mm;
-                    } else if !adhesion {
-                        layer_nominal_volume += nominal_length * volume_per_mm;
+                    } else if deposition_kind.is_model() {
+                        let planar_nominal =
+                            if association.is_some_and(|a| a.scarf_fraction.is_some()) {
+                                (target[0] - source[0]).hypot(target[1] - source[1])
+                            } else {
+                                nominal_length
+                            };
+                        layer_nominal_volume += planar_nominal * volume_per_mm;
                     }
                     if retracted_endpoint.is_some() {
                         return Err(failed("deposition before exact stationary recovery"));
@@ -1945,7 +1957,7 @@ fn verify_reader(
                         extrusion_error,
                         filament_area,
                         association.physical_z[1] - association.physical_z[0],
-                        process_flow,
+                        effective_flow,
                     )?;
                     // Quantized E can give a width-equivalent value below height even
                     // for an admitted circular nominal target. Nominal geometry and the
@@ -1965,7 +1977,7 @@ fn verify_reader(
                             .min(delta_e.abs() * (1.0 - 1e-9)),
                         filament_area,
                         association.physical_z[1] - association.physical_z[0],
-                        process_flow,
+                        effective_flow,
                     )?;
                     let width_error = (represented[0] - association.width)
                         .max(association.width - represented[1])
@@ -1996,7 +2008,10 @@ fn verify_reader(
                             length,
                         )));
                     }
-                    if let Some(grid) = &mut support_grid {
+                    if let Some(grid) = &mut support_grid
+                        && !deposition_kind.is_ironing()
+                        && !association.scarf_tail
+                    {
                         grid.record(grid::RoadInput {
                             layer: layer_index,
                             line: line_index + 1,
@@ -2016,7 +2031,7 @@ fn verify_reader(
                                 .map_or(0.0, |segment| segment.grid_deviation_mm),
                         })?;
                     }
-                    if association.owner == Some(DepositionOwner::Wall) {
+                    if association.owner == Some(DepositionOwner::Wall) && !association.scarf_tail {
                         let edge = CommandedWallEdge {
                             width: represented,
                             length_lower: (length - length_error).next_down(),
@@ -2103,7 +2118,9 @@ fn verify_reader(
                             DepositionKind::SupportInterface => 10,
                             DepositionKind::SeparatorWall => 13,
                             // Non-model deposition without a model owner.
-                            DepositionKind::Skirt | DepositionKind::Brim => 15,
+                            DepositionKind::Skirt
+                            | DepositionKind::Brim
+                            | DepositionKind::Ironing => 15,
                         }
                     };
                     sink.push_associated(

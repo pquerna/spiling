@@ -67,7 +67,7 @@ mod tests {
 
     fn wall() -> StartupWall {
         StartupWall::new(
-            (0, None, [0; 3], None),
+            (0, None, [0; 4], None),
             Arc::new(walls::WallPlan {
                 paths: Vec::new(),
                 fill: MultiPolygon(Vec::new()),

@@ -182,6 +182,48 @@ pub(super) fn validate_wall_seams(
     Ok(())
 }
 
+/// Independently check that exposed TopSkin paths on each layer are ordered
+/// monotonically along the layer's normal-to-hatch axis when
+/// `recipe.top_surface.monotonic` is enabled.
+pub(super) fn validate_monotonic_top_skins(
+    plan: &NormalizedPrintPlan,
+    recipe: &PlanarPrintRecipe,
+    cancel: &AtomicBool,
+) -> Result<(), ManufacturingError> {
+    if !recipe.top_surface.monotonic {
+        return Ok(());
+    }
+    let alternation = hatch_alternation_keys(&plan.layers);
+    let bucket_step = (0.25 * recipe.bead_width_mm).max(1e-3);
+    for layer in &plan.layers {
+        super::cancelled(cancel)?;
+        let course = alternation[layer.index as usize];
+        let fixed_axis = match recipe.top_skin_axis {
+            RectilinearAxisPolicy::X => 1usize,
+            RectilinearAxisPolicy::Y => 0usize,
+            RectilinearAxisPolicy::AlternatingXY => usize::from(course.is_multiple_of(2)),
+            RectilinearAxisPolicy::AlternatingYX => usize::from(!course.is_multiple_of(2)),
+        };
+        let mut last_bucket: Option<i64> = None;
+        for path in &layer.paths {
+            if path.kind == DepositionKind::TopSkin && path.exposed && !path.points_mm.is_empty() {
+                let coord = path.points_mm.iter().map(|p| p[fixed_axis]).sum::<f64>()
+                    / path.points_mm.len() as f64;
+                let bucket = (coord / bucket_step).round() as i64;
+                if let Some(prev) = last_bucket
+                    && bucket < prev
+                {
+                    return Err(super::failed(
+                        "exposed TopSkin paths violate monotonic normal-axis ordering",
+                    ));
+                }
+                last_bucket = Some(bucket);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Association {
     pub path: usize,
@@ -190,6 +232,10 @@ pub(super) struct Association {
     pub owner: Option<DepositionOwner>,
     pub exposed: bool,
     pub overhang_band: u8,
+    /// Height/flow fraction on a scarf joint ramp or complementary overlap tail.
+    pub scarf_fraction: Option<f64>,
+    /// True on the complementary overlap tail pass of a scarf joint seam.
+    pub scarf_tail: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -260,6 +306,8 @@ pub(super) struct Expected<'a> {
     prefix_index: usize,
     edge: usize,
     edges: Option<DepositionEdges<'a>>,
+    scarf: Option<ScarfRampPlan>,
+    scarf_tail_edge: usize,
     position: Option<[f64; 3]>,
     prev_segment: Option<([f64; 3], [f64; 3])>,
     fan: Option<u8>,
@@ -300,6 +348,8 @@ impl<'a> Expected<'a> {
             prefix_index: 0,
             edge: 0,
             edges: None,
+            scarf: None,
+            scarf_tail_edge: 0,
             position,
             prev_segment: None,
             fan: None,
@@ -316,9 +366,24 @@ impl<'a> Expected<'a> {
     }
     fn load(&mut self) -> Result<(), ManufacturingError> {
         let p = &self.plan.layers[self.layer].paths[self.path];
-        let target = p.points_mm[0];
-        let path_tool = self.routing.map(|job| job.tool_for_path(p)).transpose()?;
         let layer = self.layer as u32;
+        self.scarf = if self.routing.is_some() {
+            None
+        } else {
+            scarf_ramp_plan(self.recipe.scarf_seam, layer, p)
+        };
+        self.scarf_tail_edge = 0;
+        let target = if let Some(ref sr) = self.scarf {
+            let p0 = p.points_mm[0];
+            [
+                p0[0],
+                p0[1],
+                p.physical_z_mm[0] + sr.start_height_fraction * p.height_mm(),
+            ]
+        } else {
+            p.points_mm[0]
+        };
+        let path_tool = self.routing.map(|job| job.tool_for_path(p)).transpose()?;
         let role = p.kind;
         let speed_role =
             speeds::speed_role(self.recipe, &self.plan.layers[self.layer], role, p.owner);
@@ -620,8 +685,25 @@ impl Iterator for Expected<'_> {
             }
             let path = &self.plan.layers[self.layer].paths[self.path];
             if let Some(edge) = self.edges.as_mut().and_then(Iterator::next) {
-                let source = edge.points_mm[0];
-                let target = edge.points_mm[1];
+                let edge_idx = self.edge - 1;
+                let (source, target, scarf_fraction) = if let Some(ref sr) = self.scarf
+                    && edge_idx < sr.prefix_edges
+                {
+                    let height = path.height_mm();
+                    let z0 = path.physical_z_mm[0] + sr.vertex_height_fraction(edge_idx) * height;
+                    let z1 = if edge_idx + 1 == sr.prefix_edges {
+                        path.physical_z_mm[1]
+                    } else {
+                        path.physical_z_mm[0] + sr.vertex_height_fraction(edge_idx + 1) * height
+                    };
+                    (
+                        [edge.points_mm[0][0], edge.points_mm[0][1], z0],
+                        [edge.points_mm[1][0], edge.points_mm[1][1], z1],
+                        Some(sr.ramp_edge_fraction(edge_idx)),
+                    )
+                } else {
+                    (edge.points_mm[0], edge.points_mm[1], None)
+                };
                 let owner = match path.owner {
                     Some(DepositionOwner::RegionalSkinBridge {
                         region_index,
@@ -637,7 +719,6 @@ impl Iterator for Expected<'_> {
                 self.edge += 1;
                 self.position = Some(target);
                 self.prev_segment = Some((source, target));
-                let edge_idx = self.edge - 2;
                 let connector = path.is_connector_edge(edge_idx);
                 let overhang_band = if self.routing.is_some() {
                     0
@@ -665,6 +746,8 @@ impl Iterator for Expected<'_> {
                         owner,
                         exposed: path.exposed,
                         overhang_band,
+                        scarf_fraction,
+                        scarf_tail: false,
                     }),
                     closes_wall: path.owner == Some(DepositionOwner::Wall)
                         && path.points_mm.first() == path.points_mm.last()
@@ -692,6 +775,53 @@ impl Iterator for Expected<'_> {
                 }
                 return Some(Ok(action));
             }
+            if let Some(ref sr) = self.scarf
+                && self.scarf_tail_edge < sr.prefix_edges
+            {
+                let edge_idx = self.scarf_tail_edge;
+                let edges = match path.checked_edges() {
+                    Ok(e) => e,
+                    Err(err) => {
+                        self.layer = self.plan.layers.len();
+                        return Some(Err(err));
+                    }
+                };
+                let edge = edges.edge(edge_idx).unwrap();
+                let source = edge.points_mm[0];
+                let target = edge.points_mm[1];
+                self.scarf_tail_edge += 1;
+                self.position = Some(target);
+                self.prev_segment = Some((source, target));
+                let speed_role = speeds::speed_role(
+                    self.recipe,
+                    &self.plan.layers[self.layer],
+                    path.kind,
+                    path.owner,
+                );
+                let action = Action::Move {
+                    connector: false,
+                    target,
+                    tool: None,
+                    source: Some(source),
+                    layer: self.layer as u32,
+                    role: path.kind,
+                    speed_role,
+                    association: Some(Association {
+                        path: self.path,
+                        width: edge.width_mm,
+                        physical_z: path.physical_z_mm,
+                        owner: path.owner,
+                        exposed: path.exposed,
+                        overhang_band: 0,
+                        scarf_fraction: Some(1.0 - sr.ramp_edge_fraction(edge_idx)),
+                        scarf_tail: true,
+                    }),
+                    closes_wall: false,
+                    arc: None,
+                };
+                return Some(Ok(action));
+            }
+            self.scarf = None;
             self.path += 1;
             self.loaded = false;
         }

@@ -51,6 +51,29 @@ message PlanarPrintRecipe {
   PrintPriority priority = 29;
   WallOrderPolicy wall_order = 30;
   RoleAccelerations role_accelerations = 31;
+  TopSurfacePolicy top_surface = 32;
+  ScarfSeamPolicy scarf_seam = 33;
+}
+message IroningPolicy {
+  double flow_fraction = 1;
+  double speed_mm_s = 2;
+  double spacing_mm = 3;
+}
+message TopSurfacePolicy {
+  bool monotonic = 1;
+  bool one_wall_top = 2;
+  IroningPolicy ironing = 3;
+}
+message ScarfSeamDisabled {}
+message ScarfSmoothContours {
+  double length_mm = 1;
+  double start_height_fraction = 2;
+}
+message ScarfSeamPolicy {
+  oneof mode {
+    ScarfSeamDisabled disabled = 1;
+    ScarfSmoothContours smooth_contours = 2;
+  }
 }
 enum PrintPriority {
   PRINT_PRIORITY_UNSPECIFIED = 0;

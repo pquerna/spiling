@@ -136,9 +136,13 @@ pub(super) fn apply(
     for layer in &plan.layers {
         check_cancel(cancel)?;
         let staged = layer.paths.iter().any(|path| path.kind.is_adhesion());
+        let has_ironing = layer.paths.iter().any(|path| path.kind.is_ironing());
+        let ordinary_offset = if staged { 2 } else { 0 };
         for path in &layer.paths {
             let barrier = base
-                + if !staged {
+                + if path.kind.is_ironing() {
+                    ordinary_offset + 1
+                } else if !staged {
                     0
                 } else {
                     match path.kind {
@@ -154,7 +158,7 @@ pub(super) fn apply(
                 ams.slots[usize::from(ams_slot)].filament_area_mm2()
             });
             let length = if let Some(estimate) = &mut estimate {
-                let flow = speeds::flow_factor(&process, path.kind, layer.index);
+                let flow = speeds::flow_factor(&intent.recipe, &process, path.kind, layer.index);
                 let height = path.height_mm();
                 let mut length = 0.0;
                 for edge in path.checked_edges()? {
@@ -195,7 +199,7 @@ pub(super) fn apply(
                 physical_z_mm: path.physical_z_mm,
             });
         }
-        base += if staged { 3 } else { 1 };
+        base += ordinary_offset + 1 + u32::from(has_ironing);
     }
     let scheduled = routing::schedule(&tasks, &machine, order, cancel);
     drop(tasks);
@@ -229,11 +233,9 @@ pub(super) fn apply(
                 .peek()
                 .map_or(scheduled.cost.total_s, |group| group.begins_at_s);
             estimate.starts_s.push(start.min(scheduled.cost.total_s));
-            barrier += if layer.paths.iter().any(|path| path.kind.is_adhesion()) {
-                3
-            } else {
-                1
-            };
+            let staged = layer.paths.iter().any(|path| path.kind.is_adhesion());
+            let has_ironing = layer.paths.iter().any(|path| path.kind.is_ironing());
+            barrier += (if staged { 3 } else { 1 }) + u32::from(has_ironing);
             while groups.next_if(|group| group.barrier < barrier).is_some() {}
         }
         estimate.total_s = scheduled.cost.total_s;
@@ -399,6 +401,42 @@ fn attachment_dependencies(
                         }
                     }
                 }
+            }
+        }
+        if !routed && intent.recipe.top_surface.monotonic {
+            // Strict monotonic normal-axis order across exposed TopSkin rows so
+            // rows around holes/bosses share one sheen direction without seams.
+            let alternation = hatch_alternation_keys(&plan.layers);
+            let course = alternation[layer.index as usize];
+            let fixed_axis = match intent.recipe.top_skin_axis {
+                RectilinearAxisPolicy::X => 1usize,
+                RectilinearAxisPolicy::Y => 0usize,
+                RectilinearAxisPolicy::AlternatingXY => usize::from(course.is_multiple_of(2)),
+                RectilinearAxisPolicy::AlternatingYX => usize::from(!course.is_multiple_of(2)),
+            };
+            let bucket_step = (0.25 * intent.recipe.bead_width_mm).max(1e-3);
+            let mut buckets = std::collections::BTreeMap::<i64, Vec<usize>>::new();
+            for (idx, path) in layer.paths.iter().enumerate() {
+                if path.kind == DepositionKind::TopSkin
+                    && path.exposed
+                    && !path.points_mm.is_empty()
+                {
+                    let coord = path.points_mm.iter().map(|p| p[fixed_axis]).sum::<f64>()
+                        / path.points_mm.len() as f64;
+                    let key = (coord / bucket_step).round() as i64;
+                    buckets.entry(key).or_default().push(idx);
+                }
+            }
+            let mut prev_bucket: Option<Vec<usize>> = None;
+            for (_key, curr) in buckets {
+                if let Some(prev) = &prev_bucket {
+                    for &p_idx in &curr {
+                        for &pre_idx in prev {
+                            graph[base + p_idx].push((base + pre_idx) as u32);
+                        }
+                    }
+                }
+                prev_bucket = Some(curr);
             }
         }
         if layer.region_coverage.process_interfaces.is_empty() {

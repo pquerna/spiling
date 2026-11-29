@@ -365,7 +365,7 @@ members: Array<string>,
  */
 checks: Array<string>, };
 
-export type DepositionKind = "perimeter" | "solid_fill" | "bottom_skin" | "top_skin" | "sparse_fill" | "bridge" | "support" | "support_interface" | "separator_wall" | "skirt" | "brim";
+export type DepositionKind = "perimeter" | "solid_fill" | "bottom_skin" | "top_skin" | "sparse_fill" | "bridge" | "support" | "support_interface" | "separator_wall" | "skirt" | "brim" | "ironing";
 
 export type DepositionLimits = { min_bead_width_mm: number, max_bead_width_mm: number, min_bead_height_mm: number, max_bead_height_mm: number, };
 
@@ -611,6 +611,20 @@ export type InteriorToolOverride = { enabled: boolean, value: InteriorToolPolicy
 export type InteriorToolPolicy = "automatic" | "primary_only";
 
 export type InteriorToolPolicyEdit = { occurrence_id: OccurrenceId, expected_definition_id: DefinitionId, expected: InteriorToolOverride | null, value: InteriorToolOverride | null, };
+
+export type IroningPolicy = {
+/**
+ * Flow fraction relative to nominal layer cross-section (0.05..=0.25).
+ */
+flow_fraction: number,
+/**
+ * Ironing feed rate, mm/s.
+ */
+speed_mm_s: number,
+/**
+ * Spacing between parallel 45° ironing passes, mm (0.05..=0.50).
+ */
+spacing_mm: number, };
 
 export type JobError = { "domain": "geometry", error: GeometryError, } | { "domain": "project", error: ProjectError, } | { "domain": "manufacturing", error: ManufacturingError, } | { "domain": "library", error: LibraryError, };
 
@@ -1105,7 +1119,15 @@ wall_order: WallOrderPolicy,
 /**
  * Per-role accelerations, mm/s²; null emits no `M204` acceleration updates.
  */
-role_accelerations: RoleAccelerations | null, };
+role_accelerations: RoleAccelerations | null,
+/**
+ * Exposed top-surface finishing policy (monotonic order, 1-wall top, ironing).
+ */
+top_surface: TopSurfacePolicy,
+/**
+ * Gradual Z-ramp / complementary-flow scarf seam for smooth closed outer walls.
+ */
+scarf_seam: ScarfSeamPolicy, };
 
 export type PlanarRegionCoverage = { section_area_mm2: number, source_section_area_mm2: number, surface_added_area_mm2: number, wall_area_mm2: number, bottom_skin_area_mm2: number, top_skin_area_mm2: number, solid_interior_area_mm2: number, sparse_interior_area_mm2: number, intentional_void_area_mm2: number, protected_hole_area_mm2: number, nominal_deposition_volume_mm3: number,
 /**
@@ -1427,6 +1449,16 @@ export type RoutedToolAccounting = { tool: number, material_id: string, model_de
 
 export type RowAssessment = { "k": "f" } | { "k": "i" } | { "k": "u" } | { "k": "a", e: AssessedEvidence, d: number, l: number, m: boolean, };
 
+export type ScarfSeamPolicy = { "kind": "disabled" } | { "kind": "smooth_contours",
+/**
+ * Ramp length along the contour, mm (2.0..=30.0).
+ */
+length_mm: number,
+/**
+ * Starting height fraction above layer floor at the seam point (0.05..=0.50).
+ */
+start_height_fraction: number, };
+
 export type ScenePageKind = "definitions" | "occurrences";
 
 export type SceneRevision = number;
@@ -1616,6 +1648,22 @@ export type SurfaceScope = { "kind": "definition", definition_id: DefinitionId, 
 export type SurfaceScopeKind = "definition" | "occurrence";
 
 export type ThermalEffect = "unchanged" | "target" | "wait" | "off" | "standby";
+
+export type TopSurfacePolicy = {
+/**
+ * Schedule exposed top-skin rows in strict monotonic normal-axis order so
+ * every exposed top surface shares one sheen direction around holes.
+ */
+monotonic: boolean,
+/**
+ * Reduce exposed terminal top layers to a single perimeter wall so top
+ * fill runs cleanly to the edge with minimal wall-to-infill transition.
+ */
+one_wall_top: boolean,
+/**
+ * Optional 45° nozzle-ironing pass over exposed top surfaces; null disables.
+ */
+ironing: IroningPolicy | null, };
 
 export type TorusKind = "regular_ring" | "horn" | "spindle";
 

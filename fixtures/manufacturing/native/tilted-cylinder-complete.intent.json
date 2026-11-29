@@ -257,6 +257,14 @@
     },
     "priority": "balanced",
     "wall_order": "auto",
-    "role_accelerations": null
+    "role_accelerations": null,
+    "top_surface": {
+      "monotonic": false,
+      "one_wall_top": false,
+      "ironing": null
+    },
+    "scarf_seam": {
+      "kind": "disabled"
+    }
   }
 }

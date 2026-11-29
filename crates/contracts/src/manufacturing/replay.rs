@@ -639,7 +639,11 @@ pub fn validate_replay_reader(
                 }
                 travels += 1;
             } else if kind == 11 || kind == 12 {
-                if index == 0 || position != previous {
+                let wipe_ok = kind == 11
+                    && previous_deposits
+                    && !startup_retraction
+                    && position[2] == previous[2];
+                if index == 0 || (position != previous && !wipe_ok) {
                     return Err(corrupt("process extrusion must be known and stationary"));
                 }
                 if kind == 11 {

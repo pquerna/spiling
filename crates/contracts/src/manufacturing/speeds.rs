@@ -66,12 +66,20 @@ pub fn bead_area_mm2(width_mm: f64, height_mm: f64) -> f64 {
     (width_mm - height_mm) * height_mm + std::f64::consts::PI * (height_mm * 0.5).powi(2)
 }
 
-/// Flow multiplier and first-layer/bridge flow factors applied exactly once.
+/// Flow multiplier and first-layer/bridge/ironing flow factors applied exactly once.
 pub fn flow_factor(
+    recipe: &PlanarPrintRecipe,
     process: &CapturedDepositionProcess<'_>,
     kind: DepositionKind,
     layer: u32,
 ) -> f64 {
+    if kind == DepositionKind::Ironing {
+        let iron_frac = recipe
+            .top_surface
+            .ironing
+            .map_or(0.10, |iron| iron.flow_fraction);
+        return process.flow_multiplier * iron_frac;
+    }
     let mut flow = process.flow_multiplier;
     if layer == 0 {
         flow *= process.policy.first_layer_flow_factor;
@@ -90,6 +98,11 @@ pub fn base_speed_mm_s(
     exposed: bool,
     layer: u32,
 ) -> f64 {
+    if kind == DepositionKind::Ironing
+        && let Some(iron) = recipe.top_surface.ironing
+    {
+        return iron.speed_mm_s.min(process.speed_mm_s);
+    }
     let Some(speeds) = &recipe.role_speeds else {
         let mut speed = process.speed_mm_s;
         if layer == 0 {
@@ -113,6 +126,7 @@ pub fn base_speed_mm_s(
         DepositionKind::Support | DepositionKind::SupportInterface => speeds.support_mm_s,
         // First-layer loops: the outer-wall speed under the first-layer wall cap.
         DepositionKind::Skirt | DepositionKind::Brim => speeds.outer_wall_mm_s,
+        DepositionKind::Ironing => speeds.top_skin_mm_s,
     };
     if layer == 0 {
         speed = speed.min(match kind {
@@ -228,7 +242,7 @@ pub fn unslowed_edges<'a>(
     let role = speed_role(&intent.recipe, owning, path.kind, path.owner);
     let base = base_speed_mm_s(&intent.recipe, &process, role, path.exposed, layer)
         .min(intent.printer.max_print_feed_mm_s);
-    let flow = flow_factor(&process, path.kind, layer);
+    let flow = flow_factor(&intent.recipe, &process, path.kind, layer);
     let height = path.height_mm();
     let ceiling = process.max_volumetric_flow_mm3_s;
     let priority = intent.recipe.priority;

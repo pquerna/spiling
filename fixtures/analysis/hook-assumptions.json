@@ -57,7 +57,15 @@
     },
     "priority": "balanced",
     "wall_order": "auto",
-    "role_accelerations": null
+    "role_accelerations": null,
+    "top_surface": {
+      "monotonic": false,
+      "one_wall_top": false,
+      "ironing": null
+    },
+    "scarf_seam": {
+      "kind": "disabled"
+    }
   },
   "laws": {
     "name": "Explicit orthotropic planned-hook hypothesis; uncalibrated effective core at 30%",
@@ -270,7 +278,15 @@
       },
       "priority": "balanced",
       "wall_order": "auto",
-      "role_accelerations": null
+      "role_accelerations": null,
+      "top_surface": {
+        "monotonic": false,
+        "one_wall_top": false,
+        "ironing": null
+      },
+      "scarf_seam": {
+        "kind": "disabled"
+      }
     }
   },
   "maximum_span_mm": 12,

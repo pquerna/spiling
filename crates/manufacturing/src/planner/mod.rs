@@ -88,7 +88,20 @@ fn remaining_geometry_units(
 }
 // Compile-local immutable D span, required-C/exemption owner and exact XY width
 // envelope. Actual physical Z remains on each materialized layer and skin key.
-type WallCacheKey = (usize, Option<usize>, [u64; 3], Option<usize>);
+type WallCacheKey = (usize, Option<usize>, [u64; 4], Option<usize>);
+
+fn effective_wall_perimeters(intent: &ManufacturingIntent, index: u32, layer_count: usize) -> u32 {
+    if intent.recipe.top_surface.one_wall_top
+        && !matches!(intent.printer.workflow, JobWorkflow::FixedDualMarlin { .. })
+        && intent.recipe.perimeter_count > 1
+        && index > 0
+        && index as usize + 1 == layer_count
+    {
+        1
+    } else {
+        intent.recipe.perimeter_count
+    }
+}
 
 /// The only production input to emission. The planner seals the realized
 /// paths and the exact intent they were admitted against together.
@@ -1232,6 +1245,8 @@ fn admit_schedule<'model>(
                     && domain.physical_z_mm[0] <= elevation.lower_z
                     && z <= domain.physical_z_mm[1]
             });
+            let effective_perimeters =
+                effective_wall_perimeters(input.intent, index, count as usize);
             let next_key = (
                 current,
                 below,
@@ -1245,6 +1260,7 @@ fn admit_schedule<'model>(
                         zone.physical_z_mm[0] <= elevation.lower_z && z <= zone.physical_z_mm[1]
                     })
                 }),
+                effective_perimeters,
             );
             let actual_height = z - elevation.lower_z;
             let limits = input.intent.effective_deposition_limits();
@@ -1255,6 +1271,7 @@ fn admit_schedule<'model>(
                 envelope[0].to_bits(),
                 envelope[1].to_bits(),
                 limits.min_bead_width_mm.max(actual_height).to_bits(),
+                u64::from(effective_perimeters),
             ];
             // Identical material plans identical walls: key by the first span
             // with bit-equal material so repeated prismatic layers share one plan.
@@ -1674,12 +1691,22 @@ fn admit_schedule<'model>(
                         let layout = match remembered {
                             Some(plan) => plan,
                             None => {
+                                let eff_perims =
+                                    effective_wall_perimeters(input.intent, index, count as usize);
+                                let mut layer_recipe;
+                                let wall_recipe = if eff_perims == recipe.perimeter_count {
+                                    recipe
+                                } else {
+                                    layer_recipe = recipe.clone();
+                                    layer_recipe.perimeter_count = eff_perims;
+                                    &layer_recipe
+                                };
                                 let plan = Arc::new(
                             construction.walls(
                         walls::WallRequest {
                             material: &sections[current].material,
                             required: &required_material,
-                            recipe,
+                            recipe: wall_recipe,
                             limits: &limits,
                             nozzle_diameter_mm: input.intent.printer.nozzle_diameter_mm,
                             lower_z: elevation.lower_z,
@@ -2584,6 +2611,7 @@ fn admit_schedule<'model>(
         timing.mark("tail_attribute_and_bridge_rows");
         exposure::mark_exposed_top(&mut layers, &sections, cancel)?;
         exposure::mark_overhang_walls(&mut layers, &sections, input.intent, cancel)?;
+        exposure::plan_top_ironing(&mut layers, &sections, input.intent, cancel)?;
         timing.mark("tail_exposed_top");
         support::object_volumes(&mut layers, input.intent)?;
         timing.mark("tail_volumes");
@@ -3932,10 +3960,12 @@ fn prefill_walls(
         }
         let actual_height = elevation.z - elevation.lower_z;
         let envelope = walls::width_envelope(&limits, actual_height)?;
+        let eff_perims = effective_wall_perimeters(input.intent, index, schedule.len());
         let key = [
             envelope[0].to_bits(),
             envelope[1].to_bits(),
             limits.min_bead_width_mm.max(actual_height).to_bits(),
+            u64::from(eff_perims),
         ];
         if wall_memo.find(&sections[current].material, key).is_some()
             || !seen.insert((material_twin[current], key))
@@ -3952,7 +3982,7 @@ fn prefill_walls(
     let unit = std::mem::size_of::<geo::Coord<f64>>();
     let retained_bytes = retained_points.saturating_mul(unit);
     let total_growth = crate::working_set::bytes().saturating_sub(retained_bytes);
-    let run_pass = |items: &[(u32, usize, usize, [u64; 3])],
+    let run_pass = |items: &[(u32, usize, usize, [u64; 4])],
                     concurrency: usize|
      -> Result<Vec<_>, ManufacturingError> {
         let growth = total_growth / concurrency.max(1);
@@ -3967,6 +3997,15 @@ fn prefill_walls(
                         .get(native_index)
                         .filter(|span| span.start <= index);
                     let mut work = 0usize;
+                    let eff_perims = key[3] as u32;
+                    let mut layer_recipe;
+                    let wall_recipe = if eff_perims == input.intent.recipe.perimeter_count {
+                        &input.intent.recipe
+                    } else {
+                        layer_recipe = input.intent.recipe.clone();
+                        layer_recipe.perimeter_count = eff_perims;
+                        &layer_recipe
+                    };
                     let plan = required_material(
                         &sections[current].material,
                         native_span,
@@ -3978,7 +4017,7 @@ fn prefill_walls(
                             walls::WallRequest {
                                 material: &sections[current].material,
                                 required: &required,
-                                recipe: &input.intent.recipe,
+                                recipe: wall_recipe,
                                 limits: &limits,
                                 nozzle_diameter_mm: input.intent.printer.nozzle_diameter_mm,
                                 lower_z: elevation.lower_z,
@@ -4033,7 +4072,7 @@ fn material_hash(material: &MultiPolygon<f64>) -> u64 {
     hasher.finish()
 }
 
-type MemoEntry = (Arc<MultiPolygon<f64>>, [u64; 3], Arc<walls::WallPlan>);
+type MemoEntry = (Arc<MultiPolygon<f64>>, [u64; 4], Arc<walls::WallPlan>);
 
 /// Wall plans by bit-identical material and width envelope, kept across
 /// schedule retries of one lane. Hashing only buckets; equality decides.
@@ -4052,7 +4091,7 @@ impl WallMemo {
     fn find(
         &self,
         material: &Arc<MultiPolygon<f64>>,
-        key: [u64; 3],
+        key: [u64; 4],
     ) -> Option<Arc<walls::WallPlan>> {
         self.plans
             .get(&material_hash(material))?
@@ -4063,7 +4102,7 @@ impl WallMemo {
     fn forget(
         &mut self,
         material: &Arc<MultiPolygon<f64>>,
-        key: [u64; 3],
+        key: [u64; 4],
         plan: &Arc<walls::WallPlan>,
     ) {
         if let Some(bucket) = self.plans.get_mut(&material_hash(material)) {
@@ -4073,7 +4112,7 @@ impl WallMemo {
     fn insert(
         &mut self,
         material: &Arc<MultiPolygon<f64>>,
-        key: [u64; 3],
+        key: [u64; 4],
         plan: &Arc<walls::WallPlan>,
     ) {
         self.plans

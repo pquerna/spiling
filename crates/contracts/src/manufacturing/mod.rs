@@ -1482,6 +1482,220 @@ pub struct PlanarPrintRecipe {
     /// Per-role accelerations, mm/s²; null emits no `M204` acceleration updates.
     #[serde(deserialize_with = "required_option")]
     pub role_accelerations: Option<RoleAccelerations>,
+    /// Exposed top-surface finishing policy (monotonic order, 1-wall top, ironing).
+    pub top_surface: TopSurfacePolicy,
+    /// Gradual Z-ramp / complementary-flow scarf seam for smooth closed outer walls.
+    pub scarf_seam: ScarfSeamPolicy,
+}
+
+/// Micro-extrusion nozzle-ironing pass over exposed top surfaces at 45°.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct IroningPolicy {
+    /// Flow fraction relative to nominal layer cross-section (0.05..=0.25).
+    pub flow_fraction: f64,
+    /// Ironing feed rate, mm/s.
+    pub speed_mm_s: f64,
+    /// Spacing between parallel 45° ironing passes, mm (0.05..=0.50).
+    pub spacing_mm: f64,
+}
+impl IroningPolicy {
+    pub fn validate(&self) -> Result<(), ManufacturingError> {
+        if !self.flow_fraction.is_finite()
+            || !(0.05..=0.25).contains(&self.flow_fraction)
+            || !self.speed_mm_s.is_finite()
+            || self.speed_mm_s <= 0.0
+            || !self.spacing_mm.is_finite()
+            || !(0.05..=0.50).contains(&self.spacing_mm)
+        {
+            return Err(invalid(
+                "ironing requires flow_fraction in [0.05, 0.25], positive speed and spacing_mm in [0.05, 0.50]",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Exposed top-surface finishing controls.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, TS, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TopSurfacePolicy {
+    /// Schedule exposed top-skin rows in strict monotonic normal-axis order so
+    /// every exposed top surface shares one sheen direction around holes.
+    pub monotonic: bool,
+    /// Reduce exposed terminal top layers to a single perimeter wall so top
+    /// fill runs cleanly to the edge with minimal wall-to-infill transition.
+    pub one_wall_top: bool,
+    /// Optional 45° nozzle-ironing pass over exposed top surfaces; null disables.
+    #[serde(deserialize_with = "required_option")]
+    pub ironing: Option<IroningPolicy>,
+}
+impl TopSurfacePolicy {
+    pub fn validate(&self) -> Result<(), ManufacturingError> {
+        if let Some(ironing) = &self.ironing {
+            ironing.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Gradual Z-ramp & complementary-flow scarf seam for smooth closed outer walls.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, TS, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ScarfSeamPolicy {
+    #[default]
+    Disabled,
+    SmoothContours {
+        /// Ramp length along the contour, mm (2.0..=30.0).
+        length_mm: f64,
+        /// Starting height fraction above layer floor at the seam point (0.05..=0.50).
+        start_height_fraction: f64,
+    },
+}
+impl ScarfSeamPolicy {
+    pub fn validate(&self) -> Result<(), ManufacturingError> {
+        match *self {
+            Self::Disabled => Ok(()),
+            Self::SmoothContours {
+                length_mm,
+                start_height_fraction,
+            } => {
+                if !length_mm.is_finite()
+                    || !(2.0..=30.0).contains(&length_mm)
+                    || !start_height_fraction.is_finite()
+                    || !(0.05..=0.50).contains(&start_height_fraction)
+                {
+                    return Err(invalid(
+                        "scarf seam requires length_mm in [2.0, 30.0] and start_height_fraction in [0.05, 0.50]",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Deterministic prefix ramp plan for one closed exposed outer wall with a scarf
+/// seam. Both realization and the independent verifier compute this from the
+/// stored path and policy; the verifier then checks every emitted Z/E byte
+/// independently.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScarfRampPlan {
+    /// Number of prefix edges `0..prefix_edges` ramped at start and overlapped
+    /// with complementary flow at the end of the closed loop.
+    pub prefix_edges: usize,
+    /// Cumulative XY arc length at vertices `0..=prefix_edges`, mm.
+    pub cumulative_xy_mm: Vec<f64>,
+    /// Total XY length of the ramp (`cumulative_xy_mm[prefix_edges]`), mm.
+    pub total_ramp_xy_mm: f64,
+    /// Starting height fraction above `physical_z_mm[0]`.
+    pub start_height_fraction: f64,
+}
+impl ScarfRampPlan {
+    /// Target Z height fraction at vertex `vertex_idx` (`0..=prefix_edges`).
+    pub fn vertex_height_fraction(&self, vertex_idx: usize) -> f64 {
+        if vertex_idx >= self.prefix_edges || self.total_ramp_xy_mm <= 0.0 {
+            1.0
+        } else {
+            let s = self.cumulative_xy_mm[vertex_idx] / self.total_ramp_xy_mm;
+            self.start_height_fraction + (1.0 - self.start_height_fraction) * s
+        }
+    }
+    /// Mean height fraction on ramp edge `edge_idx` (`0..prefix_edges`).
+    /// The complementary overlap tail on the same edge uses `1.0 - ramp_edge_fraction`.
+    pub fn ramp_edge_fraction(&self, edge_idx: usize) -> f64 {
+        0.5 * (self.vertex_height_fraction(edge_idx) + self.vertex_height_fraction(edge_idx + 1))
+    }
+}
+
+/// Compute the deterministic scarf ramp plan for `path` on `layer_index`, or
+/// `None` when the path is not eligible for a scarf joint.
+pub fn scarf_ramp_plan(
+    policy: ScarfSeamPolicy,
+    layer_index: u32,
+    path: &DepositionPath,
+) -> Option<ScarfRampPlan> {
+    let ScarfSeamPolicy::SmoothContours {
+        length_mm,
+        start_height_fraction,
+    } = policy
+    else {
+        return None;
+    };
+    if layer_index == 0
+        || path.kind != DepositionKind::Perimeter
+        || !path.exposed
+        || path.owner != Some(DepositionOwner::Wall)
+    {
+        return None;
+    }
+    let pts = &path.points_mm;
+    if pts.len() < 4 || pts.first() != pts.last() {
+        return None;
+    }
+    let height = path.physical_z_mm[1] - path.physical_z_mm[0];
+    if !height.is_finite() || height * start_height_fraction < 0.005 {
+        return None;
+    }
+    let edge_count = pts.len() - 1;
+    // Only scarf smooth contours: sharp corners already hide the seam naturally.
+    let (ux, uy) = (
+        pts[edge_count][0] - pts[edge_count - 1][0],
+        pts[edge_count][1] - pts[edge_count - 1][1],
+    );
+    let (vx, vy) = (pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]);
+    let lu = ux.hypot(uy);
+    let lv = vx.hypot(vy);
+    if lu <= 1e-9 || lv <= 1e-9 {
+        return None;
+    }
+    let cos_turn = ((ux * vx + uy * vy) / (lu * lv)).clamp(-1.0, 1.0);
+    if cos_turn < 0.90 {
+        return None;
+    }
+    let total_xy: f64 = pts
+        .windows(2)
+        .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+        .sum();
+    if total_xy < 2.0 * length_mm {
+        return None;
+    }
+    let mut cumulative_xy_mm = vec![0.0];
+    let mut prefix_edges = 0usize;
+    let mut acc = 0.0;
+    for i in 0..edge_count.saturating_sub(1) {
+        if path.overhang_band(i) > 0 {
+            return None;
+        }
+        let seg = (pts[i + 1][0] - pts[i][0]).hypot(pts[i + 1][1] - pts[i][1]);
+        if seg <= 1e-9 {
+            return None;
+        }
+        acc += seg;
+        cumulative_xy_mm.push(acc);
+        prefix_edges = i + 1;
+        if acc >= length_mm {
+            break;
+        }
+    }
+    if prefix_edges == 0 || prefix_edges >= edge_count || acc <= 0.0 {
+        return None;
+    }
+    Some(ScarfRampPlan {
+        prefix_edges,
+        cumulative_xy_mm,
+        total_ramp_xy_mm: acc,
+        start_height_fraction,
+    })
+}
+
+/// Number of scarf overlap tail edges emitted for `path` (0 when not scarfed).
+pub fn scarf_prefix_edge_count(
+    policy: ScarfSeamPolicy,
+    layer_index: u32,
+    path: &DepositionPath,
+) -> usize {
+    scarf_ramp_plan(policy, layer_index, path).map_or(0, |plan| plan.prefix_edges)
 }
 
 /// Wall loop printing order within a layer.
@@ -1584,6 +1798,7 @@ impl RoleAccelerations {
             DepositionKind::Bridge => self.bridge_mm_s2,
             DepositionKind::Support | DepositionKind::SupportInterface => self.support_mm_s2,
             DepositionKind::Skirt | DepositionKind::Brim => self.outer_wall_mm_s2,
+            DepositionKind::Ironing => self.top_skin_mm_s2,
         };
         if layer == 0 {
             role.min(self.first_layer_mm_s2)
@@ -1856,6 +2071,8 @@ impl PlanarPrintRecipe {
         self.supports.validate()?;
         self.seam_policy.validate()?;
         self.sparse_infill.validate()?;
+        self.top_surface.validate()?;
+        self.scarf_seam.validate()?;
         if matches!(self.sparse_infill, SparseInfillPolicy::WebRoof { .. })
             && (self.web_roof_spacing_mm() < self.bead_width_mm
                 || self.web_roof_spacing_mm() > self.automatic_web_roof_spacing_mm())
@@ -1995,6 +2212,13 @@ impl ManufacturingIntent {
                 "first layer height exceeds the printer/material deposition envelope",
             ));
         }
+        if let Some(ironing) = &r.top_surface.ironing
+            && ironing.speed_mm_s > p.max_print_feed_mm_s
+        {
+            return Err(invalid(
+                "ironing speed must not exceed the printer maximum print feed",
+            ));
+        }
         let routed = matches!(p.workflow, JobWorkflow::FixedDualMarlin { .. });
         if routed
             && (r.role_speeds.is_some()
@@ -2002,10 +2226,13 @@ impl ManufacturingIntent {
                 || r.first_layer_height_mm.is_some()
                 || r.process.minimum_layer_time_s > 0.0
                 || r.skirt.is_some()
-                || r.brim.is_some())
+                || r.brim.is_some()
+                || r.top_surface.one_wall_top
+                || r.top_surface.ironing.is_some()
+                || !matches!(r.scarf_seam, ScarfSeamPolicy::Disabled))
         {
             return Err(invalid(
-                "role speeds, role accelerations, a first-layer height, cooling slowdown, skirt and brim currently require a single-tool workflow",
+                "role speeds, role accelerations, first-layer height, cooling slowdown, skirt, brim, one-wall top, ironing and scarf seams currently require a single-tool workflow",
             ));
         }
         if let JobWorkflow::FixedDualMarlin { job } = &p.workflow {
@@ -2240,6 +2467,9 @@ pub enum DepositionKind {
     /// Closed first-layer loops attached to the part's outline, widening its
     /// bed contact: intentional non-model deposition removed after printing.
     Brim,
+    /// Micro-extrusion 45° nozzle-ironing pass over exposed top surfaces:
+    /// intentional non-model surface smoothing.
+    Ironing,
 }
 impl DepositionKind {
     /// Skirt and brim: intentional first-layer non-model deposition.
@@ -2250,9 +2480,13 @@ impl DepositionKind {
     pub fn is_support(self) -> bool {
         matches!(self, Self::Support | Self::SupportInterface)
     }
-    /// Deposition of the part itself: neither support nor skirt/brim.
+    /// Top-surface nozzle ironing pass.
+    pub fn is_ironing(self) -> bool {
+        matches!(self, Self::Ironing)
+    }
+    /// Deposition of the part itself: neither support, adhesion nor ironing.
     pub fn is_model(self) -> bool {
-        !self.is_support() && !self.is_adhesion()
+        !self.is_support() && !self.is_adhesion() && !self.is_ironing()
     }
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, PartialEq, Eq)]
@@ -4753,6 +4987,17 @@ impl NormalizedPrintPlan {
                         brim_paths += 1;
                     }
                 }
+                if path.kind.is_ironing()
+                    && (intent.recipe.top_surface.ironing.is_none()
+                        || !path.arcs.is_empty()
+                        || !path.overhangs.is_empty()
+                        || !matches!(path.width, WidthProfile::Constant { .. })
+                        || physical[0] != layer.lower_z_mm)
+                {
+                    return Err(invalid(
+                        "ironing paths require an enabled ironing policy and constant-width planar geometry",
+                    ));
+                }
                 if !physical.iter().all(|z| z.is_finite()) || physical[1] != layer.z_mm {
                     return Err(invalid(&format!(
                         "path physical interval exceeds owning layer: physical_z={physical:?}, height={path_height}, layer_z={}",
@@ -5938,14 +6183,29 @@ impl ManufacturingBundle {
         let mut object_count = 0usize;
         let mut support_count = 0usize;
         let mut adhesion_count = 0usize;
-        for path in self.plan.layers.iter().flat_map(|l| &l.paths) {
-            let segments = bundle_segment_count(path)?;
-            if path.kind.is_support() {
-                support_count += segments;
-            } else if path.kind.is_adhesion() {
-                adhesion_count += segments;
-            } else {
-                object_count += segments;
+        let routed = matches!(
+            self.provenance.intent.printer.workflow,
+            JobWorkflow::FixedDualMarlin { .. }
+        );
+        for layer in &self.plan.layers {
+            for path in &layer.paths {
+                let extra = if routed {
+                    0
+                } else {
+                    scarf_prefix_edge_count(
+                        self.provenance.intent.recipe.scarf_seam,
+                        layer.index,
+                        path,
+                    )
+                };
+                let segments = bundle_segment_count(path)? + extra;
+                if path.kind.is_support() {
+                    support_count += segments;
+                } else if path.kind.is_adhesion() {
+                    adhesion_count += segments;
+                } else {
+                    object_count += segments;
+                }
             }
         }
         if self.verification.deposition_segments as usize != object_count

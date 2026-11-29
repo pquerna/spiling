@@ -1770,6 +1770,32 @@ impl TryFrom<rpc::PlanarPrintRecipe> for PlanarPrintRecipe {
                     bridge_mm_s2: a.bridge_mm_s2,
                     travel_mm_s2: a.travel_mm_s2,
                 }),
+                top_surface: {
+                    let ts = required(value.top_surface, "top surface policy")?;
+                    TopSurfacePolicy {
+                        monotonic: ts.monotonic,
+                        one_wall_top: ts.one_wall_top,
+                        ironing: ts.ironing.map(|i| IroningPolicy {
+                            flow_fraction: i.flow_fraction,
+                            speed_mm_s: i.speed_mm_s,
+                            spacing_mm: i.spacing_mm,
+                        }),
+                    }
+                },
+                scarf_seam: match required(
+                    required(value.scarf_seam, "scarf seam policy")?.mode,
+                    "scarf seam mode",
+                )? {
+                    rpc::scarf_seam_policy::Mode::Disabled(rpc::ScarfSeamDisabled {}) => {
+                        ScarfSeamPolicy::Disabled
+                    }
+                    rpc::scarf_seam_policy::Mode::SmoothContours(s) => {
+                        ScarfSeamPolicy::SmoothContours {
+                            length_mm: s.length_mm,
+                            start_height_fraction: s.start_height_fraction,
+                        }
+                    }
+                },
             },
             Self::validate,
         )
@@ -1844,6 +1870,29 @@ impl TryFrom<PlanarPrintRecipe> for rpc::PlanarPrintRecipe {
                 support_mm_s2: a.support_mm_s2,
                 bridge_mm_s2: a.bridge_mm_s2,
                 travel_mm_s2: a.travel_mm_s2,
+            }),
+            top_surface: Some(rpc::TopSurfacePolicy {
+                monotonic: value.top_surface.monotonic,
+                one_wall_top: value.top_surface.one_wall_top,
+                ironing: value.top_surface.ironing.map(|i| rpc::IroningPolicy {
+                    flow_fraction: i.flow_fraction,
+                    speed_mm_s: i.speed_mm_s,
+                    spacing_mm: i.spacing_mm,
+                }),
+            }),
+            scarf_seam: Some(rpc::ScarfSeamPolicy {
+                mode: Some(match value.scarf_seam {
+                    ScarfSeamPolicy::Disabled => {
+                        rpc::scarf_seam_policy::Mode::Disabled(rpc::ScarfSeamDisabled {})
+                    }
+                    ScarfSeamPolicy::SmoothContours {
+                        length_mm,
+                        start_height_fraction,
+                    } => rpc::scarf_seam_policy::Mode::SmoothContours(rpc::ScarfSmoothContours {
+                        length_mm,
+                        start_height_fraction,
+                    }),
+                }),
             }),
         })
     }
