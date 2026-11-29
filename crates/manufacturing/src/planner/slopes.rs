@@ -13,9 +13,11 @@
 //! schedule is settled here from sections alone, so the plan is constructed
 //! once and never split and retried.
 
+use super::boolean::int_overlay::boolean_geo;
 use super::{LayerElevation, native, region, tolerant::SectionStore};
 use crate::{check_cancel, error};
-use geo::{Area, BooleanOps, MultiPolygon};
+use geo::{Area, MultiPolygon};
+use i_overlay::core::overlay_rule::OverlayRule;
 use spiling_contracts::manufacturing::*;
 use std::sync::atomic::AtomicBool;
 use std::{cell::Cell, mem::size_of, rc::Rc};
@@ -655,7 +657,7 @@ impl Steps<'_> {
                 section = self.own(placed.clone())?;
             } else {
                 self.budget(&section.region, placed, 0, 0)?;
-                let merged = section.region.union(placed);
+                let merged = boolean_geo(&section.region, placed, OverlayRule::Union)?;
                 check_cancel(self.cancel)?;
                 section = self.own(merged)?;
             }
@@ -674,7 +676,7 @@ impl Steps<'_> {
                 section = placed;
             } else {
                 self.overlay(&section, &placed)?;
-                let merged = section.region.union(&placed.region);
+                let merged = boolean_geo(&section.region, &placed.region, OverlayRule::Union)?;
                 check_cancel(self.cancel)?;
                 section = self.own(merged)?;
             }
@@ -783,7 +785,11 @@ impl Analysis for Steps<'_> {
             )?;
             let carried = self.own(carried)?;
             self.overlay(&above, &carried)?;
-            let difference = self.own(above.region.difference(&carried.region))?;
+            let difference = self.own(boolean_geo(
+                &above.region,
+                &carried.region,
+                OverlayRule::Difference,
+            )?)?;
             self.charge(difference.points)?;
             difference.region.unsigned_area()
         };
@@ -856,7 +862,7 @@ impl Analysis for Steps<'_> {
                         section = if section.0.is_empty() {
                             placed.clone()
                         } else {
-                            section.union(placed)
+                            boolean_geo(&section, placed, OverlayRule::Union)?
                         };
                     }
                     region::canonicalize(&mut section);
@@ -891,7 +897,7 @@ impl Analysis for Steps<'_> {
                     } else {
                         let carried =
                             region::offset_admitted(below, width * 0.5, |_, _, _| Ok(()), cancel)?;
-                        above.difference(&carried).unsigned_area()
+                        boolean_geo(above, &carried, OverlayRule::Difference)?.unsigned_area()
                     };
                     Ok(Some(if area > noise { area } else { 0.0 }))
                 })

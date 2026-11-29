@@ -20,11 +20,13 @@
 //! brim, support) at the recipe distance plus both half widths. A loop that
 //! would leave the build envelope is not planned; the summary records how
 //! many requested loops were left out.
+use super::boolean::int_overlay::boolean_geo;
 use super::boolean_budget;
 use super::region::offset_admitted;
 use super::{SectionSpan, span_at};
 use crate::{check_cancel, error};
 use geo::{Area, BoundingRect, ConvexHull, LineString, MultiPoint, MultiPolygon, Polygon, Rect};
+use i_overlay::core::overlay_rule::OverlayRule;
 use spiling_contracts::manufacturing::program_coordinates::project_xyz6_coordinate_mm;
 use spiling_contracts::manufacturing::*;
 use std::sync::atomic::AtomicBool;
@@ -103,7 +105,7 @@ pub(super) fn plan(
             // loop runs over a support bead.
             if !support.0.is_empty() {
                 boolean_budget(&outline, &support, cancel)?;
-                outline = geo::BooleanOps::union(&outline, &support);
+                outline = boolean_geo(&outline, &support, OverlayRule::Union)?;
             }
             // Pockets that only support encloses never receive a loop; a pocket
             // the part reaches keeps its loops, which attach the brim to a part
@@ -606,7 +608,7 @@ fn plan_mouse_ears(
     );
     if !support.0.is_empty() {
         boolean_budget(&obstacle, support, cancel)?;
-        obstacle = geo::BooleanOps::union(&obstacle, support);
+        obstacle = boolean_geo(&obstacle, support, OverlayRule::Union)?;
     }
     let clearance = brim.separation_mm + 0.5 * spacing;
     let inflated = offset_admitted(
@@ -627,7 +629,7 @@ fn plan_mouse_ears(
         cancel,
     )?;
     boolean_budget(&ears_union, &inflated, cancel)?;
-    let ears = geo::BooleanOps::difference(&ears_union, &inflated);
+    let ears = boolean_geo(&ears_union, &inflated, OverlayRule::Difference)?;
     if ears.0.is_empty() {
         return Ok((Vec::new(), 0, 0));
     }

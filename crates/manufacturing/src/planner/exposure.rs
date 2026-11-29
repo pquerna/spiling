@@ -9,147 +9,203 @@
 //! a speed declaration only: classification, ownership, hatch axis and every
 //! construction check keep the TopSkin role.
 
+use super::boolean::int_overlay::boolean_geo;
 use super::{SectionSpan, span_at};
 use crate::{check_cancel, error};
-use geo::{BooleanOps, MultiPolygon};
+use geo::MultiPolygon;
+use i_overlay::core::overlay_rule::OverlayRule;
+use rayon::prelude::*;
 use spiling_contracts::manufacturing::program_coordinates;
 use spiling_contracts::manufacturing::*;
 use std::sync::atomic::AtomicBool;
 
-pub(super) fn mark_exposed_top(
-    layers: &mut [PrintLayer],
-    sections: &[SectionSpan],
-    cancel: &AtomicBool,
-) -> Result<(), ManufacturingError> {
-    let top_owner = Some(DepositionOwner::MandatorySkin {
-        skin: ProcessSkinKind::TopSkin,
-    });
-    let mut grid: Option<(usize, BoundaryGrid)> = None;
-    let count = layers.len();
-    for (index, layer) in layers.iter_mut().enumerate() {
-        check_cancel(cancel)?;
-        if !layer
-            .paths
-            .iter()
-            .any(|p| p.kind == DepositionKind::TopSkin && p.owner == top_owner)
-        {
-            continue;
-        }
-        let current = span_at(sections, index as u32);
-        let next = (index + 1 < count).then(|| span_at(sections, index as u32 + 1));
-        for path in &mut layer.paths {
-            if path.kind != DepositionKind::TopSkin || path.owner != top_owner {
-                continue;
-            }
-            check_cancel(cancel)?;
-            path.exposed = match next {
-                None => true,
-                // The held section continues: the same material covers the
-                // fill this skin lies in.
-                Some(next) if next == current => false,
-                Some(next) => {
-                    if grid.as_ref().is_none_or(|(span, _)| *span != next) {
-                        drop(grid.take());
-                        grid = Some((next, BoundaryGrid::new(&sections[next].material)?));
-                    }
-                    let (_, grid) = grid.as_ref().expect("boundary grid built");
-                    !grid.covers(&path.points_mm, cancel)?
-                }
-            };
-        }
-    }
-    Ok(())
+/// Tiny bounded LRU cache of `BoundaryGrid`s per Rayon worker chunk.
+/// Keeping 3 recent spans lets consecutive layers reuse `next = span(i + 1)` as
+/// `prev = span(i - 1)` two layers later, halving total `BoundaryGrid` builds
+/// while bounding working-set memory to at most 3 grids per worker.
+struct GridCache {
+    entries: Vec<(usize, BoundaryGrid)>,
 }
 
-/// Classify overhanging edges of Wall-owned Perimeter paths against the
-/// previous scheduled layer's material section, compressing non-zero severity
-/// bands (`1..=4`, quartiles of unsupported bead width) into `path.overhangs`.
-/// On odd layers, closed overhanging wall loops reverse winding to cancel
-/// directional thermal curl while preserving geometry, widths, and runs.
-pub(super) fn mark_overhang_walls(
+impl GridCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(3),
+        }
+    }
+
+    fn get_or_build(
+        &mut self,
+        span: usize,
+        sections: &[SectionSpan],
+    ) -> Result<&BoundaryGrid, ManufacturingError> {
+        if let Some(pos) = self.entries.iter().position(|(s, _)| *s == span) {
+            let last = self.entries.len() - 1;
+            if pos != last {
+                let entry = self.entries.remove(pos);
+                self.entries.push(entry);
+            }
+            return Ok(&self.entries.last().expect("cache non-empty").1);
+        }
+        if self.entries.len() == 3 {
+            self.entries.remove(0);
+        }
+        let built = BoundaryGrid::new(&sections[span].material)?;
+        self.entries.push((span, built));
+        Ok(&self.entries.last().expect("cache non-empty").1)
+    }
+}
+
+/// Fused non-speculative parallel pass for exposed top skin and overhang wall
+/// classification. Layers are partitioned into contiguous chunks processed in
+/// parallel on Rayon; each chunk touches only its own `PrintLayer`s and shares
+/// a 3-slot `BoundaryGrid` cache between exposed-top (`next`) and overhang-wall
+/// (`prev`) checks.
+pub(super) fn mark_exposed_top_and_overhang_walls(
     layers: &mut [PrintLayer],
     sections: &[SectionSpan],
     intent: &ManufacturingIntent,
     cancel: &AtomicBool,
 ) -> Result<(), ManufacturingError> {
-    if matches!(intent.printer.workflow, JobWorkflow::FixedDualMarlin { .. }) {
+    if layers.is_empty() {
         return Ok(());
     }
+    let count = layers.len();
+    let check_overhangs = !matches!(intent.printer.workflow, JobWorkflow::FixedDualMarlin { .. });
+    let top_owner = Some(DepositionOwner::MandatorySkin {
+        skin: ProcessSkinKind::TopSkin,
+    });
     const QUARTILES: [f64; 4] = [-0.375, -0.125, 0.125, 0.375];
-    let mut grid: Option<(usize, BoundaryGrid)> = None;
-    for (index, layer) in layers.iter_mut().enumerate() {
-        check_cancel(cancel)?;
-        if index == 0 {
-            continue;
-        }
-        let current = span_at(sections, index as u32);
-        let prev = span_at(sections, index as u32 - 1);
-        if prev == current {
-            continue;
-        }
-        if !layer
-            .paths
-            .iter()
-            .any(|p| p.kind == DepositionKind::Perimeter && p.owner == Some(DepositionOwner::Wall))
-        {
-            continue;
-        }
-        if grid.as_ref().is_none_or(|(span, _)| *span != prev) {
-            drop(grid.take());
-            grid = Some((prev, BoundaryGrid::new(&sections[prev].material)?));
-        }
-        let (_, prev_grid) = grid.as_ref().expect("previous boundary grid built");
-        for path in &mut layer.paths {
-            if path.kind != DepositionKind::Perimeter || path.owner != Some(DepositionOwner::Wall) {
-                continue;
-            }
-            check_cancel(cancel)?;
-            let mut runs: Vec<OverhangRun> = Vec::new();
-            for (edge_idx, edge) in path.checked_edges()?.enumerate() {
-                let (a, b) = (edge.points_mm[0], edge.points_mm[1]);
-                let dx = b[0] - a[0];
-                let dy = b[1] - a[1];
-                let len = dx.hypot(dy);
-                if len <= 1e-12 {
-                    continue;
-                }
-                let mx = 0.5 * (a[0] + b[0]);
-                let my = 0.5 * (a[1] + b[1]);
-                let nx = -dy / len;
-                let ny = dx / len;
-                let w = edge.width_mm;
-                let mut unsupported = 0u8;
-                for &t in &QUARTILES {
-                    if !prev_grid.inside([mx + t * w * nx, my + t * w * ny]) {
-                        unsupported += 1;
+
+    let workers = rayon::current_num_threads().clamp(1, 16);
+    let chunk_size = count.div_ceil(workers).max(1);
+    let working_set = crate::working_set::current();
+
+    let results: Vec<Result<(), ManufacturingError>> = layers
+        .par_chunks_mut(chunk_size)
+        .enumerate()
+        .map(|(chunk_idx, chunk)| {
+            crate::working_set::scope(working_set, || {
+                let base = chunk_idx * chunk_size;
+                let mut cache = GridCache::new();
+                for (offset, layer) in chunk.iter_mut().enumerate() {
+                    check_cancel(cancel)?;
+                    let index = base + offset;
+                    let current = span_at(sections, index as u32);
+
+                    let has_top = layer
+                        .paths
+                        .iter()
+                        .any(|p| p.kind == DepositionKind::TopSkin && p.owner == top_owner);
+                    if has_top {
+                        let next = (index + 1 < count).then(|| span_at(sections, index as u32 + 1));
+                        match next {
+                            None => {
+                                for path in &mut layer.paths {
+                                    if path.kind == DepositionKind::TopSkin
+                                        && path.owner == top_owner
+                                    {
+                                        path.exposed = true;
+                                    }
+                                }
+                            }
+                            Some(next) if next == current => {
+                                for path in &mut layer.paths {
+                                    if path.kind == DepositionKind::TopSkin
+                                        && path.owner == top_owner
+                                    {
+                                        path.exposed = false;
+                                    }
+                                }
+                            }
+                            Some(next) => {
+                                let grid = cache.get_or_build(next, sections)?;
+                                for path in &mut layer.paths {
+                                    if path.kind != DepositionKind::TopSkin
+                                        || path.owner != top_owner
+                                    {
+                                        continue;
+                                    }
+                                    check_cancel(cancel)?;
+                                    path.exposed = !grid.covers(&path.points_mm, cancel)?;
+                                }
+                            }
+                        }
+                    }
+
+                    if check_overhangs && index > 0 {
+                        let prev = span_at(sections, index as u32 - 1);
+                        if prev != current
+                            && layer.paths.iter().any(|p| {
+                                p.kind == DepositionKind::Perimeter
+                                    && p.owner == Some(DepositionOwner::Wall)
+                            })
+                        {
+                            let prev_grid = cache.get_or_build(prev, sections)?;
+                            for path in &mut layer.paths {
+                                if path.kind != DepositionKind::Perimeter
+                                    || path.owner != Some(DepositionOwner::Wall)
+                                {
+                                    continue;
+                                }
+                                check_cancel(cancel)?;
+                                let mut runs: Vec<OverhangRun> = Vec::new();
+                                for (edge_idx, edge) in path.checked_edges()?.enumerate() {
+                                    let (a, b) = (edge.points_mm[0], edge.points_mm[1]);
+                                    let dx = b[0] - a[0];
+                                    let dy = b[1] - a[1];
+                                    let len_sq = dx * dx + dy * dy;
+                                    if len_sq <= 1e-24 {
+                                        continue;
+                                    }
+                                    let inv_len = len_sq.sqrt().recip();
+                                    let mx = 0.5 * (a[0] + b[0]);
+                                    let my = 0.5 * (a[1] + b[1]);
+                                    let nx = -dy * inv_len;
+                                    let ny = dx * inv_len;
+                                    let w = edge.width_mm;
+                                    let mut unsupported = 0u8;
+                                    for &t in &QUARTILES {
+                                        if !prev_grid.inside([mx + t * w * nx, my + t * w * ny]) {
+                                            unsupported += 1;
+                                        }
+                                    }
+                                    if unsupported > 0 {
+                                        let e = edge_idx as u32;
+                                        if let Some(last) = runs.last_mut()
+                                            && last.last == e
+                                            && last.band == unsupported
+                                        {
+                                            last.last = e + 1;
+                                        } else {
+                                            runs.push(OverhangRun {
+                                                first: e,
+                                                last: e + 1,
+                                                band: unsupported,
+                                            });
+                                        }
+                                    }
+                                }
+                                path.overhangs = runs;
+                                // Alternate overhang loop winding on odd layers to balance curl.
+                                if index % 2 == 1
+                                    && path.has_overhang()
+                                    && path.points_mm.len() >= 4
+                                    && path.points_mm.first() == path.points_mm.last()
+                                {
+                                    path.reverse();
+                                }
+                            }
+                        }
                     }
                 }
-                if unsupported > 0 {
-                    let e = edge_idx as u32;
-                    if let Some(last) = runs.last_mut()
-                        && last.last == e
-                        && last.band == unsupported
-                    {
-                        last.last = e + 1;
-                    } else {
-                        runs.push(OverhangRun {
-                            first: e,
-                            last: e + 1,
-                            band: unsupported,
-                        });
-                    }
-                }
-            }
-            path.overhangs = runs;
-            // Alternate overhang loop winding on odd layers to balance curl.
-            if index % 2 == 1
-                && path.has_overhang()
-                && path.points_mm.len() >= 4
-                && path.points_mm.first() == path.points_mm.last()
-            {
-                path.reverse();
-            }
-        }
+                Ok(())
+            })
+        })
+        .collect();
+
+    for res in results {
+        res?;
     }
     Ok(())
 }
@@ -206,10 +262,11 @@ pub(super) fn plan_top_ironing(
         }
         let mut cap: MultiPolygon<f64> = match next {
             None => sections[current].material.as_ref().clone(),
-            Some(next_span) => sections[current]
-                .material
-                .as_ref()
-                .difference(sections[next_span].material.as_ref()),
+            Some(next_span) => boolean_geo(
+                sections[current].material.as_ref(),
+                sections[next_span].material.as_ref(),
+                OverlayRule::Difference,
+            )?,
         };
         if global_iron.is_none() && !cap.0.is_empty() {
             let mut mask = MultiPolygon::<f64>(Vec::new());
@@ -224,9 +281,9 @@ pub(super) fn plan_top_ironing(
                     ]),
                     Vec::new(),
                 );
-                mask = mask.union(&MultiPolygon(vec![rect]));
+                mask = boolean_geo(&mask, &MultiPolygon(vec![rect]), OverlayRule::Union)?;
             }
-            cap = cap.intersection(&mask);
+            cap = boolean_geo(&cap, &mask, OverlayRule::Intersect)?;
         }
         if cap.0.is_empty() {
             continue;
@@ -341,6 +398,7 @@ pub(super) fn plan_top_ironing(
 struct BoundaryGrid {
     min: [f64; 2],
     cell: f64,
+    inv_cell: f64,
     columns: usize,
     rows: usize,
     starts: Vec<u32>,
@@ -377,6 +435,7 @@ impl BoundaryGrid {
             return Ok(Self {
                 min: [0.0; 2],
                 cell: 1.0,
+                inv_cell: 1.0,
                 columns: 0,
                 rows: 0,
                 starts: vec![0],
@@ -390,8 +449,9 @@ impl BoundaryGrid {
             .sqrt()
             .max(extent[0].max(extent[1]) / 4096.0)
             .max(1e-6);
-        let columns = ((extent[0] / cell).floor() as usize + 1).max(1);
-        let rows = ((extent[1] / cell).floor() as usize + 1).max(1);
+        let inv_cell = 1.0 / cell;
+        let columns = ((extent[0] * inv_cell).floor() as usize + 1).max(1);
+        let rows = ((extent[1] * inv_cell).floor() as usize + 1).max(1);
         let cells = columns
             .checked_mul(rows)
             .filter(|&c| c < u32::MAX as usize)
@@ -399,6 +459,7 @@ impl BoundaryGrid {
         let mut grid = Self {
             min,
             cell,
+            inv_cell,
             columns,
             rows,
             starts: Vec::new(),
@@ -440,9 +501,10 @@ impl BoundaryGrid {
         Ok(grid)
     }
 
+    #[inline]
     fn cell_of(&self, p: [f64; 2]) -> (usize, usize) {
-        let c = ((p[0] - self.min[0]) / self.cell).floor();
-        let r = ((p[1] - self.min[1]) / self.cell).floor();
+        let c = ((p[0] - self.min[0]) * self.inv_cell).floor();
+        let r = ((p[1] - self.min[1]) * self.inv_cell).floor();
         (
             (c.max(0.0) as usize).min(self.columns.saturating_sub(1)),
             (r.max(0.0) as usize).min(self.rows.saturating_sub(1)),

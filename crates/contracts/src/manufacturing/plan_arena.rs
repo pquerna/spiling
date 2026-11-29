@@ -402,7 +402,23 @@ impl PlanArena {
 
     /// Encode this `PlanArena` into a self-validating binary stream with SHA-256 integrity.
     pub fn encode(&self, out: &mut impl Write) -> io::Result<()> {
-        let mut payload = Vec::new();
+        let mut exact_bytes = 28usize
+            + self.heights.len() * 32
+            + self.layers.len() * 24
+            + self.paths.len() * 76
+            + self.arcs.len() * 25
+            + self.connectors.len() * 8
+            + self.overhangs.len() * 9;
+        for page in &self.pages {
+            exact_bytes +=
+                40 + if page.is_wide() {
+                    page.xy_wide.len() * 16
+                } else {
+                    page.xy_narrow.len() * 8
+                } + page.z_nm.len() * 8
+                    + page.width_nm.len() * 4;
+        }
+        let mut payload = Vec::with_capacity(exact_bytes);
         write_u32(&mut payload, self.heights.len() as u32)?;
         write_u32(&mut payload, self.layers.len() as u32)?;
         write_u32(&mut payload, self.paths.len() as u32)?;
@@ -634,27 +650,37 @@ impl PlanArena {
             let (xy_narrow, xy_wide) = match wide_flag {
                 0 => {
                     let mut narrow = alloc_checked(pt_count, 8, cur.remaining())?;
-                    for _ in 0..pt_count {
-                        narrow.push([cur.read_i32()?, cur.read_i32()?]);
+                    let raw = cur.read_slice(pt_count * 8)?;
+                    for chunk in raw.as_chunks::<8>().0 {
+                        narrow.push([
+                            i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+                            i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+                        ]);
                     }
                     (narrow, Vec::new())
                 }
                 1 => {
                     let mut wide = alloc_checked(pt_count, 16, cur.remaining())?;
-                    for _ in 0..pt_count {
-                        wide.push([cur.read_i64()?, cur.read_i64()?]);
+                    let raw = cur.read_slice(pt_count * 16)?;
+                    for chunk in raw.as_chunks::<16>().0 {
+                        wide.push([
+                            i64::from_le_bytes(chunk[0..8].try_into().unwrap()),
+                            i64::from_le_bytes(chunk[8..16].try_into().unwrap()),
+                        ]);
                     }
                     (Vec::new(), wide)
                 }
                 _ => return Err(corrupt("plan arena page wide flag invalid")),
             };
             let mut z_nm = alloc_checked(z_count, 8, cur.remaining())?;
-            for _ in 0..z_count {
-                z_nm.push(Nm(cur.read_i64()?));
+            let z_raw = cur.read_slice(z_count * 8)?;
+            for &chunk in z_raw.as_chunks::<8>().0 {
+                z_nm.push(Nm(i64::from_le_bytes(chunk)));
             }
             let mut width_nm = alloc_checked(w_count, 4, cur.remaining())?;
-            for _ in 0..w_count {
-                width_nm.push(WidthNm(cur.read_u32()?));
+            let w_raw = cur.read_slice(w_count * 4)?;
+            for &chunk in w_raw.as_chunks::<4>().0 {
+                width_nm.push(WidthNm(u32::from_le_bytes(chunk)));
             }
             pages.push(PointPage {
                 origin: [ox, oy],
@@ -1023,17 +1049,41 @@ impl PlanArena {
                 points_mm
                     .try_reserve_exact(pt_count)
                     .map_err(|_| resource("plan arena point allocation refused"))?;
-                if prow.has_per_point_z() {
-                    let z_start = prow.z_start as usize;
-                    for i in 0..pt_count {
-                        let [x, y] = page.xy_nm(pt_start + i);
-                        let z = page.z_nm[z_start + i];
-                        points_mm.push([x.to_mm(), y.to_mm(), z.to_mm()]);
+                let ox = page.origin[0].0;
+                let oy = page.origin[1].0;
+                if page.xy_wide.is_empty() {
+                    let xy = &page.xy_narrow[pt_start..pt_start + pt_count];
+                    if prow.has_per_point_z() {
+                        let z_start = prow.z_start as usize;
+                        let zs = &page.z_nm[z_start..z_start + pt_count];
+                        for (&[dx, dy], &z) in xy.iter().zip(zs) {
+                            points_mm.push([
+                                Nm(ox + i64::from(dx)).to_mm(),
+                                Nm(oy + i64::from(dy)).to_mm(),
+                                z.to_mm(),
+                            ]);
+                        }
+                    } else {
+                        for &[dx, dy] in xy {
+                            points_mm.push([
+                                Nm(ox + i64::from(dx)).to_mm(),
+                                Nm(oy + i64::from(dy)).to_mm(),
+                                layer_z_mm,
+                            ]);
+                        }
                     }
                 } else {
-                    for i in 0..pt_count {
-                        let [x, y] = page.xy_nm(pt_start + i);
-                        points_mm.push([x.to_mm(), y.to_mm(), layer_z_mm]);
+                    let xy = &page.xy_wide[pt_start..pt_start + pt_count];
+                    if prow.has_per_point_z() {
+                        let z_start = prow.z_start as usize;
+                        let zs = &page.z_nm[z_start..z_start + pt_count];
+                        for (&[dx, dy], &z) in xy.iter().zip(zs) {
+                            points_mm.push([Nm(ox + dx).to_mm(), Nm(oy + dy).to_mm(), z.to_mm()]);
+                        }
+                    } else {
+                        for &[dx, dy] in xy {
+                            points_mm.push([Nm(ox + dx).to_mm(), Nm(oy + dy).to_mm(), layer_z_mm]);
+                        }
                     }
                 }
 
@@ -1450,6 +1500,16 @@ impl<'a> Cursor<'a> {
     fn remaining(&self) -> usize {
         self.bytes.len() - self.pos
     }
+    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], ManufacturingError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .filter(|&e| e <= self.bytes.len())
+            .ok_or_else(|| corrupt("plan arena unexpected EOF"))?;
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
     fn read_exact<const N: usize>(&mut self) -> Result<[u8; N], ManufacturingError> {
         let end = self
             .pos
@@ -1468,9 +1528,6 @@ impl<'a> Cursor<'a> {
     }
     fn read_u32(&mut self) -> Result<u32, ManufacturingError> {
         Ok(u32::from_le_bytes(self.read_exact::<4>()?))
-    }
-    fn read_i32(&mut self) -> Result<i32, ManufacturingError> {
-        Ok(i32::from_le_bytes(self.read_exact::<4>()?))
     }
     fn read_i64(&mut self) -> Result<i64, ManufacturingError> {
         Ok(i64::from_le_bytes(self.read_exact::<8>()?))

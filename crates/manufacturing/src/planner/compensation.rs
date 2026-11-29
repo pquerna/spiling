@@ -12,10 +12,12 @@
 //! 3. Layer-0 elephant's foot inward inset on outer boundaries, protected by a
 //!    thin-feature survival guard so narrow features never disappear.
 
+use super::boolean::int_overlay::boolean_geo;
 use super::region::offset_admitted;
 use super::{NativeSurfaceSpan, SectionSpan, boolean_budget};
 use crate::{check_cancel, error};
-use geo::{Area, BooleanOps, BoundingRect, Coord, LineString, MultiPolygon, Polygon};
+use geo::{Area, BoundingRect, Coord, LineString, MultiPolygon, Polygon};
+use i_overlay::core::overlay_rule::OverlayRule;
 use spiling_contracts::manufacturing::*;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -106,7 +108,11 @@ pub(super) fn apply(
         } else {
             for domain in &mut span.process_domains {
                 boolean_budget(domain.material.as_ref(), mat, cancel)?;
-                domain.material = Arc::new(domain.material.as_ref().intersection(mat));
+                domain.material = Arc::new(boolean_geo(
+                    domain.material.as_ref(),
+                    mat,
+                    OverlayRule::Intersect,
+                )?);
             }
         }
     }
@@ -267,14 +273,14 @@ fn compensate_holes(
             )?;
             let candidate = if delta_mm > 0.0 {
                 boolean_budget(&current, &adjusted, cancel)?;
-                current.difference(&adjusted)
+                boolean_geo(&current, &adjusted, OverlayRule::Difference)?
             } else {
                 // Shrinking a hole adds material inside the original hole ring
                 // outside the smaller adjusted hole.
                 boolean_budget(&hole_poly, &adjusted, cancel)?;
-                let fill_back = hole_poly.difference(&adjusted);
+                let fill_back = boolean_geo(&hole_poly, &adjusted, OverlayRule::Difference)?;
                 boolean_budget(&current, &fill_back, cancel)?;
-                current.union(&fill_back)
+                boolean_geo(&current, &fill_back, OverlayRule::Union)?
             };
             // Guard: never collapse the owning solid island.
             if !candidate.0.is_empty() && candidate.unsigned_area() >= 0.5 * base_area {
