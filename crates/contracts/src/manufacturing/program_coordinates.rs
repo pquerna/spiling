@@ -93,16 +93,13 @@ fn conditioning(message: &'static str) -> ManufacturingError {
     )
 }
 
-/// Sole projection to the current Cartesian XYZ6 command representation.
+/// Sole projection to the current Cartesian XYZ6 command representation,
+/// routed through exact rational [`crate::units::CommandUm::from_mm`].
 #[inline]
 pub fn project_xyz6_coordinate_mm(value: f64) -> Result<f64, ManufacturingError> {
-    if !value.is_finite() || value.abs() > MAX_XYZ6_COORDINATE_MM {
-        return Err(conditioning(
-            "Cartesian XYZ6 coordinate exceeds the certified numeric range",
-        ));
-    }
-    let value = (value * PROGRAM_XYZ_SCALE).round() / PROGRAM_XYZ_SCALE;
-    Ok(if value == 0.0 { 0.0 } else { value })
+    let um = crate::units::CommandUm::from_mm(value)
+        .map_err(crate::units::UnitsError::into_manufacturing_error)?;
+    Ok(if um.0 == 0 { 0.0 } else { um.to_mm() })
 }
 
 /// Constant-size checked current-output point projection; no coordinate buffer.

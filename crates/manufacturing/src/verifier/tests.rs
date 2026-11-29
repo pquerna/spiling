@@ -237,6 +237,7 @@ pub(super) fn fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
         sparse_bands: vec![],
         adhesion: Default::default(),
         resolved_seam_avoid_zones: Vec::new(),
+        arena: CachedPlanArena::none(),
         process_resolution: Vec::new(),
         native_geometry: NativeGeometryCoverageSummary {
             requested_shape_error_mm: intent.recipe.native_shape_error_mm(),

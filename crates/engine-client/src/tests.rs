@@ -123,12 +123,19 @@ fn every_manufacturing_error_code_is_typed_and_nonfatal() {
 
 #[test]
 fn fully_received_corrupt_bundle_hash_utf8_and_schema_are_nonfatal() {
-    // A stored bundle with no coordinates: its header, then the envelope.
+    // A stored SPMB v2 bundle with an empty PlanArena: its header, envelope, then arena.
+    let mut empty_arena = Vec::new();
+    spiling_contracts::manufacturing::PlanArena::empty()
+        .encode(&mut empty_arena)
+        .unwrap();
     let stored = |envelope: &[u8]| {
         let mut bytes = b"SPMB".to_vec();
-        bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&[0; 16]);
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&(envelope.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&(empty_arena.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
         bytes.extend_from_slice(envelope);
+        bytes.extend_from_slice(&empty_arena);
         bytes
     };
     let malformed_current_schema = stored(

@@ -1900,6 +1900,7 @@ fn plan() -> NormalizedPrintPlan {
         sparse_bands: vec![],
         adhesion: Default::default(),
         resolved_seam_avoid_zones: Vec::new(),
+        arena: CachedPlanArena::none(),
         process_resolution: vec![],
         sampling_tolerance_mm: 0.005,
         surface_tolerance_mm: 0.001,
@@ -2091,9 +2092,10 @@ fn native_shape_error_follows_the_recorded_profile_tolerance() {
     let mut forged = captured.clone();
     forged.plan.native_geometry.requested_shape_error_mm = 0.1;
     assert!(forged.plan.validate(&forged.provenance.intent).is_err());
-    let (prefix, mut old) = columns::packed_value(&captured);
-    old["schema_version"] = serde_json::json!(MANUFACTURING_SCHEMA_VERSION - 1);
-    assert!(decode_bundle(&[prefix, serde_json::to_vec(&old).unwrap()].concat()).is_err());
+    let (bytes, _) = columns::repack_v2_with_envelope(&captured, |old| {
+        old["schema_version"] = serde_json::json!(MANUFACTURING_SCHEMA_VERSION - 1);
+    });
+    assert!(decode_bundle(&bytes).is_err());
 }
 
 #[test]
@@ -3637,20 +3639,19 @@ fn image_bundle_is_self_contained_and_inspection_never_carries_pixels() {
     let mut unknown = bundle.clone();
     unknown.provenance.surface_images[0].image_hash = SourceHash::from_bytes(b"unknown");
     assert!(unknown.validate().is_err());
-    let (prefix, mut old) = columns::packed_value(&bundle);
-    old["schema_version"] = serde_json::json!(4);
-    old["provenance"]
-        .as_object_mut()
-        .unwrap()
-        .remove("surface_images");
-    old["plan"]
-        .as_object_mut()
-        .unwrap()
-        .remove("surface_resolution");
+    let (bytes, _) = columns::repack_v2_with_envelope(&bundle, |old| {
+        old["schema_version"] = serde_json::json!(4);
+        old["provenance"]
+            .as_object_mut()
+            .unwrap()
+            .remove("surface_images");
+        old["plan"]
+            .as_object_mut()
+            .unwrap()
+            .remove("surface_resolution");
+    });
     assert_eq!(
-        decode_bundle(&[prefix, serde_json::to_vec(&old).unwrap()].concat())
-            .unwrap_err()
-            .code,
+        decode_bundle(&bytes).unwrap_err().code,
         ManufacturingErrorCode::InvalidSpecification
     );
     let mut oversized = serde_json::to_value(&bundle.provenance).unwrap();
@@ -5241,80 +5242,84 @@ fn capped_role_speeds_keep_their_order_under_a_slow_print_feed() {
 fn bundle_provenance_reads_the_canonical_head_and_falls_back_on_any_other_layout() {
     let bundle = bundle();
     let canonical = stored(&bundle);
-    let (prefix, value) = columns::packed_value(&bundle);
-    let pretty = [prefix.clone(), serde_json::to_vec_pretty(&value).unwrap()].concat();
+    let (envelope, arena_bytes, xy) = columns::split_v2(&bundle);
+    let value: serde_json::Value = serde_json::from_slice(&envelope).unwrap();
+    let pretty_env = serde_json::to_vec_pretty(&value).unwrap();
+    let pretty = columns::assemble_v2(&pretty_env, &arena_bytes, &xy);
     for bytes in [&canonical, &pretty] {
         let provenance =
             decode_bundle_provenance_from(bytes.len() as u64, || bytes.as_slice()).unwrap();
         assert_eq!(provenance, bundle.provenance);
     }
     assert_eq!(
-        bundle_head_provenance(&canonical[prefix.len()..]),
+        bundle_head_provenance(envelope.as_slice()),
         Some(bundle.provenance.clone())
     );
-    assert_eq!(bundle_head_provenance(&pretty[prefix.len()..]), None);
+    assert_eq!(bundle_head_provenance(pretty_env.as_slice()), None);
     let mut stale = bundle.clone();
     stale.schema_version += 1;
-    let stale = stored(&stale);
-    assert_eq!(bundle_head_provenance(&stale[prefix.len()..]), None);
-    assert!(decode_bundle_provenance_from(stale.len() as u64, || stale.as_slice()).is_err());
+    let stale_bytes = stored(&stale);
+    let (stale_env, _, _) = columns::split_v2(&stale);
+    assert_eq!(bundle_head_provenance(stale_env.as_slice()), None);
+    assert!(
+        decode_bundle_provenance_from(stale_bytes.len() as u64, || stale_bytes.as_slice()).is_err()
+    );
 }
 
 #[test]
-fn stored_bundles_pack_coordinates_exactly_and_refuse_damaged_columns() {
+fn stored_bundles_pack_plan_arena_v2_and_refuse_v1_or_damaged_sections() {
     let bundle = bundle();
     let bytes = stored(&bundle);
     assert_eq!(&bytes[..4], b"SPMB");
-    assert_eq!(decode_bundle(&bytes).unwrap(), bundle);
+    assert_eq!(
+        u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+        columns::REVISION
+    );
+    let decoded = decode_bundle(&bytes).unwrap();
+    assert_eq!(decoded, bundle);
+    assert!(decoded.plan.arena.as_deref().is_some());
     // Outside the stored encoding the coordinates stay inline.
     let inline = serde_json::to_value(&bundle).unwrap();
     assert!(inline["plan"]["layers"][0]["paths"][0]["points_mm"].is_array());
-    let (prefix, packed) = columns::packed_value(&bundle);
-    let points = bundle.plan.layers[0].paths[0].points_mm.len() as u64;
-    assert_eq!(
-        packed["plan"]["layers"][0]["paths"][0]["points_mm"],
-        serde_json::json!(points)
-    );
-    // The old document form is corrupt; another revision is unsupported.
+    // Inside SPMB v2, the JSON envelope carries zero DepositionPath objects!
+    let (envelope, arena_bytes, xy) = columns::split_v2(&bundle);
+    let packed: serde_json::Value = serde_json::from_slice(&envelope).unwrap();
+    assert_eq!(packed["plan"]["layers"][0]["paths"], serde_json::json!([]));
+    // The raw JSON document form is corrupt; SPMB v1 and future revisions are unsupported.
     let json = serde_json::to_vec(&bundle).unwrap();
     assert_eq!(
         decode_bundle(&json).unwrap_err().code,
         ManufacturingErrorCode::CorruptArtifact
     );
-    let mut revision = bytes.clone();
-    revision[4] = 9;
-    assert_eq!(
-        decode_bundle(&revision).unwrap_err().code,
-        ManufacturingErrorCode::InvalidSpecification
-    );
-    // A count beyond the bundle, a truncated column and a non-finite value.
+    for bad_rev in [1u32, 9u32] {
+        let mut revision = bytes.clone();
+        revision[4..8].copy_from_slice(&bad_rev.to_le_bytes());
+        assert_eq!(
+            decode_bundle(&revision).unwrap_err().code,
+            ManufacturingErrorCode::InvalidSpecification
+        );
+    }
+    // An oversized section length, a truncated arena, and a tampered arena byte.
     let mut oversized = bytes.clone();
     oversized[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
     assert_eq!(
         decode_bundle(&oversized).unwrap_err().code,
         ManufacturingErrorCode::ResourceLimit
     );
-    assert!(decode_bundle(&bytes[..prefix.len() - 1]).is_err());
-    let mut infinite = bytes.clone();
-    infinite[24..32].copy_from_slice(&f64::INFINITY.to_le_bytes());
-    assert!(decode_bundle(&infinite).is_err());
-    // An envelope that claims more or fewer points than the columns hold.
-    for delta in [-1i64, 1] {
-        let mut value = packed.clone();
-        value["plan"]["layers"][0]["paths"][0]["points_mm"] =
-            serde_json::json!(points as i64 + delta);
-        let bytes = [prefix.clone(), serde_json::to_vec(&value).unwrap()].concat();
-        assert!(decode_bundle(&bytes).is_err(), "{delta}");
-    }
-    // A changed coordinate decodes to exactly that coordinate.
-    let mut moved = bytes.clone();
-    let x = f64::from_le_bytes(moved[24..32].try_into().unwrap());
-    moved[24..32].copy_from_slice(&(x + 0.25).to_le_bytes());
-    let decoded = decode_bundle(&moved);
-    if let Ok(decoded) = decoded {
-        assert_eq!(
-            decoded.plan.layers[0].paths[0].points_mm[0][0],
-            bundle.plan.layers[0].paths[0].points_mm[0][0] + 0.25
-        );
-    }
+    assert!(decode_bundle(&bytes[..bytes.len() - 5]).is_err());
+    let mut tampered_arena = arena_bytes.clone();
+    *tampered_arena.last_mut().unwrap() ^= 0x01;
+    let tampered_bytes = columns::assemble_v2(&envelope, &tampered_arena, &xy);
+    assert_eq!(
+        decode_bundle(&tampered_bytes).unwrap_err().code,
+        ManufacturingErrorCode::CorruptArtifact
+    );
+    // An envelope smuggling inline paths is rejected cleanly.
+    let (smuggled, _) = columns::repack_v2_with_envelope(&bundle, |v| {
+        v["plan"]["layers"][0]["paths"] = inline["plan"]["layers"][0]["paths"].clone();
+    });
+    assert_eq!(
+        decode_bundle(&smuggled).unwrap_err().code,
+        ManufacturingErrorCode::CorruptArtifact
+    );
 }

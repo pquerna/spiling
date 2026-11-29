@@ -252,6 +252,18 @@ fn line_key(value: f64) -> u64 {
 fn same_ends(a: [[f64; 3]; 2], b: [[f64; 3]; 2]) -> bool {
     a == b || a == [b[1], b[0]]
 }
+fn snap_nm_ends(ends: [[f64; 3]; 2]) -> Result<[[f64; 3]; 2], ManufacturingError> {
+    use spiling_contracts::units::{Nm, UnitsError};
+    let snap = |v: f64| -> Result<f64, ManufacturingError> {
+        Nm::from_mm(v)
+            .map(Nm::to_mm)
+            .map_err(UnitsError::into_manufacturing_error)
+    };
+    Ok([
+        [snap(ends[0][0])?, snap(ends[0][1])?, snap(ends[0][2])?],
+        [snap(ends[1][0])?, snap(ends[1][1])?, snap(ends[1][2])?],
+    ])
+}
 fn contains_interval(outer: [f64; 2], inner: [f64; 2]) -> bool {
     outer[0] <= inner[0] && inner[1] <= outer[1]
 }
@@ -274,12 +286,9 @@ fn check_masks(
     let fixed = 1 - along;
     // A fitted row lengthened as a Bridge reaches its anchors beyond the
     // fitted command; that extension is proved by the bridge's own lower
-    // anchor check. The fit's masks bind the fitted command itself.
-    let construction = if path.kind == DepositionKind::Bridge {
-        fit.fitted_mm
-    } else {
-        [path.points_mm[0], path.points_mm[1]]
-    };
+    // anchor check. The fit's masks bind the fitted command itself (prior
+    // to 1 nm PlanArena canonicalization of the stored path endpoints).
+    let construction = fit.fitted_mm;
     let width = constant_width(path)?;
     let solid_spacing =
         ((width - height) * height + std::f64::consts::PI * (height * 0.5).powi(2)) / height;
@@ -589,6 +598,7 @@ pub(super) fn verify(
                         "skin fit is unnecessary, under minimum, or exceeds minimal construction/grid reserve: required {required_length}, fitted {fitted_length}, raw {raw_length}, reserve {target}",
                     )));
                 }
+                let snapped_fitted = snap_nm_ends(fit.fitted_mm)?;
                 let mut construction = None;
                 for (path_index, path) in layer.paths.iter().enumerate() {
                     cancelled(cancel)?;
@@ -608,17 +618,22 @@ pub(super) fn verify(
                         ProcessSkinKind::TopSkin => DepositionKind::TopSkin,
                     };
                     let matches = if path.kind == normal_kind {
-                        path.points_mm.len() == 2 && same_ends(ends, fit.fitted_mm)
+                        path.points_mm.len() == 2
+                            && (same_ends(ends, fit.fitted_mm) || same_ends(ends, snapped_fitted))
                     } else if path.kind == DepositionKind::Bridge {
                         path.points_mm.len() == 2
-                            && path
-                                .points_mm
-                                .iter()
-                                .all(|p| p[fixed] == fit.fitted_mm[0][fixed] && p[2] == layer.z_mm)
-                            && contains_interval(
+                            && path.points_mm.iter().all(|p| {
+                                (p[fixed] == fit.fitted_mm[0][fixed]
+                                    || p[fixed] == snapped_fitted[0][fixed])
+                                    && p[2] == layer.z_mm
+                            })
+                            && (contains_interval(
                                 interval(ends, along),
                                 interval(fit.fitted_mm, along),
-                            )
+                            ) || contains_interval(
+                                interval(ends, along),
+                                interval(snapped_fitted, along),
+                            ))
                     } else {
                         false
                     };

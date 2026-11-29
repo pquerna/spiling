@@ -52,8 +52,9 @@ mod columns;
 pub use columns::encode_bundle;
 pub mod plan_arena;
 pub use plan_arena::{
-    ArenaPathInput, DEFAULT_TARGET_PAGE_POINTS, HeightEntry, PLAN_ARENA_MAGIC, PLAN_ARENA_REVISION,
-    PlanArena, PlanArenaBuilder, PlanLayerRow, PlanPathRow, PointPage, path_flags,
+    ArenaPathInput, CachedPlanArena, DEFAULT_TARGET_PAGE_POINTS, HeightEntry, PLAN_ARENA_MAGIC,
+    PLAN_ARENA_REVISION, PlanArena, PlanArenaBuilder, PlanLayerRow, PlanPathRow, PointPage,
+    path_flags,
 };
 pub mod region_arena;
 pub use region_arena::RegionArena;
@@ -325,11 +326,7 @@ struct PointsSeed<'a>(&'a mut SegmentBudget);
 impl<'de> serde::de::DeserializeSeed<'de> for PointsSeed<'_> {
     type Value = Vec<[f64; 3]>;
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        if columns::packed() {
-            d.deserialize_u64(self)
-        } else {
-            d.deserialize_seq(self)
-        }
+        d.deserialize_seq(self)
     }
 }
 impl<'de> serde::de::Visitor<'de> for PointsSeed<'_> {
@@ -354,28 +351,6 @@ impl<'de> serde::de::Visitor<'de> for PointsSeed<'_> {
             return Err(serde::de::Error::custom(
                 "deposition path requires at least two points",
             ));
-        }
-        Ok(points)
-    }
-    /// A packed path's point count; its points come from the xyz columns.
-    fn visit_u64<E: serde::de::Error>(self, count: u64) -> Result<Self::Value, E> {
-        if count < 2 {
-            return Err(E::custom("deposition path requires at least two points"));
-        }
-        let segments = u32::try_from(count - 1)
-            .ok()
-            .filter(|segments| *segments <= self.0.remaining_segments)
-            .ok_or_else(|| E::custom("deposition segment limit exceeded"))?;
-        self.0.remaining_segments -= segments;
-        if count > columns::xyz_remaining() {
-            return Err(E::custom("bundle coordinate columns are exhausted"));
-        }
-        let mut points = Vec::new();
-        points
-            .try_reserve_exact(count as usize)
-            .map_err(|_| E::custom("deposition point allocation refused"))?;
-        for _ in 0..count {
-            points.push(columns::take_xyz()?);
         }
         Ok(points)
     }
@@ -2813,7 +2788,6 @@ pub struct DepositionPath {
     pub width: WidthProfile,
     /// Explicit occupied interval; upper endpoint belongs to the owning layer.
     pub physical_z_mm: [f64; 2],
-    #[serde(serialize_with = "columns::xyz")]
     pub points_mm: Vec<[f64; 3]>,
     /// Runs of points that lie on one circle, in point order. The points stay
     /// the path's geometry for every planar check; an arc-capable printer
@@ -4134,7 +4108,7 @@ pub struct PrintLayer {
     pub lower_z_mm: f64,
     pub height_mm: f64,
     pub section_z_mm: f64,
-    #[serde(deserialize_with = "paths")]
+    #[serde(serialize_with = "columns::paths", deserialize_with = "paths")]
     pub paths: Vec<DepositionPath>,
     pub region_coverage: PlanarRegionCoverage,
     /// Source-owned minimum-length realization, distinct from skin classification
@@ -4372,6 +4346,10 @@ pub struct NormalizedPrintPlan {
     /// BREP face rules; evaluated per loop by both `schedule.rs` and `verifier`.
     #[serde(deserialize_with = "face_rules::deserialize_seam_avoid_zones")]
     pub resolved_seam_avoid_zones: Vec<SeamAvoidZone>,
+    /// Derived columnar `PlanArena` populated from `SPMB v2` or planner output.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub arena: CachedPlanArena,
 }
 /// The first layer's skirt and brim as planned: closed path counts equal to
 /// the first layer's Skirt and Brim paths, and the requested loops left out
@@ -6452,18 +6430,11 @@ pub fn decode_bundle_from<R: std::io::Read>(
     let corrupt = |e: serde_json::Error| {
         ManufacturingError::new(ManufacturingErrorCode::CorruptArtifact, e.to_string())
     };
-    let parsed = columns::with_columns(std::io::BufReader::new(open()), len, |reader| {
-        let mut json = serde_json::Deserializer::from_reader(reader);
-        let bundle = ManufacturingBundle::deserialize(&mut json)?;
-        json.end()?;
-        Ok::<_, serde_json::Error>(bundle)
-    })?;
+    let parsed = columns::decode_v2(std::io::BufReader::new(open()), len)?;
     let bundle = match parsed {
         Ok(bundle) => bundle,
-        Err(failure) => {
-            let mut reader = std::io::BufReader::new(open());
-            columns::skip_columns(&mut reader, len)?;
-            let version: BundleVersion = serde_json::from_reader(reader).map_err(corrupt)?;
+        Err((failure, envelope)) => {
+            let version: BundleVersion = serde_json::from_slice(&envelope).map_err(corrupt)?;
             if version.schema_version != MANUFACTURING_SCHEMA_VERSION {
                 return Err(invalid("unsupported manufacturing bundle schema"));
             }
@@ -6477,8 +6448,8 @@ pub fn decode_bundle_from<R: std::io::Read>(
     Ok(bundle)
 }
 
-/// The provenance of a stored bundle, read in one pass that skips the
-/// plan and report rather than building them.
+/// The provenance of a stored bundle, read straight from the `SPMB v2`
+/// envelope-first head without scanning or decoding the binary `PlanArena`.
 pub fn decode_bundle_provenance_from<R: std::io::Read>(
     len: u64,
     open: impl Fn() -> R,
@@ -6486,13 +6457,10 @@ pub fn decode_bundle_provenance_from<R: std::io::Read>(
     if len == 0 || len > u64::from(MAX_MANUFACTURING_BUNDLE_BYTES) {
         return Err(resource("bundle byte limit exceeded"));
     }
-    let envelope = || {
-        let mut reader = std::io::BufReader::new(open());
-        columns::skip_columns(&mut reader, len).map(|()| reader)
-    };
+    let envelope = || columns::envelope_reader(std::io::BufReader::new(open()), len);
     // The bundle writer's compact field order puts the schema version and the
     // provenance first, so a canonical bundle needs only that prefix read.
-    // Anything else takes the whole-document parse below.
+    // Anything else takes the whole-envelope parse below.
     if let Some(provenance) = bundle_head_provenance(envelope()?) {
         return Ok(provenance);
     }

@@ -1,49 +1,50 @@
 // SPDX-FileCopyrightText: 2026 Spiling contributors
 // SPDX-License-Identifier: OSL-3.0
 
-//! The stored manufacturing bundle: its coordinates as packed binary columns,
-//! then the JSON envelope with each coordinate run replaced by its length.
+//! Stored manufacturing bundle (`SPMB v2`): envelope-first framing followed by
+//! a SHA-256-verified binary [`PlanArena`] (`SPLA v2`) and packed polygon XY
+//! columns.
 //!
 //! ```text
-//! b"SPMB" | revision u32 | xyz count u64 | xy count u64
-//! | x[] y[] z[] (f64 LE, one column each) | u[] v[] (f64 LE) | JSON
+//! b"SPMB" | revision = 2 (u32)
+//! | envelope_len (u64) | arena_len (u64) | xy_count (u64)
+//! | envelope JSON [envelope_len bytes]   (layers[i].paths == [], xy rings == count)
+//! | PlanArena binary [arena_len bytes]   (SPLA v2: layer-aligned i32 nm pages + SHA-256)
+//! | xy_u[xy_count] | xy_v[xy_count]      (f64 LE polygon ring columns)
 //! ```
 //!
-//! Path points (`DepositionPath::points_mm`) form the xyz columns and polygon
-//! rings (`DiaphragmPolygonMm`) the xy columns, both in document order. Only
-//! [`encode_bundle`] and [`decode_bundle_from`](super::decode_bundle_from)
-//! switch the envelope to lengths; every other serialization (exports, the
-//! protocol, tests) writes the coordinates inline as before. Columns are exact
-//! f64 bits, so a decoded bundle equals the encoded one.
+//! Benefits over `SPMB v1`:
+//! - Single-pass encoding (no double-walk JSON serialization).
+//! - Zero `DepositionPath` JSON in the envelope: all path geometry, widths,
+//!   arcs, connectors, and overhangs live exclusively in the binary `PlanArena`.
+//! - Envelope-first layout allows `decode_bundle_provenance_from` to read the
+//!   provenance prefix immediately without scanning past point pages.
+//! - Pre-0.1.0 format evolution: `SPMB v1` is rejected cleanly as an unsupported
+//!   revision; no backward reader or shim.
 
-use super::{ManufacturingBundle, ManufacturingError, invalid, resource};
+use super::{
+    CachedPlanArena, DepositionPath, MAX_MANUFACTURING_BUNDLE_BYTES, ManufacturingBundle,
+    ManufacturingError, PlanArena, invalid, resource,
+};
 use serde::{Serialize, Serializer, de::Error};
 use std::cell::RefCell;
 use std::io::{self, Read, Write};
+use std::sync::Arc;
 
 const MAGIC: &[u8; 4] = b"SPMB";
-const REVISION: u32 = 1;
-const HEADER_BYTES: u64 = 4 + 4 + 8 + 8;
+pub(super) const REVISION: u32 = 2;
+pub(super) const HEADER_BYTES: u64 = 4 + 4 + 8 + 8 + 8;
 
 enum Mode {
-    /// First encoding pass: gather every run into the columns.
-    Collect(Columns),
-    /// Second encoding pass: write lengths, counting them back.
-    Lengths { xyz: u64, xy: u64 },
-    /// Decoding: hand out the columns in document order.
-    Take(Source),
+    /// Single encoding pass: omit `PrintLayer::paths` (written to PlanArena)
+    /// and collect polygon `xy` rings into the flat tail column.
+    EncodeV2(Vec<[f64; 2]>),
+    /// Decoding: hand out `xy` polygon ring columns in document order.
+    TakeXy(XySource),
 }
 
-#[derive(Default)]
-struct Columns {
-    xyz: Vec<[f64; 3]>,
-    xy: Vec<[f64; 2]>,
-}
-
-struct Source {
-    xyz: [Vec<f64>; 3],
+struct XySource {
     xy: [Vec<f64>; 2],
-    next_xyz: usize,
     next_xy: usize,
 }
 
@@ -51,7 +52,7 @@ thread_local! {
     static MODE: RefCell<Option<Mode>> = const { RefCell::new(None) };
 }
 
-/// Restores inline coordinates when the scope ends, including on unwind.
+/// Restores inline serialization when the scope ends, including on unwind.
 struct Scope;
 impl Scope {
     fn enter(mode: Mode) -> Self {
@@ -74,53 +75,38 @@ impl Drop for Scope {
     }
 }
 
-/// Whether the deserializer reads lengths in place of coordinate runs.
+/// Whether the deserializer is decoding a packed `SPMB v2` envelope.
 pub(super) fn packed() -> bool {
-    MODE.with(|cell| matches!(*cell.borrow(), Some(Mode::Take(_))))
+    MODE.with(|cell| matches!(*cell.borrow(), Some(Mode::TakeXy(_))))
 }
 
-fn run<S: Serializer, T: Serialize>(
-    values: &[T],
-    s: S,
-    collect: impl FnOnce(&mut Columns),
-    count: impl FnOnce(&mut u64, &mut u64),
-) -> Result<S::Ok, S::Error> {
-    let packed = MODE.with(|cell| match &mut *cell.borrow_mut() {
-        Some(Mode::Collect(columns)) => {
-            collect(columns);
-            true
-        }
-        Some(Mode::Lengths { xyz, xy }) => {
-            count(xyz, xy);
-            true
-        }
-        Some(Mode::Take(_)) | None => false,
-    });
-    if packed {
-        s.serialize_u64(values.len() as u64)
+/// `serialize_with` for `PrintLayer::paths`: in `SPMB v2` stored encoding,
+/// writes an empty `[]` because all path data lives in the binary `PlanArena`.
+/// Outside stored encoding (exports, protocol, tests), writes paths inline.
+pub(super) fn paths<S: Serializer>(paths: &[DepositionPath], s: S) -> Result<S::Ok, S::Error> {
+    let omit = MODE.with(|cell| matches!(*cell.borrow(), Some(Mode::EncodeV2(_))));
+    if omit {
+        let empty: &[DepositionPath] = &[];
+        empty.serialize(s)
     } else {
-        values.serialize(s)
+        paths.serialize(s)
     }
 }
 
-/// `serialize_with` for a path's points.
-pub(super) fn xyz<S: Serializer>(points: &[[f64; 3]], s: S) -> Result<S::Ok, S::Error> {
-    run(
-        points,
-        s,
-        |columns| columns.xyz.extend_from_slice(points),
-        |xyz, _| *xyz += points.len() as u64,
-    )
-}
-
-/// `serialize_with` for one polygon ring.
+/// `serialize_with` for one polygon ring (`DiaphragmPolygonMm`).
 pub(super) fn xy<S: Serializer>(ring: &[[f64; 2]], s: S) -> Result<S::Ok, S::Error> {
-    run(
-        ring,
-        s,
-        |columns| columns.xy.extend_from_slice(ring),
-        |_, xy| *xy += ring.len() as u64,
-    )
+    let packed = MODE.with(|cell| match &mut *cell.borrow_mut() {
+        Some(Mode::EncodeV2(columns)) => {
+            columns.extend_from_slice(ring);
+            true
+        }
+        Some(Mode::TakeXy(_)) | None => false,
+    });
+    if packed {
+        s.serialize_u64(ring.len() as u64)
+    } else {
+        ring.serialize(s)
+    }
 }
 
 /// `serialize_with` for a polygon's holes: each ring packs on its own.
@@ -134,49 +120,22 @@ pub(super) fn xy_rings<S: Serializer>(rings: &[Vec<[f64; 2]>], s: S) -> Result<S
     s.collect_seq(rings.iter().map(|ring| Ring(ring)))
 }
 
-fn take<E: Error, T>(pick: impl FnOnce(&mut Source) -> Option<T>) -> Result<T, E> {
+/// The next ring vertex from the `xy` columns.
+pub(super) fn take_xy<E: Error>() -> Result<[f64; 2], E> {
     MODE.with(|cell| match &mut *cell.borrow_mut() {
-        Some(Mode::Take(source)) => pick(source),
+        Some(Mode::TakeXy(source)) => {
+            let i = source.next_xy;
+            let [u, v] = &source.xy;
+            let point = [*u.get(i)?, *v.get(i)?];
+            source.next_xy += 1;
+            Some(point)
+        }
         _ => None,
     })
     .ok_or_else(|| E::custom("bundle coordinate columns are exhausted"))
 }
 
-/// The next path point from the xyz columns.
-pub(super) fn take_xyz<E: Error>() -> Result<[f64; 3], E> {
-    take(|source| {
-        let i = source.next_xyz;
-        let [x, y, z] = &source.xyz;
-        let point = [*x.get(i)?, *y.get(i)?, *z.get(i)?];
-        source.next_xyz += 1;
-        Some(point)
-    })
-}
-
-/// The next ring vertex from the xy columns.
-pub(super) fn take_xy<E: Error>() -> Result<[f64; 2], E> {
-    take(|source| {
-        let i = source.next_xy;
-        let [u, v] = &source.xy;
-        let point = [*u.get(i)?, *v.get(i)?];
-        source.next_xy += 1;
-        Some(point)
-    })
-}
-
-fn remaining(pick: impl FnOnce(&Source) -> usize) -> u64 {
-    MODE.with(|cell| match &*cell.borrow() {
-        Some(Mode::Take(source)) => pick(source) as u64,
-        _ => 0,
-    })
-}
-
-/// Path points not yet taken from the xyz columns.
-pub(super) fn xyz_remaining() -> u64 {
-    remaining(|source| source.xyz[0].len() - source.next_xyz)
-}
-
-/// A ring written as its length, read back from the xy columns.
+/// A ring written as its length, read back from the `xy` columns.
 pub(super) fn packed_ring<'de, D: serde::Deserializer<'de>>(
     d: D,
     limit: usize,
@@ -186,7 +145,11 @@ pub(super) fn packed_ring<'de, D: serde::Deserializer<'de>>(
         .ok()
         .filter(|count| *count <= limit)
         .ok_or_else(|| D::Error::custom("polygon ring limit exceeded"))?;
-    if count as u64 > remaining(|source| source.xy[0].len() - source.next_xy) {
+    let remaining = MODE.with(|cell| match &*cell.borrow() {
+        Some(Mode::TakeXy(source)) => (source.xy[0].len() - source.next_xy) as u64,
+        _ => 0,
+    });
+    if count as u64 > remaining {
         return Err(D::Error::custom("bundle coordinate columns are exhausted"));
     }
     (0..count).map(|_| take_xy()).collect()
@@ -199,43 +162,50 @@ fn corrupt(message: impl Into<String>) -> ManufacturingError {
     )
 }
 
-/// Encode the stored bundle. The envelope is serialized twice: once to
-/// gather the columns, which precede it, and once to write it.
+#[derive(Clone, Copy)]
+pub(super) struct HeaderV2 {
+    pub envelope_len: u64,
+    pub arena_len: u64,
+    pub xy_count: u64,
+}
+
+/// Encode a `ManufacturingBundle` in `SPMB v2` in a single pass.
 pub fn encode_bundle(bundle: &ManufacturingBundle, out: &mut impl Write) -> io::Result<()> {
-    let counts = write_columns(bundle, out)?;
-    let scope = Scope::enter(Mode::Lengths { xyz: 0, xy: 0 });
-    serde_json::to_writer(&mut *out, bundle)?;
-    check_lengths(scope, counts)
+    let (envelope, xy) = encode_envelope_and_xy(bundle)?;
+    let arena =
+        PlanArena::from_layers(&bundle.plan.layers).map_err(|e| io::Error::other(e.to_string()))?;
+    let mut arena_bytes = Vec::new();
+    arena.encode(&mut arena_bytes)?;
+    write_v2_stream(&envelope, &arena_bytes, &xy, out)
 }
 
-fn check_lengths(scope: Scope, counts: (u64, u64)) -> io::Result<()> {
-    let Mode::Lengths { xyz, xy } = scope.exit() else {
-        unreachable!("length scope returns its counts");
+fn encode_envelope_and_xy(bundle: &ManufacturingBundle) -> io::Result<(Vec<u8>, Vec<[f64; 2]>)> {
+    let scope = Scope::enter(Mode::EncodeV2(Vec::new()));
+    let mut envelope = Vec::new();
+    serde_json::to_writer(&mut envelope, bundle)?;
+    let Mode::EncodeV2(xy) = scope.exit() else {
+        unreachable!("encode scope returns xy columns");
     };
-    if (xyz, xy) != counts {
-        return Err(io::Error::other(
-            "bundle serialization is not deterministic",
-        ));
-    }
-    Ok(())
+    Ok((envelope, xy))
 }
 
-/// Write the header and columns; returns the xyz and xy counts.
-fn write_columns(bundle: &ManufacturingBundle, out: &mut impl Write) -> io::Result<(u64, u64)> {
-    let scope = Scope::enter(Mode::Collect(Columns::default()));
-    serde_json::to_writer(io::sink(), bundle)?;
-    let Mode::Collect(columns) = scope.exit() else {
-        unreachable!("collect scope returns its columns");
-    };
-    let counts = (columns.xyz.len() as u64, columns.xy.len() as u64);
+fn write_v2_stream(
+    envelope: &[u8],
+    arena_bytes: &[u8],
+    xy: &[[f64; 2]],
+    out: &mut impl Write,
+) -> io::Result<()> {
     out.write_all(MAGIC)?;
     out.write_all(&REVISION.to_le_bytes())?;
-    out.write_all(&counts.0.to_le_bytes())?;
-    out.write_all(&counts.1.to_le_bytes())?;
+    out.write_all(&(envelope.len() as u64).to_le_bytes())?;
+    out.write_all(&(arena_bytes.len() as u64).to_le_bytes())?;
+    out.write_all(&(xy.len() as u64).to_le_bytes())?;
+    out.write_all(envelope)?;
+    out.write_all(arena_bytes)?;
     let mut buffer = Vec::with_capacity(64 * 1024);
-    let mut column = |values: &mut dyn Iterator<Item = f64>| -> io::Result<()> {
-        for value in values {
-            buffer.extend_from_slice(&value.to_le_bytes());
+    for axis in 0..2 {
+        for point in xy {
+            buffer.extend_from_slice(&point[axis].to_le_bytes());
             if buffer.len() == buffer.capacity() {
                 out.write_all(&buffer)?;
                 buffer.clear();
@@ -243,32 +213,49 @@ fn write_columns(bundle: &ManufacturingBundle, out: &mut impl Write) -> io::Resu
         }
         out.write_all(&buffer)?;
         buffer.clear();
-        Ok(())
-    };
-    for axis in 0..3 {
-        column(&mut columns.xyz.iter().map(|point| point[axis]))?;
     }
-    for axis in 0..2 {
-        column(&mut columns.xy.iter().map(|point| point[axis]))?;
-    }
-    Ok(counts)
+    Ok(())
 }
 
-/// A stored bundle split into its header and columns and its envelope as a
-/// JSON value, so tests can edit the envelope; concatenate the prefix and
-/// the edited value's compact JSON to store it again.
+/// Test helper: re-encode a stored `SPMB v2` bundle after mutating its JSON envelope.
 #[cfg(test)]
-pub(super) fn packed_value(bundle: &ManufacturingBundle) -> (Vec<u8>, serde_json::Value) {
-    let mut prefix = Vec::new();
-    let counts = write_columns(bundle, &mut prefix).unwrap();
-    let scope = Scope::enter(Mode::Lengths { xyz: 0, xy: 0 });
-    let value = serde_json::to_value(bundle).unwrap();
-    check_lengths(scope, counts).unwrap();
-    (prefix, value)
+pub(super) fn repack_v2_with_envelope(
+    bundle: &ManufacturingBundle,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> (Vec<u8>, serde_json::Value) {
+    let (envelope_bytes, xy) = encode_envelope_and_xy(bundle).unwrap();
+    let mut value: serde_json::Value = serde_json::from_slice(&envelope_bytes).unwrap();
+    edit(&mut value);
+    let edited_envelope = serde_json::to_vec(&value).unwrap();
+    let arena = PlanArena::from_layers(&bundle.plan.layers).unwrap();
+    let mut arena_bytes = Vec::new();
+    arena.encode(&mut arena_bytes).unwrap();
+    let mut out = Vec::new();
+    write_v2_stream(&edited_envelope, &arena_bytes, &xy, &mut out).unwrap();
+    (out, value)
 }
 
-/// The column counts from a stored bundle's header.
-fn read_header(reader: &mut impl Read, len: u64) -> Result<(usize, usize), ManufacturingError> {
+/// Test helper: split a stored `SPMB v2` bundle into `(envelope_json_bytes, arena_bytes, xy)`.
+#[cfg(test)]
+pub(super) fn split_v2(bundle: &ManufacturingBundle) -> (Vec<u8>, Vec<u8>, Vec<[f64; 2]>) {
+    let (envelope, xy) = encode_envelope_and_xy(bundle).unwrap();
+    let arena = PlanArena::from_layers(&bundle.plan.layers).unwrap();
+    let mut arena_bytes = Vec::new();
+    arena.encode(&mut arena_bytes).unwrap();
+    (envelope, arena_bytes, xy)
+}
+
+#[cfg(test)]
+pub(super) fn assemble_v2(envelope: &[u8], arena_bytes: &[u8], xy: &[[f64; 2]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_v2_stream(envelope, arena_bytes, xy, &mut out).unwrap();
+    out
+}
+
+pub(super) fn read_header(
+    reader: &mut impl Read,
+    len: u64,
+) -> Result<HeaderV2, ManufacturingError> {
     let mut header = [0u8; HEADER_BYTES as usize];
     reader
         .read_exact(&mut header)
@@ -278,19 +265,30 @@ fn read_header(reader: &mut impl Read, len: u64) -> Result<(usize, usize), Manuf
             "manufacturing bundle is not in the stored encoding; recompile the plan",
         ));
     }
-    let word = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap());
-    if u32::from_le_bytes(header[4..8].try_into().unwrap()) != REVISION {
+    let rev = u32::from_le_bytes(header[4..8].try_into().unwrap());
+    if rev != REVISION {
         return Err(invalid("unsupported manufacturing bundle revision"));
     }
-    let (xyz, xy) = (word(8), word(16));
-    let column_bytes = xyz
-        .checked_mul(24)
-        .zip(xy.checked_mul(16))
-        .and_then(|(a, b)| a.checked_add(b))
-        .and_then(|bytes| bytes.checked_add(HEADER_BYTES));
-    match column_bytes {
-        Some(bytes) if bytes < len => Ok((xyz as usize, xy as usize)),
-        _ => Err(resource("bundle coordinate columns exceed the bundle")),
+    let word = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap());
+    let envelope_len = word(8);
+    let arena_len = word(16);
+    let xy_count = word(24);
+    let xy_bytes = xy_count
+        .checked_mul(16)
+        .ok_or_else(|| resource("bundle coordinate columns exceed the bundle"))?;
+    let total = HEADER_BYTES
+        .checked_add(envelope_len)
+        .and_then(|n| n.checked_add(arena_len))
+        .and_then(|n| n.checked_add(xy_bytes));
+    match total {
+        Some(bytes) if bytes == len && envelope_len > 0 && arena_len > 0 => Ok(HeaderV2 {
+            envelope_len,
+            arena_len,
+            xy_count,
+        }),
+        None => Err(resource("bundle sections exceed the bundle")),
+        Some(bytes) if bytes > len => Err(resource("bundle sections exceed the bundle")),
+        Some(_) => Err(corrupt("bundle section lengths do not match bundle size")),
     }
 }
 
@@ -319,42 +317,79 @@ fn read_column(reader: &mut impl Read, count: usize) -> Result<Vec<f64>, Manufac
     Ok(values)
 }
 
-/// Skip a stored bundle's header and columns, leaving `reader` at its JSON.
-pub(super) fn skip_columns(reader: &mut impl Read, len: u64) -> Result<(), ManufacturingError> {
-    let (xyz, xy) = read_header(reader, len)?;
-    let bytes = xyz as u64 * 24 + xy as u64 * 16;
-    let skipped = io::copy(&mut reader.take(bytes), &mut io::sink())
-        .map_err(|_| corrupt("bundle coordinate columns are truncated"))?;
-    if skipped != bytes {
-        return Err(corrupt("bundle coordinate columns are truncated"));
-    }
-    Ok(())
-}
-
-/// Read a stored bundle's columns, then run `parse` over its JSON with the
-/// columns in scope. A successful parse must consume every column value.
-pub(super) fn with_columns<R: Read, T, E>(
+/// Position `reader` at the start of the `SPMB v2` JSON envelope and return its exact byte length.
+pub(super) fn envelope_reader<R: Read>(
     mut reader: R,
     len: u64,
-    parse: impl FnOnce(R) -> Result<T, E>,
-) -> Result<Result<T, E>, ManufacturingError> {
-    let (xyz, xy) = read_header(&mut reader, len)?;
-    let mut column = || read_column(&mut reader, xyz);
-    let xyz_columns = [column()?, column()?, column()?];
-    let mut column = || read_column(&mut reader, xy);
-    let xy_columns = [column()?, column()?];
-    let scope = Scope::enter(Mode::Take(Source {
-        xyz: xyz_columns,
+) -> Result<io::Take<R>, ManufacturingError> {
+    let header = read_header(&mut reader, len)?;
+    Ok(reader.take(header.envelope_len))
+}
+
+/// Decode a complete `SPMB v2` bundle: read header, envelope JSON, binary `PlanArena`,
+/// and `xy` columns, then parse the envelope and hydrate `plan.layers[i].paths` from
+/// `PlanArena` without parsing any path JSON.
+pub(super) fn decode_v2<R: Read>(
+    mut reader: R,
+    len: u64,
+) -> Result<Result<ManufacturingBundle, (serde_json::Error, Vec<u8>)>, ManufacturingError> {
+    let header = read_header(&mut reader, len)?;
+    let envelope_len = usize::try_from(header.envelope_len)
+        .ok()
+        .filter(|&n| n <= MAX_MANUFACTURING_BUNDLE_BYTES as usize)
+        .ok_or_else(|| resource("bundle envelope exceeds byte limit"))?;
+    let mut envelope = Vec::new();
+    envelope
+        .try_reserve_exact(envelope_len)
+        .map_err(|_| resource("bundle envelope allocation refused"))?;
+    envelope.resize(envelope_len, 0);
+    reader
+        .read_exact(&mut envelope)
+        .map_err(|_| corrupt("bundle envelope is truncated"))?;
+
+    let arena_max = usize::try_from(header.arena_len)
+        .ok()
+        .filter(|&n| n <= MAX_MANUFACTURING_BUNDLE_BYTES as usize)
+        .ok_or_else(|| resource("bundle plan arena exceeds byte limit"))?;
+    let mut arena_reader = (&mut reader).take(header.arena_len);
+    let arena = PlanArena::decode(&mut arena_reader, arena_max)?;
+    if arena_reader.limit() != 0 {
+        return Err(corrupt("bundle plan arena has trailing bytes"));
+    }
+
+    let xy_count =
+        usize::try_from(header.xy_count).map_err(|_| resource("bundle xy count exceeds usize"))?;
+    let xy_columns = [
+        read_column(&mut reader, xy_count)?,
+        read_column(&mut reader, xy_count)?,
+    ];
+
+    let scope = Scope::enter(Mode::TakeXy(XySource {
         xy: xy_columns,
-        next_xyz: 0,
         next_xy: 0,
     }));
-    let parsed = parse(reader);
-    let Mode::Take(source) = scope.exit() else {
-        unreachable!("take scope returns its source");
+    let parsed: Result<ManufacturingBundle, serde_json::Error> = {
+        let mut json = serde_json::Deserializer::from_slice(&envelope);
+        match serde::Deserialize::deserialize(&mut json) {
+            Ok(bundle) => match json.end() {
+                Ok(()) => Ok(bundle),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        }
     };
-    if parsed.is_ok() && (source.next_xyz != xyz || source.next_xy != xy) {
-        return Err(corrupt("bundle coordinate columns are not fully used"));
+    let Mode::TakeXy(source) = scope.exit() else {
+        unreachable!("take scope returns its xy source");
+    };
+    match parsed {
+        Ok(mut bundle) => {
+            if source.next_xy != xy_count {
+                return Err(corrupt("bundle coordinate columns are not fully used"));
+            }
+            arena.hydrate_layers(&mut bundle.plan.layers)?;
+            bundle.plan.arena = CachedPlanArena::some(Arc::new(arena));
+            Ok(Ok(bundle))
+        }
+        Err(err) => Ok(Err((err, envelope))),
     }
-    Ok(parsed)
 }

@@ -3802,6 +3802,36 @@ pub(crate) fn object_volumes(
     Ok(())
 }
 
+/// Recompute both model and support nominal deposition volumes from the
+/// canonical `1 nm` paths so compile-time and saved-return verification agree
+/// bit-for-bit.
+pub(crate) fn refresh_all_volumes(
+    layers: &mut [PrintLayer],
+    intent: &ManufacturingIntent,
+) -> Result<(), ManufacturingError> {
+    for layer in layers {
+        let mut model_vol = 0.0;
+        let mut support_vol = 0.0;
+        for path in &layer.paths {
+            let process = intent.process_for_path(path)?;
+            let vol = region::nominal_volume_with_process(
+                path,
+                layer.index,
+                process.flow_multiplier,
+                process.policy,
+            )?;
+            if path.kind.is_model() {
+                model_vol += vol;
+            } else if path.kind.is_support() {
+                support_vol += vol;
+            }
+        }
+        layer.region_coverage.nominal_deposition_volume_mm3 = model_vol;
+        layer.region_coverage.support_nominal_deposition_volume_mm3 = support_vol;
+    }
+    Ok(())
+}
+
 fn charge_boolean(
     a: &MultiPolygon<f64>,
     b: &MultiPolygon<f64>,

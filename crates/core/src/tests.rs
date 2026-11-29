@@ -625,6 +625,7 @@ pub(crate) fn manufacturing_bundle(project: &Project) -> ManufacturingBundle {
             sparse_bands: vec![],
             adhesion: Default::default(),
             resolved_seam_avoid_zones: Vec::new(),
+            arena: spiling_contracts::manufacturing::CachedPlanArena::none(),
             native_geometry: NativeGeometryCoverageSummary {
                 requested_shape_error_mm: 0.01,
                 achieved_shape_error_mm: 0.0,

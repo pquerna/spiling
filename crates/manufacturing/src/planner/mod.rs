@@ -184,6 +184,14 @@ pub(crate) fn plan<'a>(
     }
     let emission = realized.estimate;
     timing.mark("realization");
+    // Canonicalize finalized paths and layer heights onto the 1 nm PlanArena
+    // lattice and refresh nominal volumes so in-memory compilation and SPMB v2
+    // saved-return verification see bit-identical geometry.
+    let arena = PlanArena::from_layers(&plan.layers)?;
+    arena.sync_layers(&mut plan.layers)?;
+    plan.arena = CachedPlanArena::some(Arc::new(arena));
+    let exec_intent = plan.execution_intent(input.intent)?;
+    support::refresh_all_volumes(&mut plan.layers, exec_intent.as_ref())?;
     if let Some(withdrawal) = withdrawal {
         withdrawal.certify_realized(
             &plan.layers,
@@ -2725,6 +2733,7 @@ fn admit_schedule<'model>(
             sparse_bands: Vec::new(),
             adhesion,
             resolved_seam_avoid_zones: resolved_face_rules.seam_avoid_zones,
+            arena: CachedPlanArena::none(),
             process_resolution: process_captures
                 .iter()
                 .flat_map(|capture| {

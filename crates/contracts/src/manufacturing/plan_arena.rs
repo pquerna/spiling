@@ -19,15 +19,39 @@
 //!   alignment, enum tags, CSR monotonicity, and origin arithmetic without panic.
 
 use super::{
-    ArcRun, ConnectorRun, DepositionKind, DepositionOwner, ManufacturingError,
-    ManufacturingErrorCode, MaterialConstructionRole, MaterialDomainRef, OverhangRun,
-    ProcessSkinKind, invalid, resource,
+    ArcRun, ConnectorRun, DepositionKind, DepositionOwner, DepositionPath, MAX_PLAN_COUNT,
+    ManufacturingError, ManufacturingErrorCode, MaterialConstructionRole, MaterialDomainRef,
+    OverhangRun, PrintLayer, ProcessSkinKind, WidthProfile, invalid, resource,
 };
-use crate::units::{DispNm, HeightId, LocalNm, MAX_NM, Nm, WidthNm};
+use crate::units::{DispNm, HeightId, LocalNm, MAX_NM, Nm, UnitsError, WidthNm};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::ops::Range;
+use std::sync::Arc;
+
+/// Derived columnar [`PlanArena`] cache attached to a [`super::NormalizedPrintPlan`].
+/// Ignored during JSON serialization and semantic `PartialEq` comparison.
+#[derive(Debug, Clone, Default)]
+pub struct CachedPlanArena(pub Option<Arc<PlanArena>>);
+
+impl PartialEq for CachedPlanArena {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl CachedPlanArena {
+    pub fn none() -> Self {
+        Self(None)
+    }
+    pub fn some(arena: Arc<PlanArena>) -> Self {
+        Self(Some(arena))
+    }
+    pub fn as_deref(&self) -> Option<&PlanArena> {
+        self.0.as_deref()
+    }
+}
 
 /// Standalone binary magic for a `PlanArena` section inside `SPMB v2`.
 pub const PLAN_ARENA_MAGIC: &[u8; 4] = b"SPLA";
@@ -699,6 +723,269 @@ impl PlanArena {
         };
         arena.validate()?;
         Ok(arena)
+    }
+
+    /// Pack a slice of [`PrintLayer`]s into a layer-aligned `1 nm` [`PlanArena`].
+    pub fn from_layers(layers: &[PrintLayer]) -> Result<Self, ManufacturingError> {
+        struct ConvertedPath {
+            pts: Vec<[Nm; 3]>,
+            nominal_width: WidthNm,
+            per_edge_widths: Option<Vec<WidthNm>>,
+            physical_z: [Nm; 2],
+        }
+        let mut builder = PlanArenaBuilder::default();
+        let mut pts_buf: Vec<[Nm; 3]> = Vec::new();
+        let mut widths_buf: Vec<WidthNm> = Vec::new();
+        for layer in layers {
+            let z_nm = Nm::from_mm(layer.z_mm).map_err(UnitsError::into_manufacturing_error)?;
+            let lower_z_nm =
+                Nm::from_mm(layer.lower_z_mm).map_err(UnitsError::into_manufacturing_error)?;
+            let height_nm = z_nm
+                .checked_sub(lower_z_nm)
+                .ok_or_else(|| invalid("layer height overflow"))?;
+            let section_z_nm =
+                Nm::from_mm(layer.section_z_mm).map_err(UnitsError::into_manufacturing_error)?;
+            let height = HeightEntry {
+                z_nm,
+                lower_z_nm,
+                height_nm,
+                section_z_nm,
+            };
+            // Convert every path's points and widths into Nm / WidthNm.
+            let mut layer_inputs_storage: Vec<ConvertedPath> =
+                Vec::with_capacity(layer.paths.len());
+            for path in &layer.paths {
+                pts_buf.clear();
+                pts_buf.reserve(path.points_mm.len());
+                for &[x, y, z] in &path.points_mm {
+                    pts_buf.push([
+                        Nm::from_mm(x).map_err(UnitsError::into_manufacturing_error)?,
+                        Nm::from_mm(y).map_err(UnitsError::into_manufacturing_error)?,
+                        Nm::from_mm(z).map_err(UnitsError::into_manufacturing_error)?,
+                    ]);
+                }
+                let (nominal_width_nm, per_edge) = match &path.width {
+                    WidthProfile::Constant { width_mm } => (
+                        WidthNm::from_mm(*width_mm)
+                            .map_err(UnitsError::into_manufacturing_error)?,
+                        None,
+                    ),
+                    WidthProfile::PerEdge { widths_mm } => {
+                        widths_buf.clear();
+                        widths_buf.reserve(widths_mm.len());
+                        for &w in widths_mm {
+                            widths_buf.push(
+                                WidthNm::from_mm(w)
+                                    .map_err(UnitsError::into_manufacturing_error)?,
+                            );
+                        }
+                        (WidthNm::ZERO, Some(widths_buf.clone()))
+                    }
+                };
+                let physical_z_nm = [
+                    Nm::from_mm(path.physical_z_mm[0])
+                        .map_err(UnitsError::into_manufacturing_error)?,
+                    Nm::from_mm(path.physical_z_mm[1])
+                        .map_err(UnitsError::into_manufacturing_error)?,
+                ];
+                layer_inputs_storage.push(ConvertedPath {
+                    pts: pts_buf.clone(),
+                    nominal_width: nominal_width_nm,
+                    per_edge_widths: per_edge,
+                    physical_z: physical_z_nm,
+                });
+            }
+            let inputs: Vec<ArenaPathInput<'_>> = layer
+                .paths
+                .iter()
+                .zip(&layer_inputs_storage)
+                .map(|(path, conv)| ArenaPathInput {
+                    points_nm: conv.pts.as_slice(),
+                    nominal_width_nm: conv.nominal_width,
+                    per_edge_widths_nm: conv.per_edge_widths.as_deref(),
+                    physical_z_nm: conv.physical_z,
+                    kind: path.kind,
+                    owner: path.owner,
+                    material_domain: path.material_domain,
+                    exposed: path.exposed,
+                    arcs: &path.arcs,
+                    connectors: &path.connectors,
+                    overhangs: &path.overhangs,
+                })
+                .collect();
+            builder.push_layer(layer.index, layer.hatch_course, height, &inputs)?;
+        }
+        builder.finish()
+    }
+
+    /// Hydrate `PrintLayer::paths` and layer heights directly from this validated
+    /// binary `PlanArena` without parsing any path JSON (used by `SPMB v2` decode).
+    pub fn hydrate_layers(&self, layers: &mut [PrintLayer]) -> Result<(), ManufacturingError> {
+        self.apply_to_layers(layers, true)
+    }
+
+    /// Synchronize existing `PrintLayer`s onto this `PlanArena`'s exact `1 nm` lattice
+    /// so in-memory plans match `SPMB v2` storage bit-for-bit.
+    pub fn sync_layers(&self, layers: &mut [PrintLayer]) -> Result<(), ManufacturingError> {
+        self.apply_to_layers(layers, false)
+    }
+
+    fn apply_to_layers(
+        &self,
+        layers: &mut [PrintLayer],
+        require_empty_paths: bool,
+    ) -> Result<(), ManufacturingError> {
+        if layers.len() != self.layers.len() {
+            return Err(corrupt(
+                "plan arena layer count disagrees with bundle envelope",
+            ));
+        }
+        let mut total_segments: usize = 0;
+        for (layer_idx, layer) in layers.iter_mut().enumerate() {
+            let row = &self.layers[layer_idx];
+            if row.index != layer.index || row.hatch_course != layer.hatch_course {
+                return Err(corrupt(
+                    "plan arena layer index/course disagrees with bundle envelope",
+                ));
+            }
+            if require_empty_paths && !layer.paths.is_empty() {
+                return Err(corrupt(
+                    "SPMB v2 envelope cannot carry inline DepositionPath arrays",
+                ));
+            }
+            let old_z = layer.z_mm;
+            let old_lower_z = layer.lower_z_mm;
+            let height = self.heights[row.height_id.0 as usize];
+            layer.z_mm = height.z_nm.to_mm();
+            layer.lower_z_mm = height.lower_z_nm.to_mm();
+            layer.height_mm = height.height_nm.to_mm();
+            layer.section_z_mm = height.section_z_nm.to_mm();
+            if !require_empty_paths {
+                let snap_nm = |v: f64| -> Result<f64, ManufacturingError> {
+                    Nm::from_mm(v)
+                        .map(Nm::to_mm)
+                        .map_err(UnitsError::into_manufacturing_error)
+                };
+                for domain in &mut layer.skin_command_fits {
+                    for fit in &mut domain.fits {
+                        for pt in fit.required_mm.iter_mut().chain(&mut fit.fitted_mm) {
+                            if pt[2] == old_z {
+                                pt[2] = layer.z_mm;
+                            }
+                        }
+                    }
+                }
+                for plate in &mut layer.region_coverage.process_diaphragms {
+                    if plate.physical_z_mm[0] == old_lower_z {
+                        plate.physical_z_mm[0] = layer.lower_z_mm;
+                    }
+                    if plate.physical_z_mm[1] == old_z {
+                        plate.physical_z_mm[1] = layer.z_mm;
+                    }
+                }
+                for iface in &mut layer.region_coverage.process_interfaces {
+                    iface.coordinate_mm = snap_nm(iface.coordinate_mm)?;
+                    for seg in &mut iface.centerlines_mm {
+                        for pt in seg {
+                            pt[0] = snap_nm(pt[0])?;
+                            pt[1] = snap_nm(pt[1])?;
+                        }
+                    }
+                    for pair in &mut iface.endpoint_bonds {
+                        for bond in pair {
+                            match bond {
+                                super::ProcessEndpointBond::Wall { wall_segment_mm } => {
+                                    for pt in wall_segment_mm {
+                                        pt[0] = snap_nm(pt[0])?;
+                                        pt[1] = snap_nm(pt[1])?;
+                                    }
+                                }
+                                super::ProcessEndpointBond::Skin {
+                                    skin_segment_mm,
+                                    wall_segment_mm,
+                                    ..
+                                } => {
+                                    for pt in skin_segment_mm.iter_mut().chain(wall_segment_mm) {
+                                        pt[0] = snap_nm(pt[0])?;
+                                        pt[1] = snap_nm(pt[1])?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let path_rows = self.layer_paths(layer_idx);
+            let mut hydrated = Vec::new();
+            hydrated
+                .try_reserve_exact(path_rows.len())
+                .map_err(|_| resource("plan arena layer path allocation refused"))?;
+            let layer_z_mm = layer.z_mm;
+
+            for prow in path_rows {
+                let pt_count = prow.point_count as usize;
+                total_segments = total_segments
+                    .checked_add(pt_count - 1)
+                    .filter(|&s| s <= MAX_PLAN_COUNT)
+                    .ok_or_else(|| resource("deposition segment limit exceeded"))?;
+
+                let page = &self.pages[prow.page_idx as usize];
+                let pt_start = prow.point_start as usize;
+                let mut points_mm = Vec::new();
+                points_mm
+                    .try_reserve_exact(pt_count)
+                    .map_err(|_| resource("plan arena point allocation refused"))?;
+                if prow.has_per_point_z() {
+                    let z_start = prow.z_start as usize;
+                    for i in 0..pt_count {
+                        let [x, y] = page.xy_nm(pt_start + i);
+                        let z = page.z_nm[z_start + i];
+                        points_mm.push([x.to_mm(), y.to_mm(), z.to_mm()]);
+                    }
+                } else {
+                    for i in 0..pt_count {
+                        let [x, y] = page.xy_nm(pt_start + i);
+                        points_mm.push([x.to_mm(), y.to_mm(), layer_z_mm]);
+                    }
+                }
+
+                let width = if prow.has_per_edge_width() {
+                    let w_start = prow.width_start as usize;
+                    let w_count = pt_count - 1;
+                    let mut widths_mm = Vec::new();
+                    widths_mm
+                        .try_reserve_exact(w_count)
+                        .map_err(|_| resource("plan arena width allocation refused"))?;
+                    for &w in &page.width_nm[w_start..w_start + w_count] {
+                        widths_mm.push(w.to_mm());
+                    }
+                    WidthProfile::PerEdge { widths_mm }
+                } else {
+                    WidthProfile::Constant {
+                        width_mm: prow.nominal_width_nm.to_mm(),
+                    }
+                };
+
+                hydrated.push(DepositionPath {
+                    material_domain: prow.material_domain,
+                    kind: prow.kind,
+                    owner: prow.owner,
+                    width,
+                    physical_z_mm: [
+                        prow.physical_z_lower_nm.to_mm(),
+                        prow.physical_z_upper_nm.to_mm(),
+                    ],
+                    points_mm,
+                    arcs: self.path_arcs(prow).to_vec(),
+                    exposed: prow.is_exposed(),
+                    connectors: self.path_connectors(prow).to_vec(),
+                    overhangs: self.path_overhangs(prow).to_vec(),
+                });
+            }
+            layer.paths = hydrated;
+        }
+        Ok(())
     }
 }
 
