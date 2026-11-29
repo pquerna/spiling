@@ -92,7 +92,13 @@ fn remaining_geometry_units(
 // envelope. Actual physical Z remains on each materialized layer and skin key.
 type WallCacheKey = (usize, Option<usize>, [u64; 4], Option<usize>);
 
-fn effective_wall_perimeters(intent: &ManufacturingIntent, index: u32, layer_count: usize) -> u32 {
+fn effective_wall_perimeters(
+    intent: &ManufacturingIntent,
+    index: u32,
+    layer_count: usize,
+    elevation: &LayerElevation,
+    reinforce_z_bands: &[([f64; 2], u32)],
+) -> u32 {
     if intent.recipe.top_surface.one_wall_top
         && !matches!(intent.printer.workflow, JobWorkflow::FixedDualMarlin { .. })
         && intent.recipe.perimeter_count > 1
@@ -101,14 +107,10 @@ fn effective_wall_perimeters(intent: &ManufacturingIntent, index: u32, layer_cou
     {
         1
     } else {
-        let extra = intent
-            .recipe
-            .face_rules
+        let extra = reinforce_z_bands
             .iter()
-            .filter_map(|rule| match rule.kind {
-                FaceRuleKind::Reinforce { extra_perimeters } => Some(extra_perimeters),
-                _ => None,
-            })
+            .filter(|(z, _)| elevation.z >= z[0] - 0.05 && elevation.lower_z <= z[1] + 0.05)
+            .map(|(_, extra)| *extra)
             .max()
             .unwrap_or(0);
         intent.recipe.perimeter_count.saturating_add(extra)
@@ -978,6 +980,7 @@ fn admit_schedule<'model>(
     )?;
     compensation::apply(
         &mut sections,
+        schedule,
         compensated_prefix_len,
         input.intent,
         &resolved_face_rules.bore_fits,
@@ -1090,6 +1093,7 @@ fn admit_schedule<'model>(
             &native_surfaces,
             &construction,
             &material_twin,
+            &resolved_face_rules.reinforce_z_bands,
             retained_points,
             wall_memo,
             neighborhoods.work_mut(),
@@ -1271,8 +1275,13 @@ fn admit_schedule<'model>(
                     && domain.physical_z_mm[0] <= elevation.lower_z
                     && z <= domain.physical_z_mm[1]
             });
-            let effective_perimeters =
-                effective_wall_perimeters(input.intent, index, count as usize);
+            let effective_perimeters = effective_wall_perimeters(
+                input.intent,
+                index,
+                count as usize,
+                elevation,
+                &resolved_face_rules.reinforce_z_bands,
+            );
             let next_key = (
                 current,
                 below,
@@ -1717,8 +1726,13 @@ fn admit_schedule<'model>(
                         let layout = match remembered {
                             Some(plan) => plan,
                             None => {
-                                let eff_perims =
-                                    effective_wall_perimeters(input.intent, index, count as usize);
+                                let eff_perims = effective_wall_perimeters(
+                                    input.intent,
+                                    index,
+                                    count as usize,
+                                    elevation,
+                                    &resolved_face_rules.reinforce_z_bands,
+                                );
                                 let mut layer_recipe;
                                 let wall_recipe = if eff_perims == recipe.perimeter_count {
                                     recipe
@@ -2642,18 +2656,25 @@ fn admit_schedule<'model>(
             &mut layers,
             &sections,
             input.intent,
-            &resolved_face_rules.iron_top_z_mm,
+            &resolved_face_rules.iron_top_boxes,
             cancel,
         )?;
-        if !resolved_face_rules.support_free_underside_z_mm.is_empty() {
-            for &underside_z in &resolved_face_rules.support_free_underside_z_mm {
+        if !resolved_face_rules.support_free_boxes.is_empty() {
+            let pad = recipe.bead_width_mm;
+            for b in &resolved_face_rules.support_free_boxes {
+                let underside_z = b.min[2];
                 let conflict = layers.iter().any(|layer| {
-                    layer.z_mm <= underside_z + 0.05
+                    layer.z_mm <= b.max[2] + 0.05
                         && layer.z_mm >= underside_z - 2.0 * recipe.layer_height_mm - 0.5
-                        && layer
-                            .paths
-                            .iter()
-                            .any(|p| p.kind == DepositionKind::SupportInterface)
+                        && layer.paths.iter().any(|p| {
+                            p.kind == DepositionKind::SupportInterface
+                                && p.points_mm.iter().any(|pt| {
+                                    pt[0] >= b.min[0] - pad
+                                        && pt[0] <= b.max[0] + pad
+                                        && pt[1] >= b.min[1] - pad
+                                        && pt[1] <= b.max[1] + pad
+                                })
+                        })
                 });
                 if conflict {
                     return Err(error(
@@ -2701,7 +2722,7 @@ fn admit_schedule<'model>(
             schema_version: MANUFACTURING_SCHEMA_VERSION,
             sparse_bands: Vec::new(),
             adhesion,
-            resolved_seam_avoid_xy: resolved_face_rules.seam_avoid_xy,
+            resolved_seam_avoid_zones: resolved_face_rules.seam_avoid_zones,
             process_resolution: process_captures
                 .iter()
                 .flat_map(|capture| {
@@ -3985,6 +4006,7 @@ fn prefill_walls(
     native_surfaces: &[NativeSurfaceSpan],
     construction: &color::Construction,
     material_twin: &[usize],
+    reinforce_z_bands: &[([f64; 2], u32)],
     retained_points: usize,
     wall_memo: &mut WallMemo,
     work: &mut usize,
@@ -4015,7 +4037,13 @@ fn prefill_walls(
         }
         let actual_height = elevation.z - elevation.lower_z;
         let envelope = walls::width_envelope(&limits, actual_height)?;
-        let eff_perims = effective_wall_perimeters(input.intent, index, schedule.len());
+        let eff_perims = effective_wall_perimeters(
+            input.intent,
+            index,
+            schedule.len(),
+            elevation,
+            reinforce_z_bands,
+        );
         let key = [
             envelope[0].to_bits(),
             envelope[1].to_bits(),

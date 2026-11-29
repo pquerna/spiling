@@ -117,6 +117,94 @@ pub(super) fn deserialize_face_rules<'de, D: serde::Deserializer<'de>>(
     bounded_vec::<D, SemanticFaceRule, MAX_SEMANTIC_FACE_RULES>(d)
 }
 
+/// World-space bounding box and outward XY normal of a `CosmeticNoSeam` face,
+/// recorded on `NormalizedPrintPlan` so both `schedule.rs` and the independent
+/// verifier evaluate per-loop seam avoidance identically without `SourceDefinition`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SeamAvoidZone {
+    pub bounds_xy_mm: [[f64; 2]; 2],
+    pub z_mm: [f64; 2],
+    pub avoid_normal_xy: [f64; 2],
+}
+
+pub(super) fn deserialize_seam_avoid_zones<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<SeamAvoidZone>, D::Error> {
+    bounded_vec::<D, SeamAvoidZone, MAX_SEMANTIC_FACE_RULES>(d)
+}
+
+/// Pure deterministic seam-direction resolver for one closed exposed outer-wall
+/// loop against `plan.resolved_seam_avoid_zones`. Shared identically by
+/// `realization/schedule.rs` and `verifier/expected.rs`.
+///
+/// - Only zones overlapping both the layer's Z band and the loop's XY bounding
+///   box contribute (so distinct occurrences on a multi-part plate keep
+///   independent cosmetic faces).
+/// - If opposite cosmetic faces (`+X` and `-X`) cancel in the normal sum, falls
+///   back to a deterministic perpendicular unit vector so seams avoid BOTH faces.
+pub fn resolve_loop_seam_avoid_xy(
+    zones: &[SeamAvoidZone],
+    layer_lower_z_mm: f64,
+    layer_z_mm: f64,
+    points_mm: &[[f64; 3]],
+) -> Option<[f64; 2]> {
+    if zones.is_empty() || points_mm.is_empty() {
+        return None;
+    }
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for p in points_mm {
+        min_x = min_x.min(p[0]);
+        min_y = min_y.min(p[1]);
+        max_x = max_x.max(p[0]);
+        max_y = max_y.max(p[1]);
+    }
+    let pad = 1.0_f64;
+    let mut sum = [0.0_f64; 2];
+    let mut first_normal: Option<[f64; 2]> = None;
+    for zone in zones {
+        if layer_z_mm < zone.z_mm[0] - 0.05 || layer_lower_z_mm > zone.z_mm[1] + 0.05 {
+            continue;
+        }
+        if max_x < zone.bounds_xy_mm[0][0] - pad
+            || min_x > zone.bounds_xy_mm[1][0] + pad
+            || max_y < zone.bounds_xy_mm[0][1] - pad
+            || min_y > zone.bounds_xy_mm[1][1] + pad
+        {
+            continue;
+        }
+        let n = zone.avoid_normal_xy;
+        let len = n[0].hypot(n[1]);
+        if len > 1e-6 {
+            let u = [n[0] / len, n[1] / len];
+            if first_normal.is_none() {
+                first_normal = Some(u);
+            }
+            sum[0] += u[0];
+            sum[1] += u[1];
+        }
+    }
+    let first = first_normal?;
+    let slen = sum[0].hypot(sum[1]);
+    if slen > 1e-3 {
+        Some([-sum[0] / slen, -sum[1] / slen])
+    } else {
+        // Opposite cosmetic faces cancelled (e.g. +X and -X): choose a
+        // deterministic perpendicular direction (preferring rear +Y).
+        let perp = [-first[1], first[0]];
+        if perp[1] < 0.0 {
+            Some([-perp[0], -perp[1]])
+        } else {
+            Some(perp)
+        }
+    }
+}
+
 pub fn validate_face_rules(rules: &[SemanticFaceRule]) -> Result<(), ManufacturingError> {
     if rules.len() > MAX_SEMANTIC_FACE_RULES {
         return Err(invalid(

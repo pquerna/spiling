@@ -23,6 +23,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct BoreFitTarget {
     pub center_xy_mm: [f64; 2],
+    pub z_mm: [f64; 2],
     pub radius_mm: f64,
     pub radial_delta_mm: f64,
 }
@@ -30,10 +31,10 @@ pub(super) struct BoreFitTarget {
 #[derive(Debug, Clone, Default)]
 pub(super) struct ResolvedFaceRules {
     pub bore_fits: Vec<BoreFitTarget>,
-    pub seam_avoid_xy: Option<[f64; 2]>,
-    pub iron_top_z_mm: Vec<f64>,
-    pub support_free_underside_z_mm: Vec<f64>,
-    pub extra_perimeters: u32,
+    pub seam_avoid_zones: Vec<SeamAvoidZone>,
+    pub iron_top_boxes: Vec<AabbMm>,
+    pub support_free_boxes: Vec<AabbMm>,
+    pub reinforce_z_bands: Vec<([f64; 2], u32)>,
 }
 
 fn rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
@@ -59,6 +60,23 @@ fn transform_point(pose: RigidPoseMm, p: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+fn world_aabb(pose: RigidPoseMm, local: AabbMm) -> AabbMm {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for ix in [local.min[0], local.max[0]] {
+        for iy in [local.min[1], local.max[1]] {
+            for iz in [local.min[2], local.max[2]] {
+                let p = transform_point(pose, [ix, iy, iz]);
+                for axis in 0..3 {
+                    min[axis] = min[axis].min(p[axis]);
+                    max[axis] = max[axis].max(p[axis]);
+                }
+            }
+        }
+    }
+    AabbMm { min, max }
+}
+
 fn outward_normal(face: &FaceInfo, normal: [f64; 3]) -> [f64; 3] {
     if face.orientation {
         normal
@@ -76,7 +94,6 @@ pub(super) fn resolve(
         return Ok(ResolvedFaceRules::default());
     }
     let mut out = ResolvedFaceRules::default();
-    let mut cosmetic_sum_xy = [0.0_f64; 2];
 
     for rule in rules {
         rule.validate()?;
@@ -111,6 +128,17 @@ pub(super) fn resolve(
                     ),
                 )
             })?;
+        let local_bounds = def.face_bounds_mm(&rule.face_id).map_err(|err| {
+            error(
+                ManufacturingErrorCode::InvalidSpecification,
+                format!(
+                    "semantic face rule failed to compute bounds for '{}': {}",
+                    rule.face_id.as_str(),
+                    err.message
+                ),
+            )
+        })?;
+        let world = world_aabb(occ.pose, local_bounds);
 
         match rule.kind {
             FaceRuleKind::BoreFit { class } => {
@@ -141,38 +169,37 @@ pub(super) fn resolve(
                 let world_origin = transform_point(occ.pose, *axis_origin_mm);
                 out.bore_fits.push(BoreFitTarget {
                     center_xy_mm: [world_origin[0], world_origin[1]],
+                    z_mm: [world.min[2], world.max[2]],
                     radius_mm: *radius_mm,
                     radial_delta_mm: class.radial_delta_mm(),
                 });
             }
-            FaceRuleKind::CosmeticNoSeam => match &face.geometry.analytic {
-                Some(AnalyticSurfaceDescription::Plane { normal, .. }) => {
-                    let wn = rotate(occ.pose.rotation_xyzw, outward_normal(face, *normal));
-                    let xy_len = wn[0].hypot(wn[1]);
-                    if xy_len < 0.1 {
-                        return Err(error(
-                            ManufacturingErrorCode::UnsupportedGeometry,
-                            format!(
-                                "cosmetic no-seam rule on '{}' requires a side-facing wall face",
-                                rule.face_id.as_str()
-                            ),
-                        ));
+            FaceRuleKind::CosmeticNoSeam => {
+                let avoid_normal_xy = match &face.geometry.analytic {
+                    Some(AnalyticSurfaceDescription::Plane { normal, .. }) => {
+                        let wn = rotate(occ.pose.rotation_xyzw, outward_normal(face, *normal));
+                        let xy_len = wn[0].hypot(wn[1]);
+                        if xy_len < 0.1 {
+                            return Err(error(
+                                ManufacturingErrorCode::UnsupportedGeometry,
+                                format!(
+                                    "cosmetic no-seam rule on '{}' requires a side-facing wall face",
+                                    rule.face_id.as_str()
+                                ),
+                            ));
+                        }
+                        [wn[0] / xy_len, wn[1] / xy_len]
                     }
-                    cosmetic_sum_xy[0] += wn[0] / xy_len;
-                    cosmetic_sum_xy[1] += wn[1] / xy_len;
-                }
-                Some(AnalyticSurfaceDescription::Cylinder { axis_origin_mm, .. }) => {
-                    // For a cylindrical cosmetic wall, push seams toward -Y/+Y opposite
-                    // the occurrence center to avoid placing seams on the visible front.
-                    let _ = axis_origin_mm;
-                    cosmetic_sum_xy[1] -= 1.0;
-                }
-                _ => {
-                    cosmetic_sum_xy[1] -= 1.0;
-                }
-            },
+                    _ => [0.0, -1.0],
+                };
+                out.seam_avoid_zones.push(SeamAvoidZone {
+                    bounds_xy_mm: [[world.min[0], world.min[1]], [world.max[0], world.max[1]]],
+                    z_mm: [world.min[2], world.max[2]],
+                    avoid_normal_xy,
+                });
+            }
             FaceRuleKind::IronTop => {
-                let Some(AnalyticSurfaceDescription::Plane { origin_mm, normal }) =
+                let Some(AnalyticSurfaceDescription::Plane { normal, .. }) =
                     &face.geometry.analytic
                 else {
                     return Err(error(
@@ -193,32 +220,27 @@ pub(super) fn resolve(
                         ),
                     ));
                 }
-                let world_origin = transform_point(occ.pose, *origin_mm);
-                out.iron_top_z_mm.push(world_origin[2]);
+                out.iron_top_boxes.push(world);
             }
-            FaceRuleKind::SupportFree => {
-                if let Some(AnalyticSurfaceDescription::Plane { origin_mm, normal }) =
-                    &face.geometry.analytic
-                {
+            FaceRuleKind::SupportFree => match &face.geometry.analytic {
+                Some(AnalyticSurfaceDescription::Plane { normal, .. }) => {
                     let wn = rotate(occ.pose.rotation_xyzw, outward_normal(face, *normal));
-                    if wn[2] <= -0.707 {
-                        let world_origin = transform_point(occ.pose, *origin_mm);
-                        if world_origin[2] > 0.15 {
-                            out.support_free_underside_z_mm.push(world_origin[2]);
-                        }
+                    if wn[2] <= -0.707 && world.min[2] > 0.15 {
+                        out.support_free_boxes.push(world);
                     }
                 }
-            }
+                _ => {
+                    if world.min[2] > 0.15 {
+                        out.support_free_boxes.push(world);
+                    }
+                }
+            },
             FaceRuleKind::Reinforce { extra_perimeters } => {
-                out.extra_perimeters = out.extra_perimeters.max(extra_perimeters);
+                out.reinforce_z_bands
+                    .push(([world.min[2], world.max[2]], extra_perimeters));
             }
         }
     }
 
-    let c_len = cosmetic_sum_xy[0].hypot(cosmetic_sum_xy[1]);
-    if c_len > 1e-6 {
-        // Place seams opposite the cosmetic face normals.
-        out.seam_avoid_xy = Some([-cosmetic_sum_xy[0] / c_len, -cosmetic_sum_xy[1] / c_len]);
-    }
     Ok(out)
 }

@@ -162,11 +162,11 @@ pub(super) fn plan_top_ironing(
     layers: &mut [PrintLayer],
     sections: &[SectionSpan],
     intent: &ManufacturingIntent,
-    iron_top_z_mm: &[f64],
+    iron_top_boxes: &[spiling_contracts::geometry::AabbMm],
     cancel: &AtomicBool,
 ) -> Result<(), ManufacturingError> {
     let global_iron = intent.recipe.top_surface.ironing;
-    if global_iron.is_none() && iron_top_z_mm.is_empty() {
+    if global_iron.is_none() && iron_top_boxes.is_empty() {
         return Ok(());
     }
     let iron = global_iron.unwrap_or_default();
@@ -181,11 +181,15 @@ pub(super) fn plan_top_ironing(
     let count = layers.len();
     for (index, layer) in layers.iter_mut().enumerate() {
         check_cancel(cancel)?;
-        if global_iron.is_none()
-            && !iron_top_z_mm
+        let matching_boxes: Vec<&spiling_contracts::geometry::AabbMm> = if global_iron.is_none() {
+            iron_top_boxes
                 .iter()
-                .any(|&z| (layer.z_mm - z).abs() <= layer.height_mm + 0.05)
-        {
+                .filter(|b| (layer.z_mm - b.max[2]).abs() <= layer.height_mm + 0.05)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if global_iron.is_none() && matching_boxes.is_empty() {
             continue;
         }
         if !layer
@@ -200,13 +204,30 @@ pub(super) fn plan_top_ironing(
         if next == Some(current) {
             continue;
         }
-        let cap: MultiPolygon<f64> = match next {
+        let mut cap: MultiPolygon<f64> = match next {
             None => sections[current].material.as_ref().clone(),
             Some(next_span) => sections[current]
                 .material
                 .as_ref()
                 .difference(sections[next_span].material.as_ref()),
         };
+        if global_iron.is_none() && !cap.0.is_empty() {
+            let mut mask = MultiPolygon::<f64>(Vec::new());
+            for b in &matching_boxes {
+                let rect = geo::Polygon::new(
+                    geo::LineString::from(vec![
+                        (b.min[0] - margin, b.min[1] - margin),
+                        (b.max[0] + margin, b.min[1] - margin),
+                        (b.max[0] + margin, b.max[1] + margin),
+                        (b.min[0] - margin, b.max[1] + margin),
+                        (b.min[0] - margin, b.min[1] - margin),
+                    ]),
+                    Vec::new(),
+                );
+                mask = mask.union(&MultiPolygon(vec![rect]));
+            }
+            cap = cap.intersection(&mask);
+        }
         if cap.0.is_empty() {
             continue;
         }

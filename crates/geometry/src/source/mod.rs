@@ -93,6 +93,128 @@ impl SourceDefinition {
             Self::Hybrid(d) => d.bounds,
         }
     }
+    /// Exact definition-local 3D axis-aligned bounding box of a single face in mm.
+    pub fn face_bounds_mm(&self, face_id: &FaceId) -> Result<AabbMm, GeometryError> {
+        let ordinal = self
+            .faces()
+            .iter()
+            .position(|f| &f.face_id == face_id)
+            .ok_or_else(|| invalid("unknown face id for face bounds query"))?;
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        fn push_point(min: &mut [f64; 3], max: &mut [f64; 3], p: [f64; 3]) {
+            if p.iter().all(|v| v.is_finite()) {
+                for a in 0..3 {
+                    min[a] = min[a].min(p[a]);
+                    max[a] = max[a].max(p[a]);
+                }
+            }
+        }
+        match self {
+            Self::Hybrid(h) => {
+                for (tri_idx, &tri) in h.complex.triangles.iter().enumerate() {
+                    if h.complex.regions.get(tri_idx).copied() == Some(ordinal as u32) {
+                        for &vi in &tri {
+                            if let Some(&p) = h.complex.positions.get(vi as usize) {
+                                push_point(&mut min, &mut max, p);
+                            }
+                        }
+                    }
+                }
+            }
+            Self::Native(d) => {
+                let brep = d.brep();
+                let native_id = d.face_ids()[ordinal];
+                let face = brep
+                    .face(native_id)
+                    .map_err(|_| invalid("missing native face in brep"))?;
+                let fu_id = face
+                    .faceuse
+                    .ok_or_else(|| invalid("missing native faceuse"))?;
+                let fu = brep
+                    .faceuse(fu_id)
+                    .map_err(|_| invalid("invalid native faceuse"))?;
+                for &lu_id in &fu.loopuses {
+                    let lu = brep
+                        .loopuse(lu_id)
+                        .map_err(|_| invalid("invalid native loopuse"))?;
+                    let solidcore::topology::LoopuseStart::Edgeuse(Some(first)) = lu.start else {
+                        continue;
+                    };
+                    let mut current = first;
+                    for _ in 0..=brep.edgeuses().len() {
+                        let eu = brep
+                            .edgeuse(current)
+                            .map_err(|_| invalid("invalid native edgeuse"))?;
+                        if let Some(edge_id) = eu.edge
+                            && let Ok((va, vb)) =
+                                solidcore::topology::edge::start_end_vertices(brep, edge_id)
+                        {
+                            for v_opt in [va, vb] {
+                                if let Some(vid) = v_opt
+                                    && let Ok(v) = brep.vertex(vid)
+                                {
+                                    push_point(
+                                        &mut min,
+                                        &mut max,
+                                        [v.point.x, v.point.y, v.point.z],
+                                    );
+                                }
+                            }
+                        }
+                        let Some(next) = eu.ccw else {
+                            break;
+                        };
+                        current = next;
+                        if current == first {
+                            break;
+                        }
+                    }
+                }
+                // For full-revolution cylinders whose trim loops may have only
+                // 1-2 seam vertices, expand perpendicular axes by radius.
+                if let Some(AnalyticSurfaceDescription::Cylinder {
+                    axis_origin_mm,
+                    axis_direction,
+                    radius_mm,
+                }) = &d.faces()[ordinal].geometry.analytic
+                    && min[0].is_finite()
+                {
+                    let [ax, ay, az] = *axis_direction;
+                    let rx = radius_mm * (1.0 - ax * ax).max(0.0).sqrt();
+                    let ry = radius_mm * (1.0 - ay * ay).max(0.0).sqrt();
+                    let rz = radius_mm * (1.0 - az * az).max(0.0).sqrt();
+                    let (cur_min, cur_max) = (min, max);
+                    let mut t0 = f64::INFINITY;
+                    let mut t1 = f64::NEG_INFINITY;
+                    for cx in [cur_min[0], cur_max[0]] {
+                        for cy in [cur_min[1], cur_max[1]] {
+                            for cz in [cur_min[2], cur_max[2]] {
+                                let t = (cx - axis_origin_mm[0]) * ax
+                                    + (cy - axis_origin_mm[1]) * ay
+                                    + (cz - axis_origin_mm[2]) * az;
+                                t0 = t0.min(t);
+                                t1 = t1.max(t);
+                            }
+                        }
+                    }
+                    for t in [t0, t1] {
+                        let c = [
+                            axis_origin_mm[0] + ax * t,
+                            axis_origin_mm[1] + ay * t,
+                            axis_origin_mm[2] + az * t,
+                        ];
+                        push_point(&mut min, &mut max, [c[0] - rx, c[1] - ry, c[2] - rz]);
+                        push_point(&mut min, &mut max, [c[0] + rx, c[1] + ry, c[2] + rz]);
+                    }
+                }
+            }
+        }
+        if !min.iter().all(|v| v.is_finite()) || !max.iter().all(|v| v.is_finite()) {
+            return Ok(self.bounds_mm());
+        }
+        AabbMm::new(min, max)
+    }
     pub fn retained_query_proof_bytes(&self) -> usize {
         match self {
             Self::Native(d) => d.retained_query_proof_bytes(),

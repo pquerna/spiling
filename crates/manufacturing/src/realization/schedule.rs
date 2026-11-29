@@ -195,9 +195,17 @@ pub(super) fn apply(
                 prerequisites: &dependencies[tasks.len()],
                 duration_s: length / process.speed_mm_s,
                 seam_policy: (closed(path) && path.owner == Some(DepositionOwner::Wall)).then_some(
-                    match (path.kind, path.exposed, plan.resolved_seam_avoid_xy) {
-                        (DepositionKind::Perimeter, true, Some(xy)) => {
-                            SeamPolicy::PreferredBuildDirection { xy }
+                    match (path.kind, path.exposed) {
+                        (DepositionKind::Perimeter, true) => {
+                            match resolve_loop_seam_avoid_xy(
+                                &plan.resolved_seam_avoid_zones,
+                                layer.lower_z_mm,
+                                layer.z_mm,
+                                points,
+                            ) {
+                                Some(xy) => SeamPolicy::PreferredBuildDirection { xy },
+                                None => intent.recipe.seam_policy,
+                            }
                         }
                         _ => intent.recipe.seam_policy,
                     },

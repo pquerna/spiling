@@ -4361,10 +4361,10 @@ pub struct NormalizedPrintPlan {
     #[serde(deserialize_with = "sparse_bands")]
     pub sparse_bands: Vec<SparseBandDecision>,
     pub adhesion: AdhesionSummary,
-    /// Resolved XY seam direction derived from `CosmeticNoSeam` BREP face rules;
-    /// when present, closed outer walls place seams opposite cosmetic faces.
-    #[serde(deserialize_with = "required_option")]
-    pub resolved_seam_avoid_xy: Option<[f64; 2]>,
+    /// World-space cosmetic no-seam face zones derived from `CosmeticNoSeam`
+    /// BREP face rules; evaluated per loop by both `schedule.rs` and `verifier`.
+    #[serde(deserialize_with = "face_rules::deserialize_seam_avoid_zones")]
+    pub resolved_seam_avoid_zones: Vec<SeamAvoidZone>,
 }
 /// The first layer's skirt and brim as planned: closed path counts equal to
 /// the first layer's Skirt and Brim paths, and the requested loops left out

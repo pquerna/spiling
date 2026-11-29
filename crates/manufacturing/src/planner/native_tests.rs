@@ -6296,8 +6296,12 @@ fn semantic_face_rules_bore_fit_cosmetic_no_seam_iron_top_reinforce_and_support_
         "semantic face rules must verify independently"
     );
     assert!(
-        ruled_bundle.bundle.plan.resolved_seam_avoid_xy.is_some(),
-        "CosmeticNoSeam must resolve an opposite seam-avoidance vector"
+        !ruled_bundle
+            .bundle
+            .plan
+            .resolved_seam_avoid_zones
+            .is_empty(),
+        "CosmeticNoSeam must resolve a localized seam-avoidance zone"
     );
     let ruled_ironing: usize = ruled_bundle
         .bundle
@@ -6356,4 +6360,188 @@ fn semantic_face_rules_bore_fit_cosmetic_no_seam_iron_top_reinforce_and_support_
     let err = compile(cant_scene.input(&sf_intent), &cancel)
         .expect_err("SupportFree rule on unsupported cantilever underside must refuse explicitly");
     assert_eq!(err.code, ManufacturingErrorCode::UnsupportedGeometry);
+
+    // Localization checks on a multi-occurrence plate (box-mm.step is 20x12x8 mm):
+    // Occ 0 at (0, 0, 0) [z=0..8], Occ 1 at (40, 0, 0) [z=0..8], Occ 2 at (40, 0, 8) [z=8..16].
+    let multi_scene = NativeScene::new(
+        BOX,
+        &[
+            translated(0.0, 0.0, 0.0),
+            translated(40.0, 0.0, 0.0),
+            translated(40.0, 0.0, 8.0),
+        ],
+    );
+    let box_def = multi_scene.definitions.values().next().unwrap();
+    let box_top = box_def
+        .faces()
+        .iter()
+        .find(|f| {
+            matches!(
+                &f.geometry.analytic,
+                Some(AnalyticSurfaceDescription::Plane { normal, .. })
+                    if (if f.orientation { normal[2] } else { -normal[2] }) >= 0.995
+            )
+        })
+        .expect("box top face");
+    let box_pos_x = box_def
+        .faces()
+        .iter()
+        .find(|f| {
+            matches!(
+                &f.geometry.analytic,
+                Some(AnalyticSurfaceDescription::Plane { normal, .. })
+                    if (if f.orientation { normal[0] } else { -normal[0] }) >= 0.995
+            )
+        })
+        .expect("box +X face");
+    let box_neg_x = box_def
+        .faces()
+        .iter()
+        .find(|f| {
+            matches!(
+                &f.geometry.analytic,
+                Some(AnalyticSurfaceDescription::Plane { normal, .. })
+                    if (if f.orientation { normal[0] } else { -normal[0] }) <= -0.995
+            )
+        })
+        .expect("box -X face");
+
+    // 1. IronTop on Occ 0 (x in 0..10) must iron ONLY Occ 0, not Occ 1/2 (x in 40..50).
+    // 2. Reinforce(+2) on Occ 0 (z in 0..10) must reinforce layers inside z=0..10, NOT layers above z=12.
+    // 3. Opposite CosmeticNoSeam (+X and -X) on Occ 0 must resolve a perpendicular non-zero seam vector.
+    let mut loc_intent = intent(false);
+    loc_intent.recipe.top_surface.ironing = None;
+    loc_intent.recipe.face_rules = vec![
+        SemanticFaceRule {
+            occurrence_id: multi_scene.occurrences[0].occurrence_id,
+            face_id: box_top.face_id.clone(),
+            kind: FaceRuleKind::IronTop,
+        },
+        SemanticFaceRule {
+            occurrence_id: multi_scene.occurrences[0].occurrence_id,
+            face_id: box_pos_x.face_id.clone(),
+            kind: FaceRuleKind::Reinforce {
+                extra_perimeters: 2,
+            },
+        },
+        SemanticFaceRule {
+            occurrence_id: multi_scene.occurrences[0].occurrence_id,
+            face_id: box_pos_x.face_id.clone(),
+            kind: FaceRuleKind::CosmeticNoSeam,
+        },
+        SemanticFaceRule {
+            occurrence_id: multi_scene.occurrences[0].occurrence_id,
+            face_id: box_neg_x.face_id.clone(),
+            kind: FaceRuleKind::CosmeticNoSeam,
+        },
+    ];
+    let loc_bundle = compile(multi_scene.input(&loc_intent), &cancel).unwrap();
+    assert!(crate::verify_bundle(&loc_bundle, &cancel).unwrap().verified);
+
+    let ironing_paths: Vec<&DepositionPath> = loc_bundle
+        .bundle
+        .plan
+        .layers
+        .iter()
+        .flat_map(|l| &l.paths)
+        .filter(|p| p.kind == DepositionKind::Ironing)
+        .collect();
+    assert!(
+        !ironing_paths.is_empty(),
+        "IronTop on Occ 0 must emit ironing paths"
+    );
+    assert!(
+        ironing_paths
+            .iter()
+            .all(|p| p.points_mm.iter().all(|pt| pt[0] <= 22.0)),
+        "IronTop must stay localized to Occ 0's XY footprint (never spilling onto Occ 1/2 at x=40..60)"
+    );
+
+    let lower_layer_perims = loc_bundle
+        .bundle
+        .plan
+        .layers
+        .iter()
+        .find(|l| (l.z_mm - 4.0).abs() < 0.3)
+        .unwrap()
+        .paths
+        .iter()
+        .filter(|p| p.kind == DepositionKind::Perimeter && p.points_mm[0][0] <= 25.0)
+        .count();
+    let upper_layer_perims = loc_bundle
+        .bundle
+        .plan
+        .layers
+        .iter()
+        .find(|l| (l.z_mm - 12.0).abs() < 0.3)
+        .unwrap()
+        .paths
+        .iter()
+        .filter(|p| p.kind == DepositionKind::Perimeter)
+        .count();
+    assert!(
+        lower_layer_perims > upper_layer_perims,
+        "Reinforce(+2) on Occ 0 (z=0..8) must not leak extra perimeters onto z=12 ({lower_layer_perims} vs {upper_layer_perims})"
+    );
+
+    // Opposite +X/-X CosmeticNoSeam zones on Occ 0 must not cancel to None.
+    let occ0_loop = [
+        [0.0, 0.0, 4.0],
+        [20.0, 0.0, 4.0],
+        [20.0, 12.0, 4.0],
+        [0.0, 12.0, 4.0],
+        [0.0, 0.0, 4.0],
+    ];
+    let resolved_dir = resolve_loop_seam_avoid_xy(
+        &loc_bundle.bundle.plan.resolved_seam_avoid_zones,
+        3.8,
+        4.0,
+        &occ0_loop,
+    );
+    assert!(
+        resolved_dir.is_some_and(|d| d[1] > 0.9),
+        "opposite +X/-X cosmetic faces must resolve perpendicular rear +Y seam direction, got {resolved_dir:?}"
+    );
+    let occ1_loop = [
+        [40.0, 0.0, 4.0],
+        [60.0, 0.0, 4.0],
+        [60.0, 12.0, 4.0],
+        [40.0, 12.0, 4.0],
+        [40.0, 0.0, 4.0],
+    ];
+    assert!(
+        resolve_loop_seam_avoid_xy(
+            &loc_bundle.bundle.plan.resolved_seam_avoid_zones,
+            3.8,
+            4.0,
+            &occ1_loop,
+        )
+        .is_none(),
+        "CosmeticNoSeam on Occ 0 must not affect Occ 1's seam direction"
+    );
+
+    // SupportFree on a bed-resting face or an unrelated occurrence at the same Z must NOT falsely trigger.
+    let safe_sf_scene = NativeScene::new(
+        BOX,
+        &[
+            RigidPoseMm::IDENTITY,
+            translated(10.0, 0.0, 8.0),
+            translated(40.0, 0.0, 0.0),
+            translated(40.0, 0.0, 8.0), // rests squarely on Occ 2, needs NO support
+        ],
+    );
+    let mut safe_sf_intent = intent(true);
+    safe_sf_intent.recipe.face_rules = vec![SemanticFaceRule {
+        occurrence_id: safe_sf_scene.occurrences[3].occurrence_id,
+        face_id: bottom_face.face_id.clone(),
+        kind: FaceRuleKind::SupportFree,
+    }];
+    let safe_sf_bundle = compile(safe_sf_scene.input(&safe_sf_intent), &cancel).expect(
+        "SupportFree on a supported face at z=8 must not conflict with overhang support at x=10",
+    );
+    assert!(
+        crate::verify_bundle(&safe_sf_bundle, &cancel)
+            .unwrap()
+            .verified
+    );
 }

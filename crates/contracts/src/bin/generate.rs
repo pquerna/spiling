@@ -471,6 +471,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Declarations::visit::<BoreFitClass>,
         Declarations::visit::<FaceRuleKind>,
         Declarations::visit::<SemanticFaceRule>,
+        Declarations::visit::<SeamAvoidZone>,
         Declarations::visit::<OrientationGoal>,
         Declarations::visit::<OrientationProposal>,
         Declarations::visit::<FaceMatchStatus>,

@@ -1899,7 +1899,7 @@ fn plan() -> NormalizedPrintPlan {
         schema_version: MANUFACTURING_SCHEMA_VERSION,
         sparse_bands: vec![],
         adhesion: Default::default(),
-        resolved_seam_avoid_xy: None,
+        resolved_seam_avoid_zones: Vec::new(),
         process_resolution: vec![],
         sampling_tolerance_mm: 0.005,
         surface_tolerance_mm: 0.001,

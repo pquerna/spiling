@@ -22,6 +22,7 @@ use std::sync::atomic::AtomicBool;
 
 pub(super) fn apply(
     sections: &mut Vec<SectionSpan>,
+    schedule: &[super::LayerElevation],
     already_compensated: usize,
     intent: &ManufacturingIntent,
     bore_fits: &[super::face_rules::BoreFitTarget],
@@ -50,7 +51,7 @@ pub(super) fn apply(
 
     // 2. Small vertical bore radial compensation on interior hole rings, with
     //    targeted semantic `BoreFit` rules overriding the global small-bore delta
-    //    on matching analytic bores.
+    //    on matching analytic bores within the face's Z interval.
     if comp.hole_compensation_mm.abs() > 1e-12 || !bore_fits.is_empty() {
         for span in sections[already_compensated..].iter_mut() {
             check_cancel(cancel)?;
@@ -60,8 +61,14 @@ pub(super) fn apply(
             if !span.material.0.iter().any(|p| !p.interiors().is_empty()) {
                 continue;
             }
+            let span_z_mm = schedule
+                .get(span.start as usize)
+                .zip(schedule.get((span.end as usize).saturating_sub(1)))
+                .map(|(lo, hi)| [lo.lower_z, hi.z])
+                .unwrap_or([0.0, f64::INFINITY]);
             let updated = compensate_holes(
                 &span.material,
+                span_z_mm,
                 comp.hole_compensation_mm,
                 comp.small_hole_max_diameter_mm,
                 bore_fits,
@@ -193,6 +200,7 @@ fn scale_xy(
 
 fn compensate_holes(
     material: &MultiPolygon<f64>,
+    span_z_mm: [f64; 2],
     default_delta_mm: f64,
     max_diameter_mm: f64,
     bore_fits: &[super::face_rules::BoreFitTarget],
@@ -217,9 +225,13 @@ fn compensate_holes(
             let diameter = rect.width().max(rect.height());
             let radius = 0.5 * diameter;
             let matched_bore = bore_fits.iter().find(|b| {
+                let z_overlaps =
+                    span_z_mm[1] >= b.z_mm[0] - 0.05 && span_z_mm[0] <= b.z_mm[1] + 0.05;
                 let d_center = (cx - b.center_xy_mm[0]).hypot(cy - b.center_xy_mm[1]);
                 let d_radius = (radius - b.radius_mm).abs();
-                d_center <= (0.5 + 0.15 * b.radius_mm) && d_radius <= (0.5 + 0.15 * b.radius_mm)
+                z_overlaps
+                    && d_center <= (0.5 + 0.15 * b.radius_mm)
+                    && d_radius <= (0.5 + 0.15 * b.radius_mm)
             });
             let delta_mm = if let Some(bore) = matched_bore {
                 bore.radial_delta_mm

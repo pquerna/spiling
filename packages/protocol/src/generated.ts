@@ -1083,10 +1083,10 @@ routing_tool_orders: Array<[number, number]>, interior_selection: InteriorSelect
  */
 support_grid_cell_xyz6: number, surface_resolution: Array<SurfaceResolution>, native_geometry: NativeGeometryCoverageSummary, process_resolution: Array<ProcessRegionResolution>, sparse_bands: Array<SparseBandDecision>, adhesion: AdhesionSummary,
 /**
- * Resolved XY seam direction derived from `CosmeticNoSeam` BREP face rules;
- * when present, closed outer walls place seams opposite cosmetic faces.
+ * World-space cosmetic no-seam face zones derived from `CosmeticNoSeam`
+ * BREP face rules; evaluated per loop by both `schedule.rs` and `verifier`.
  */
-resolved_seam_avoid_xy: [number, number] | null, };
+resolved_seam_avoid_zones: Array<SeamAvoidZone>, };
 
 export type NormalizedSource = { hash: SourceHash, format: MeshSourceFormat,
 /**
@@ -1575,6 +1575,8 @@ export type ScenePageKind = "definitions" | "occurrences";
 export type SceneRevision = number;
 
 export type SceneSummary = { layout_id: PrintLayoutId, session_id: SessionId, revision: SceneRevision, definition_count: number, occurrence_count: number, bounds_mm: AabbMm | null, unique_mesh_bytes: number, };
+
+export type SeamAvoidZone = { bounds_xy_mm: [[number, number], [number, number]], z_mm: [number, number], avoid_normal_xy: [number, number], };
 
 export type SeamPolicy = { "kind": "nearest" } | { "kind": "preferred_build_direction", xy: [number, number], } | { "kind": "distributed" } | { "kind": "aligned_corner" };
 

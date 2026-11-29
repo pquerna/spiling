@@ -624,7 +624,7 @@ pub(crate) fn manufacturing_bundle(project: &Project) -> ManufacturingBundle {
             process_resolution: vec![],
             sparse_bands: vec![],
             adhesion: Default::default(),
-            resolved_seam_avoid_xy: None,
+            resolved_seam_avoid_zones: Vec::new(),
             native_geometry: NativeGeometryCoverageSummary {
                 requested_shape_error_mm: 0.01,
                 achieved_shape_error_mm: 0.0,
