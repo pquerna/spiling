@@ -286,14 +286,20 @@ pub(super) fn verify(
         let mut staged = retained + cached_bytes;
         admit(staged + plan.material_domains.len() * size_of::<(usize, MultiPolygon<f64>)>())?;
         let mut fills = Vec::with_capacity(plan.material_domains.len());
-        for (domain_index, domain) in
-            plan.material_domains
-                .iter()
-                .enumerate()
-                .filter(|(_, domain)| {
-                    domain.physical_z_mm[0] <= layer.lower_z_mm
-                        && layer.z_mm <= domain.physical_z_mm[1]
-                })
+        let snap = |v: f64| {
+            spiling_contracts::units::Nm::from_mm(v)
+                .map(spiling_contracts::units::Nm::to_mm)
+                .unwrap_or(v)
+        };
+        let contains_layer = |interval: [f64; 2]| {
+            (interval[0] <= layer.lower_z_mm && layer.z_mm <= interval[1])
+                || (snap(interval[0]) <= layer.lower_z_mm && layer.z_mm <= snap(interval[1]))
+        };
+        for (domain_index, domain) in plan
+            .material_domains
+            .iter()
+            .enumerate()
+            .filter(|(_, domain)| contains_layer(domain.physical_z_mm))
         {
             let source = material(domain);
             staged += bytes(&source);
@@ -424,9 +430,11 @@ pub(super) fn verify(
             let pieces = if domain.reference.role == MaterialConstructionRole::FunctionalRegion {
                 vec![(fill, 1.0, None)]
             } else {
-                let zone = frame.solid_base_zones.iter().enumerate().find(|(_, zone)| {
-                    zone.physical_z_mm[0] <= layer.lower_z_mm && layer.z_mm <= zone.physical_z_mm[1]
-                });
+                let zone = frame
+                    .solid_base_zones
+                    .iter()
+                    .enumerate()
+                    .find(|(_, zone)| contains_layer(zone.physical_z_mm));
                 let Some((zone_index, zone)) = zone else {
                     let fraction = recipe.infill_fraction;
                     let area = fill.unsigned_area();

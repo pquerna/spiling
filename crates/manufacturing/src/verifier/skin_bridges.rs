@@ -88,8 +88,20 @@ fn contains_portion(
             return Err(failed("mixed bridge domain row is ambiguous"));
         }
         for pair in hits.as_chunks::<2>().0 {
-            if complete_raw && [pair[0], pair[1]] != required {
-                continue;
+            if complete_raw {
+                let snap = |v: f64| -> Result<f64, ManufacturingError> {
+                    spiling_contracts::units::Nm::from_mm(v)
+                        .map(spiling_contracts::units::Nm::to_mm)
+                        .map_err(spiling_contracts::units::UnitsError::into_manufacturing_error)
+                };
+                let on_nm_lattice =
+                    snap(required[0])? == required[0] && snap(required[1])? == required[1];
+                let nm_match = on_nm_lattice
+                    && (pair[0] - required[0]).abs() <= 1e-6
+                    && (pair[1] - required[1]).abs() <= 1e-6;
+                if [pair[0], pair[1]] != required && !nm_match {
+                    continue;
+                }
             }
             let lo = program_coordinates::project_xyz6_coordinate_mm(pair[0])?;
             let hi = program_coordinates::project_xyz6_coordinate_mm(pair[1])?;

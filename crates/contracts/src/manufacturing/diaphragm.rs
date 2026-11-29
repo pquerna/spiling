@@ -373,7 +373,9 @@ pub(super) fn validate_layers(layers: &[PrintLayer]) -> Result<(), Manufacturing
                 ));
             }
             let scale = lower.abs().max(upper.abs()).max(1.0);
-            if ((upper - lower) - plate.requested_thickness_mm).abs() > 4.0 * f64::EPSILON * scale {
+            if ((upper - lower) - plate.requested_thickness_mm).abs()
+                > 1e-6 + 4.0 * f64::EPSILON * scale
+            {
                 return Err(invalid(
                     "diaphragm physical thickness differs from its explicit permission",
                 ));
@@ -553,7 +555,10 @@ pub(super) fn validate_binding(
         plate.source_plane_mm + plate.requested_thickness_mm * 0.5,
     ]
     .map(|height| direction * height + pose.translation_mm[2]);
-    if plate.physical_z_mm != [ends[0].min(ends[1]), ends[0].max(ends[1])] {
+    let expected = [ends[0].min(ends[1]), ends[0].max(ends[1])];
+    let snapped = expected
+        .map(|value| crate::units::Nm::from_mm(value).map_or(value, crate::units::Nm::to_mm));
+    if plate.physical_z_mm != expected && plate.physical_z_mm != snapped {
         return Err(invalid(
             "permanent diaphragm world slab differs from its source-plane/pose permission",
         ));

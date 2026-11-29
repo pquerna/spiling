@@ -648,7 +648,12 @@ fn functional_sparse_parent_localized_landings_and_cover_preserve_density() {
         let frame = bundle.plan.functional_material_frame.as_ref().unwrap();
         for layer in &bundle.plan.layers {
             let zone = frame.solid_base_zones.iter().position(|zone| {
-                zone.physical_z_mm[0] <= layer.lower_z_mm && layer.z_mm <= zone.physical_z_mm[1]
+                let snapped = zone.physical_z_mm.map(|z| {
+                    spiling_contracts::units::Nm::from_mm(z)
+                        .map_or(z, spiling_contracts::units::Nm::to_mm)
+                });
+                (zone.physical_z_mm[0] <= layer.lower_z_mm && layer.z_mm <= zone.physical_z_mm[1])
+                    || (snapped[0] <= layer.lower_z_mm && layer.z_mm <= snapped[1])
             });
             for coverage in &layer.region_coverage.process_regions {
                 if coverage
@@ -3492,7 +3497,7 @@ fn native_grid_infill_emits_both_half_density_families_and_replays() {
             coordinates.sort_by(f64::total_cmp);
             coordinates.dedup();
             for pair in coordinates.windows(2) {
-                assert!((pair[1] - pair[0] - expected_pitch).abs() < 1e-7);
+                assert!((pair[1] - pair[0] - expected_pitch).abs() <= 1.1e-6);
             }
         }
     }

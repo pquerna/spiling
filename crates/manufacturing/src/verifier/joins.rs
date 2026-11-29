@@ -208,11 +208,19 @@ pub(super) fn verify(
         )?;
     }
     inventory::verify(plan, intent, frame, request, alternation, work, cancel)?;
+    let snap_z = |z: f64| {
+        spiling_contracts::units::Nm::from_mm(z).map_or(z, spiling_contracts::units::Nm::to_mm)
+    };
+    let key_middle_z_mm = frame.key_middle_z_mm.map(snap_z);
+    let region_z_mm = frame.region_z_mm.map(snap_z);
     for (layer_index, layer) in plan.layers.iter().enumerate() {
         cancelled(cancel)?;
-        let middle =
-            layer.lower_z_mm >= frame.key_middle_z_mm[0] && layer.z_mm <= frame.key_middle_z_mm[1];
-        if layer.z_mm <= frame.region_z_mm[0] || layer.lower_z_mm >= frame.region_z_mm[1] {
+        let middle = (layer.lower_z_mm >= frame.key_middle_z_mm[0]
+            && layer.z_mm <= frame.key_middle_z_mm[1])
+            || (layer.lower_z_mm >= key_middle_z_mm[0] && layer.z_mm <= key_middle_z_mm[1]);
+        if (layer.z_mm <= frame.region_z_mm[0] || layer.lower_z_mm >= frame.region_z_mm[1])
+            && (layer.z_mm <= region_z_mm[0] || layer.lower_z_mm >= region_z_mm[1])
+        {
             continue;
         }
         let parents = parents::verify(
@@ -286,7 +294,9 @@ pub(super) fn verify(
                         "functional join is missing an actual attached head shoulder or end retainer",
                     ));
                 }
-                if frame.key_middle_z_mm.contains(&layer.lower_z_mm) {
+                if frame.key_middle_z_mm.contains(&layer.lower_z_mm)
+                    || key_middle_z_mm.contains(&layer.lower_z_mm)
+                {
                     let previous = layer_index
                         .checked_sub(1)
                         .and_then(|index| plan.layers.get(index))

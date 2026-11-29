@@ -337,7 +337,11 @@ fn check_masks(
             .max(max.abs())
             .max(row.abs())
             .max(expected_row.abs());
-        if (row - expected_row).abs() > arithmetic_slack(scale) {
+        // PlanArena stores layer Z at 1 nm; a <= 1 nm height quantization shifts
+        // linear solid_spacing = width - (1 - pi/4) * height by at most
+        // (1 - pi/4) * 1e-6 mm per row.
+        let height_slack = (1.0 - std::f64::consts::FRAC_PI_4) * 1e-6 * count;
+        if (row - expected_row).abs() > arithmetic_slack(scale) + height_slack {
             continue;
         }
         rows.read(

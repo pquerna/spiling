@@ -791,7 +791,13 @@ impl<'a> HatchBatch<'a> {
         let mut mask_job_indices: Vec<usize> = Vec::new();
 
         for (job_idx, job) in self.jobs.iter().enumerate() {
-            if let HatchWork::Rows { rows, prepared, .. } = &job.work {
+            if let HatchWork::Rows {
+                kind,
+                rows,
+                prepared,
+                ..
+            } = &job.work
+            {
                 check_cancel(cancel)?;
                 let mut row_coordinates = Vec::new();
                 row_coordinates
@@ -801,7 +807,8 @@ impl<'a> HatchBatch<'a> {
                     .extend((0..rows.count).map(|row| rows.start + row as f64 * rows.spacing));
 
                 let exact_f64_required =
-                    matches!(job.owner, Some(DepositionOwner::MandatorySkin { .. }));
+                    matches!(kind, DepositionKind::BottomSkin | DepositionKind::TopSkin)
+                        || matches!(job.owner, Some(DepositionOwner::MandatorySkin { .. }));
                 let int_pair = if exact_f64_required {
                     None
                 } else if let (Some(edges_nm), Some(rows_nm)) = (

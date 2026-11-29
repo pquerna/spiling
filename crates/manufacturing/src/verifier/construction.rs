@@ -184,12 +184,21 @@ pub(super) fn verify(
                         let reference = path.material_domain.ok_or_else(|| {
                             failed("constructed actual bead has no material domain")
                         })?;
+                        let snap = |v: f64| {
+                            spiling_contracts::units::Nm::from_mm(v)
+                                .map(spiling_contracts::units::Nm::to_mm)
+                                .unwrap_or(v)
+                        };
                         let own = domains
                             .iter()
                             .find(|entry| {
+                                let lo = entry.domain.physical_z_mm[0];
+                                let hi = entry.domain.physical_z_mm[1];
                                 entry.domain.reference == reference
-                                    && entry.domain.physical_z_mm[0] <= path.physical_z_mm[0]
-                                    && entry.domain.physical_z_mm[1] >= path.physical_z_mm[1]
+                                    && ((lo <= path.physical_z_mm[0]
+                                        && hi >= path.physical_z_mm[1])
+                                        || (snap(lo) <= path.physical_z_mm[0]
+                                            && snap(hi) >= path.physical_z_mm[1]))
                             })
                             .ok_or_else(|| {
                                 failed("actual bead has no complete physical material owner")
@@ -198,9 +207,11 @@ pub(super) fn verify(
                             .iter()
                             .enumerate()
                             .filter_map(|(idx, entry)| {
+                                let lo = snap(entry.domain.physical_z_mm[0]);
+                                let hi = snap(entry.domain.physical_z_mm[1]);
                                 (entry.domain.reference != own.domain.reference
-                                    && entry.domain.physical_z_mm[0] < path.physical_z_mm[1]
-                                    && entry.domain.physical_z_mm[1] > path.physical_z_mm[0])
+                                    && lo < path.physical_z_mm[1]
+                                    && hi > path.physical_z_mm[0])
                                     .then_some(idx)
                             })
                             .collect();

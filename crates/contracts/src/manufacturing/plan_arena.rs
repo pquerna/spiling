@@ -854,7 +854,6 @@ impl PlanArena {
                 ));
             }
             let old_z = layer.z_mm;
-            let old_lower_z = layer.lower_z_mm;
             let height = self.heights[row.height_id.0 as usize];
             layer.z_mm = height.z_nm.to_mm();
             layer.lower_z_mm = height.lower_z_nm.to_mm();
@@ -876,12 +875,8 @@ impl PlanArena {
                     }
                 }
                 for plate in &mut layer.region_coverage.process_diaphragms {
-                    if plate.physical_z_mm[0] == old_lower_z {
-                        plate.physical_z_mm[0] = layer.lower_z_mm;
-                    }
-                    if plate.physical_z_mm[1] == old_z {
-                        plate.physical_z_mm[1] = layer.z_mm;
-                    }
+                    plate.physical_z_mm[0] = snap_nm(plate.physical_z_mm[0])?;
+                    plate.physical_z_mm[1] = snap_nm(plate.physical_z_mm[1])?;
                 }
                 for iface in &mut layer.region_coverage.process_interfaces {
                     iface.coordinate_mm = snap_nm(iface.coordinate_mm)?;

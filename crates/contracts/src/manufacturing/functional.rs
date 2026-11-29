@@ -440,8 +440,22 @@ pub(super) fn validate_material_domains(
         .as_ref()
         .ok_or_else(|| invalid("functional construction has no source frame"))?;
     frame.validate(construction, job)?;
-    if plan.layers.first().map(|layer| layer.lower_z_mm) != Some(frame.stock_bounds_mm.min[2])
-        || plan.layers.last().map(|layer| layer.z_mm) != Some(frame.stock_bounds_mm.max[2])
+    let snap = |v: f64| -> f64 {
+        crate::units::Nm::from_mm(v)
+            .map(crate::units::Nm::to_mm)
+            .unwrap_or(v)
+    };
+    let snap2 = |[a, b]: [f64; 2]| [snap(a), snap(b)];
+    let layer_matches_bound =
+        |layer_z: f64, bound_z: f64| layer_z == bound_z || layer_z == snap(bound_z);
+    if !plan
+        .layers
+        .first()
+        .is_some_and(|layer| layer_matches_bound(layer.lower_z_mm, frame.stock_bounds_mm.min[2]))
+        || !plan
+            .layers
+            .last()
+            .is_some_and(|layer| layer_matches_bound(layer.z_mm, frame.stock_bounds_mm.max[2]))
         || plan
             .layers
             .iter()
@@ -475,6 +489,8 @@ pub(super) fn validate_material_domains(
         frame.key_middle_z_mm[1],
         frame.region_z_mm[1],
     ];
+    let snapped_events = events.map(snap);
+    let snapped_region_z = snap2(frame.region_z_mm);
     let mut points = 0usize;
     for (index, domain) in plan.material_domains.iter().enumerate() {
         points = points
@@ -483,6 +499,7 @@ pub(super) fn validate_material_domains(
         if points > 65_536 {
             return Err(resource("functional material-domain point budget exceeded"));
         }
+        let dom_z = snap2(domain.physical_z_mm);
         if domain.reference.construction_index != 0
             || !roles.contains(&domain.reference.role)
             || (domain.reference.role == MaterialConstructionRole::FunctionalRegion
@@ -505,7 +522,9 @@ pub(super) fn validate_material_domains(
                     && domain.physical_z_mm[0] < other.physical_z_mm[1]
             })
             || !plan.layers.iter().any(|layer| {
-                domain.physical_z_mm[0] <= layer.lower_z_mm && layer.z_mm <= domain.physical_z_mm[1]
+                (domain.physical_z_mm[0] <= layer.lower_z_mm
+                    && layer.z_mm <= domain.physical_z_mm[1])
+                    || (dom_z[0] <= layer.lower_z_mm && layer.z_mm <= dom_z[1])
             })
         {
             return Err(invalid(
@@ -514,7 +533,7 @@ pub(super) fn validate_material_domains(
         }
     }
     for layer in &plan.layers {
-        if events
+        if snapped_events
             .iter()
             .any(|z| layer.lower_z_mm < *z && *z < layer.z_mm)
         {
@@ -522,20 +541,24 @@ pub(super) fn validate_material_domains(
                 "functional layer straddles an active-region or collar endpoint",
             ));
         }
-        let active = frame.region_z_mm[0] <= layer.lower_z_mm && layer.z_mm <= frame.region_z_mm[1];
+        let active = (frame.region_z_mm[0] <= layer.lower_z_mm
+            && layer.z_mm <= frame.region_z_mm[1])
+            || (snapped_region_z[0] <= layer.lower_z_mm && layer.z_mm <= snapped_region_z[1]);
         for role in roles {
             let expected = usize::from(role == MaterialConstructionRole::FunctionalBase || active);
             if plan
                 .material_domains
                 .iter()
                 .filter(|d| {
+                    let dz = snap2(d.physical_z_mm);
                     d.reference
                         == (MaterialDomainRef {
                             construction_index: 0,
                             role,
                         })
-                        && d.physical_z_mm[0] <= layer.lower_z_mm
-                        && layer.z_mm <= d.physical_z_mm[1]
+                        && ((d.physical_z_mm[0] <= layer.lower_z_mm
+                            && layer.z_mm <= d.physical_z_mm[1])
+                            || (dz[0] <= layer.lower_z_mm && layer.z_mm <= dz[1]))
                 })
                 .count()
                 != expected
@@ -550,9 +573,11 @@ pub(super) fn validate_material_domains(
                 .material_domain
                 .ok_or_else(|| invalid("functional process region has no material owner"))?;
             if !plan.material_domains.iter().any(|d| {
+                let dz = snap2(d.physical_z_mm);
                 d.reference == reference
-                    && d.physical_z_mm[0] <= layer.lower_z_mm
-                    && layer.z_mm <= d.physical_z_mm[1]
+                    && ((d.physical_z_mm[0] <= layer.lower_z_mm
+                        && layer.z_mm <= d.physical_z_mm[1])
+                        || (dz[0] <= layer.lower_z_mm && layer.z_mm <= dz[1]))
             }) || match reference.role {
                 MaterialConstructionRole::FunctionalRegion => {
                     region.fraction != 1.0 || region.functional_solid_zone.is_some()
@@ -564,8 +589,10 @@ pub(super) fn validate_material_domains(
                                 .solid_base_zones
                                 .get(usize::from(index))
                                 .is_some_and(|zone| {
-                                    zone.physical_z_mm[0] <= layer.lower_z_mm
-                                        && layer.z_mm <= zone.physical_z_mm[1]
+                                    let zz = snap2(zone.physical_z_mm);
+                                    (zone.physical_z_mm[0] <= layer.lower_z_mm
+                                        && layer.z_mm <= zone.physical_z_mm[1])
+                                        || (zz[0] <= layer.lower_z_mm && layer.z_mm <= zz[1])
                                 })
                     }
                     None => region.fraction != base_infill_fraction,
@@ -586,9 +613,11 @@ pub(super) fn validate_material_domains(
                 .material_domains
                 .iter()
                 .filter(|d| {
+                    let dz = snap2(d.physical_z_mm);
                     Some(d.reference) == path.material_domain
-                        && d.physical_z_mm[0] <= path.physical_z_mm[0]
-                        && path.physical_z_mm[1] <= d.physical_z_mm[1]
+                        && ((d.physical_z_mm[0] <= path.physical_z_mm[0]
+                            && path.physical_z_mm[1] <= d.physical_z_mm[1])
+                            || (dz[0] <= path.physical_z_mm[0] && path.physical_z_mm[1] <= dz[1]))
                 })
                 .count()
                 != 1
