@@ -242,6 +242,8 @@ homes: boolean, position: PositionEffect, levelling: LevellingEffect, bed: Therm
  */
 motors_off: boolean, };
 
+export type BoreFitClass = { "kind": "clearance" } | { "kind": "heat_set_insert" } | { "kind": "press_fit" } | { "kind": "exact_offset", radial_mm: number, };
+
 export type BrimPlacement = "always" | "narrow_tall" | "auto_corners";
 
 export type BrimPolicy = {
@@ -254,6 +256,8 @@ width_mm: number,
  * at most half a bead so the brim stays attached.
  */
 separation_mm: number, placement: BrimPlacement, };
+
+export type CadRevisionDiff = { old_definition_id: DefinitionId, new_definition_id: DefinitionId, correspondences: Array<FaceCorrespondence>, preserved_count: number, needs_confirm_count: number, removed_count: number, };
 
 export type CatalogItem = { "kind": "filament", name: string, declaration: FilamentDeclaration, srgb: [number, number, number], } | { "kind": "printer", manufacturer: string, model: string, aliases: Array<string>, volume_mm: [number, number, number] | null, source_url: string, };
 
@@ -460,6 +464,8 @@ export type ExtruderDrive = "direct_drive" | "bowden";
 
 export type ExtrusionEffect = "preserved" | "reset" | "unknown";
 
+export type FaceCorrespondence = { old_face_id: FaceId, status: FaceMatchStatus, };
+
 export type FaceDomainSummary = { trim_loop_count: number, inner_loop_count: number, periodic_u: boolean, periodic_v: boolean, has_singular_boundary: boolean, };
 
 export type FaceGeometryInfo = { family: SurfaceFamily, analytic: AnalyticSurfaceDescription | null, domain: FaceDomainSummary, };
@@ -481,7 +487,11 @@ orientation: boolean, geometry: FaceGeometryInfo, };
 
 export type FaceInspection = { reference: FaceRef, face: FaceInfo, pose: RigidPoseMm, provenance: SourceProvenance, };
 
+export type FaceMatchStatus = { "status": "preserved", new_face_id: FaceId, confidence: number, } | { "status": "needs_confirm", candidate_face_id: FaceId, reason: string, } | { "status": "removed", reason: string, };
+
 export type FaceRef = { session_id: SessionId, scene_revision: SceneRevision, occurrence_id: OccurrenceId, definition_id: DefinitionId, face_id: FaceId, };
+
+export type FaceRuleKind = { "kind": "cosmetic_no_seam" } | { "kind": "bore_fit", class: BoreFitClass, } | { "kind": "support_free" } | { "kind": "iron_top" } | { "kind": "reinforce", extra_perimeters: number, };
 
 export type FactSource = { "kind": "published", reference: string, } | { "kind": "family_default", family: string, } | { "kind": "operator_declared" };
 
@@ -1071,7 +1081,12 @@ routing_tool_orders: Array<[number, number]>, interior_selection: InteriorSelect
 /**
  * Support grid cell edge in XYZ6 units; [`SUPPORT_GRID_CELL_XYZ6`].
  */
-support_grid_cell_xyz6: number, surface_resolution: Array<SurfaceResolution>, native_geometry: NativeGeometryCoverageSummary, process_resolution: Array<ProcessRegionResolution>, sparse_bands: Array<SparseBandDecision>, adhesion: AdhesionSummary, };
+support_grid_cell_xyz6: number, surface_resolution: Array<SurfaceResolution>, native_geometry: NativeGeometryCoverageSummary, process_resolution: Array<ProcessRegionResolution>, sparse_bands: Array<SparseBandDecision>, adhesion: AdhesionSummary,
+/**
+ * Resolved XY seam direction derived from `CosmeticNoSeam` BREP face rules;
+ * when present, closed outer walls place seams opposite cosmetic faces.
+ */
+resolved_seam_avoid_xy: [number, number] | null, };
 
 export type NormalizedSource = { hash: SourceHash, format: MeshSourceFormat,
 /**
@@ -1139,6 +1154,15 @@ export type OpticalUnknownReason = "missing_evidence" | "unsupported_conditions"
 export type OpticalView = "normal_to_patch";
 
 export type OpticalVisit = { index: number, assessment: OpticalAssessment, };
+
+export type OrientationGoal = "least_support" | "fastest" | "best_cosmetic_surface" | "strongest_load_axis";
+
+export type OrientationProposal = { goal: OrientationGoal, rotation_xyzw: [number, number, number, number], fits_bed: boolean, estimated_layers: number, overhang_area_mm2: number, bed_contact_area_mm2: number, height_mm: number,
+/**
+ * Alignment |dot(load_dir, Z)| in [0, 1] when a load axis was supplied
+ * (lower means stronger XY extrusion alignment instead of weak Z bonding).
+ */
+z_load_alignment: number | null, };
 
 export type OutputDialect = "cartesian_absolute_gcode_v1" | "marlin2_single_extruder_gcode_v1" | "marlin2_fixed_dual_gcode_v1" | "prusa_marlin_single_extruder_gcode_v1" | "klipper_single_extruder_gcode_v1" | "bambu_lab_gcode3mf_v1";
 
@@ -1210,7 +1234,11 @@ scarf_seam: ScarfSeamPolicy,
  * Dimensional fit & thermal shrinkage compensation (elephant's foot, small
  * vertical bores, XY/Z polymer shrinkage scale).
  */
-compensation: DimensionalCompensation, };
+compensation: DimensionalCompensation,
+/**
+ * Typed semantic manufacturing rules bound directly to BREP faces.
+ */
+face_rules: Array<SemanticFaceRule>, };
 
 export type PlanarRegionCoverage = { section_area_mm2: number, source_section_area_mm2: number, surface_added_area_mm2: number, wall_area_mm2: number, bottom_skin_area_mm2: number, top_skin_area_mm2: number, solid_interior_area_mm2: number, sparse_interior_area_mm2: number, intentional_void_area_mm2: number, protected_hole_area_mm2: number, nominal_deposition_volume_mm3: number,
 /**
@@ -1557,6 +1585,8 @@ export type SectionChunkMetadata = { session_id: SessionId, artifact_id: Artifac
 export type SectionLoopMetadata = { ordinal: number, occurrence_id: OccurrenceId, definition_id: DefinitionId, is_hole: boolean, point_count: number, };
 
 export type SectionSummary = { session_id: SessionId, artifact_id: ArtifactId, revision: SceneRevision, schema_version: number, plane: PlaneMm, frame: PlaneFrameMm, total_loop_count: number, chunk_count: number, total_bytes: number, sampling_tolerance_mm: number, boolean_tolerance_mm: number, };
+
+export type SemanticFaceRule = { occurrence_id: OccurrenceId, face_id: FaceId, kind: FaceRuleKind, };
 
 export type SessionId = string;
 

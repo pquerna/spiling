@@ -54,6 +54,32 @@ message PlanarPrintRecipe {
   TopSurfacePolicy top_surface = 32;
   ScarfSeamPolicy scarf_seam = 33;
   DimensionalCompensation compensation = 34;
+  repeated SemanticFaceRule face_rules = 35;
+}
+message BoreFitExactOffset {
+  double radial_mm = 1;
+}
+message BoreFitClass {
+  oneof kind {
+    bool clearance = 1;
+    bool heat_set_insert = 2;
+    bool press_fit = 3;
+    BoreFitExactOffset exact_offset = 4;
+  }
+}
+message FaceRuleReinforce {
+  uint32 extra_perimeters = 1;
+}
+message SemanticFaceRule {
+  uint32 occurrence_id = 1;
+  string face_id = 2;
+  oneof kind {
+    bool cosmetic_no_seam = 3;
+    BoreFitClass bore_fit = 4;
+    bool support_free = 5;
+    bool iron_top = 6;
+    FaceRuleReinforce reinforce = 7;
+  }
 }
 message DimensionalCompensation {
   double elephant_foot_mm = 1;

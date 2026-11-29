@@ -19,6 +19,7 @@ pub mod materials;
 mod optical_construction;
 mod process;
 mod recipes;
+mod reload;
 pub use optical_construction::{OpticalConstructionCandidate, prepare_optical_construction};
 pub mod library;
 pub mod storage;
@@ -454,6 +455,14 @@ pub enum Edit {
     /// definition and the pose of one occurrence of it.
     ImportParts {
         parts: Vec<(Arc<SourceAsset>, RigidPoseMm)>,
+    },
+    /// Atomic CAD revision reload (`v1 -> v2`): replaces `old_definition_id`
+    /// with `new_source`, remapping face-bound overlays, semantic face rules,
+    /// and analysis cases according to `face_remapping` with full Undo/Redo.
+    ReloadDefinition {
+        old_definition_id: DefinitionId,
+        new_source: Arc<SourceAsset>,
+        face_remapping: BTreeMap<FaceId, Option<FaceId>>,
     },
     Add {
         definition_id: DefinitionId,
@@ -1361,6 +1370,18 @@ impl Project {
                 for (source, pose) in parts {
                     self.import_part(&mut snapshot, source, pose, &mut next_occurrence)?;
                 }
+            }
+            Edit::ReloadDefinition {
+                old_definition_id,
+                new_source,
+                face_remapping,
+            } => {
+                reload::apply_reload_definition(
+                    &mut snapshot,
+                    &old_definition_id,
+                    new_source,
+                    &face_remapping,
+                )?;
             }
             Edit::Add {
                 definition_id,

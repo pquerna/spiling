@@ -98,9 +98,8 @@ pub fn base_speed_mm_s(
     exposed: bool,
     layer: u32,
 ) -> f64 {
-    if kind == DepositionKind::Ironing
-        && let Some(iron) = recipe.top_surface.ironing
-    {
+    if kind == DepositionKind::Ironing {
+        let iron = recipe.top_surface.ironing.unwrap_or_default();
         return iron.speed_mm_s.min(process.speed_mm_s);
     }
     let Some(speeds) = &recipe.role_speeds else {

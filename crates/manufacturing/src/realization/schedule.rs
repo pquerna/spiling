@@ -194,8 +194,14 @@ pub(super) fn apply(
                 layer: layer.index,
                 prerequisites: &dependencies[tasks.len()],
                 duration_s: length / process.speed_mm_s,
-                seam_policy: (closed(path) && path.owner == Some(DepositionOwner::Wall))
-                    .then_some(intent.recipe.seam_policy),
+                seam_policy: (closed(path) && path.owner == Some(DepositionOwner::Wall)).then_some(
+                    match (path.kind, path.exposed, plan.resolved_seam_avoid_xy) {
+                        (DepositionKind::Perimeter, true, Some(xy)) => {
+                            SeamPolicy::PreferredBuildDirection { xy }
+                        }
+                        _ => intent.recipe.seam_policy,
+                    },
+                ),
                 physical_z_mm: path.physical_z_mm,
             });
         }

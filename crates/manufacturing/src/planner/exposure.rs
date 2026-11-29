@@ -162,11 +162,14 @@ pub(super) fn plan_top_ironing(
     layers: &mut [PrintLayer],
     sections: &[SectionSpan],
     intent: &ManufacturingIntent,
+    iron_top_z_mm: &[f64],
     cancel: &AtomicBool,
 ) -> Result<(), ManufacturingError> {
-    let Some(iron) = intent.recipe.top_surface.ironing else {
+    let global_iron = intent.recipe.top_surface.ironing;
+    if global_iron.is_none() && iron_top_z_mm.is_empty() {
         return Ok(());
-    };
+    }
+    let iron = global_iron.unwrap_or_default();
     if matches!(intent.printer.workflow, JobWorkflow::FixedDualMarlin { .. }) {
         return Ok(());
     }
@@ -178,6 +181,13 @@ pub(super) fn plan_top_ironing(
     let count = layers.len();
     for (index, layer) in layers.iter_mut().enumerate() {
         check_cancel(cancel)?;
+        if global_iron.is_none()
+            && !iron_top_z_mm
+                .iter()
+                .any(|&z| (layer.z_mm - z).abs() <= layer.height_mm + 0.05)
+        {
+            continue;
+        }
         if !layer
             .paths
             .iter()

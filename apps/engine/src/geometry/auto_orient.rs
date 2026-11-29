@@ -34,9 +34,42 @@ struct ScoredOrientation {
     rotation_xyzw: [f64; 4],
     fits: bool,
     overhang_mm2: f64,
+    elevated_overhang_mm2: f64,
     bed_contact_mm2: f64,
     height_mm: f64,
+    z_load_alignment: Option<f64>,
     score: f64,
+}
+
+/// Evaluate ranked multi-option orientation proposals (`LeastSupport`, `Fastest`,
+/// `BestCosmeticSurface`, and `StrongestLoadAxis` when `load_axis_local` is
+/// provided) for `definition` on `printer.build_envelope`.
+#[allow(dead_code)]
+pub(super) fn propose_orientations(
+    definition: &Definition,
+    current_pose: RigidPoseMm,
+    printer: &PrinterSpecification,
+    layer_height_mm: f64,
+    load_axis_local: Option<[f64; 3]>,
+    additional_bytes: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<OrientationProposal>, GeometryError> {
+    check_cancel(cancel)?;
+    let (model, _) =
+        definition.prepare_with_budget(TolerantPolicy::default(), additional_bytes, cancel)?;
+    if model.triangles().is_empty() || model.positions().is_empty() {
+        return Ok(Vec::new());
+    }
+    propose_orientations_for_mesh(
+        model.positions(),
+        model.triangles(),
+        current_pose.rotation_xyzw,
+        printer.build_envelope,
+        printer.motion_resolution.xy_mm,
+        layer_height_mm,
+        load_axis_local,
+        cancel,
+    )
 }
 
 /// Choose the best printing rotation for `definition` starting from `current_pose`,
@@ -229,8 +262,10 @@ fn choose_rotation_for_mesh(
             rotation_xyzw: q,
             fits,
             overhang_mm2,
+            elevated_overhang_mm2,
             bed_contact_mm2,
             height_mm: span[2],
+            z_load_alignment: None,
             score,
         })
     };
@@ -253,7 +288,13 @@ fn choose_rotation_for_mesh(
     // fixes an envelope miss or improves the score by at least 1%.
     let meaningful = (best.fits && !current.fits)
         || best.score + 1e-3 < current.score - 0.01 * current.score.abs().max(1.0);
-    let _ = (best.overhang_mm2, best.bed_contact_mm2, best.height_mm);
+    let _ = (
+        best.overhang_mm2,
+        best.elevated_overhang_mm2,
+        best.bed_contact_mm2,
+        best.height_mm,
+        best.z_load_alignment,
+    );
     if meaningful {
         let normalized = normalize_quat(best.rotation_xyzw).ok_or_else(|| {
             error(
@@ -265,6 +306,207 @@ fn choose_rotation_for_mesh(
     } else {
         Ok(current_q)
     }
+}
+
+/// Evaluate distinct trade-off orientation proposals (`LeastSupport`, `Fastest`,
+/// `BestCosmeticSurface`, and `StrongestLoadAxis` when a load direction is given).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn propose_orientations_for_mesh(
+    positions: &[[f64; 3]],
+    triangles: &[[u32; 3]],
+    current_q: [f64; 4],
+    envelope: AabbMm,
+    xy_slack: f64,
+    layer_height_mm: f64,
+    load_axis_local: Option<[f64; 3]>,
+    cancel: &AtomicBool,
+) -> Result<Vec<OrientationProposal>, GeometryError> {
+    let layer_h = layer_height_mm.max(0.05);
+    let unit_load = load_axis_local.and_then(|v| {
+        let l = length(v);
+        (l.is_finite() && l > 1e-9).then(|| scale(v, 1.0 / l))
+    });
+    let mut normals_and_areas: Vec<([f64; 3], f64, [f64; 3])> = Vec::with_capacity(triangles.len());
+    let mut buckets: BTreeMap<[i32; 3], ([f64; 3], f64)> = BTreeMap::new();
+    let mut total_area = 0.0_f64;
+
+    for (idx, &[i0, i1, i2]) in triangles.iter().enumerate() {
+        if idx & 4095 == 0 {
+            check_cancel(cancel)?;
+        }
+        let a = positions[i0 as usize];
+        let b = positions[i1 as usize];
+        let c = positions[i2 as usize];
+        let cross = cross(sub(b, a), sub(c, a));
+        let twice_area = length(cross);
+        if !twice_area.is_finite() || twice_area <= 1e-12 {
+            continue;
+        }
+        let area = 0.5 * twice_area;
+        let normal = scale(cross, 1.0 / twice_area);
+        let centroid = [
+            (a[0] + b[0] + c[0]) / 3.0,
+            (a[1] + b[1] + c[1]) / 3.0,
+            (a[2] + b[2] + c[2]) / 3.0,
+        ];
+        normals_and_areas.push((normal, area, centroid));
+        total_area += area;
+        let key = [
+            (normal[0] * 200.0).round() as i32,
+            (normal[1] * 200.0).round() as i32,
+            (normal[2] * 200.0).round() as i32,
+        ];
+        let entry = buckets.entry(key).or_insert(([0.0; 3], 0.0));
+        entry.0[0] += normal[0] * area;
+        entry.0[1] += normal[1] * area;
+        entry.0[2] += normal[2] * area;
+        entry.1 += area;
+    }
+    if normals_and_areas.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut candidates: Vec<[f64; 4]> = Vec::new();
+    let mut seen_down: Vec<[f64; 3]> = Vec::new();
+    seen_down.push(rotate_inv(current_q, [0.0, 0.0, -1.0]));
+    candidates.push(current_q);
+
+    let mut push_down = |down: [f64; 3]| {
+        let len = length(down);
+        if !len.is_finite() || len <= 1e-12 {
+            return;
+        }
+        let unit = scale(down, 1.0 / len);
+        if seen_down.iter().any(|&other| dot(other, unit) >= MERGE_COS) {
+            return;
+        }
+        seen_down.push(unit);
+        candidates.push(rotation_aligning(unit, [0.0, 0.0, -1.0]));
+    };
+    for axis in [
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+    ] {
+        push_down(axis);
+    }
+    let mut clusters: Vec<([f64; 3], f64)> = buckets.into_values().collect();
+    clusters.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| a.0[0].total_cmp(&b.0[0]))
+            .then_with(|| a.0[1].total_cmp(&b.0[1]))
+            .then_with(|| a.0[2].total_cmp(&b.0[2]))
+    });
+    for (sum_n, _) in clusters.into_iter().take(MAX_FACE_CLUSTERS) {
+        push_down(sum_n);
+    }
+
+    let area_scale = total_area.sqrt().max(1.0);
+    let bed_size = [
+        envelope.max[0] - envelope.min[0] + 2.0 * xy_slack,
+        envelope.max[1] - envelope.min[1] + 2.0 * xy_slack,
+        envelope.max[2] - envelope.min[2],
+    ];
+
+    let mut evaluated = Vec::with_capacity(candidates.len());
+    for q in candidates {
+        check_cancel(cancel)?;
+        let Some(q) = normalize_quat(q) else {
+            continue;
+        };
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for &p in positions {
+            let r = rotate(q, p);
+            for a in 0..3 {
+                lo[a] = lo[a].min(r[a]);
+                hi[a] = hi[a].max(r[a]);
+            }
+        }
+        let span = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        let fits = span[0] <= bed_size[0] && span[1] <= bed_size[1] && span[2] <= bed_size[2];
+        let mut bed_contact_mm2 = 0.0_f64;
+        let mut overhang_mm2 = 0.0_f64;
+        let mut elevated_overhang_mm2 = 0.0_f64;
+        for &(n_local, area, c_local) in &normals_and_areas {
+            let nz = rotate_z(q, n_local);
+            if nz >= -OVERHANG_COS {
+                continue;
+            }
+            let cz = rotate_z(q, c_local);
+            let dz = (cz - lo[2]).max(0.0);
+            if nz <= -FLAT_DOWN_COS && dz <= BED_CONTACT_Z_MM {
+                bed_contact_mm2 += area;
+            } else if dz > BED_CONTACT_Z_MM {
+                overhang_mm2 += area;
+                elevated_overhang_mm2 += area * (1.0 + 0.015 * dz);
+            }
+        }
+        let z_load_alignment = unit_load.map(|v| rotate_z(q, v).abs().clamp(0.0, 1.0));
+        let score = 2.5 * overhang_mm2 + elevated_overhang_mm2 - 0.35 * bed_contact_mm2
+            + 0.02 * span[2] * area_scale;
+        evaluated.push(ScoredOrientation {
+            rotation_xyzw: q,
+            fits,
+            overhang_mm2,
+            elevated_overhang_mm2,
+            bed_contact_mm2,
+            height_mm: span[2],
+            z_load_alignment,
+            score,
+        });
+    }
+
+    let pick = |goal: OrientationGoal,
+                metric: &dyn Fn(&ScoredOrientation) -> f64|
+     -> Option<OrientationProposal> {
+        let best = evaluated.iter().min_by(|a, b| {
+            b.fits
+                .cmp(&a.fits)
+                .then_with(|| metric(a).total_cmp(&metric(b)))
+                .then_with(|| a.score.total_cmp(&b.score))
+        })?;
+        Some(OrientationProposal {
+            goal,
+            rotation_xyzw: best.rotation_xyzw,
+            fits_bed: best.fits,
+            estimated_layers: (best.height_mm / layer_h).ceil().max(1.0) as u32,
+            overhang_area_mm2: best.overhang_mm2,
+            bed_contact_area_mm2: best.bed_contact_mm2,
+            height_mm: best.height_mm,
+            z_load_alignment: best.z_load_alignment,
+        })
+    };
+
+    let mut proposals = Vec::new();
+    if let Some(p) = pick(OrientationGoal::LeastSupport, &|s| {
+        2.5 * s.overhang_mm2 + s.elevated_overhang_mm2 - 0.2 * s.bed_contact_mm2
+    }) {
+        proposals.push(p);
+    }
+    if let Some(p) = pick(OrientationGoal::Fastest, &|s| {
+        s.height_mm * area_scale + 0.35 * s.overhang_mm2 - 0.05 * s.bed_contact_mm2
+    }) {
+        proposals.push(p);
+    }
+    if let Some(p) = pick(OrientationGoal::BestCosmeticSurface, &|s| {
+        3.0 * s.overhang_mm2 - 0.6 * s.bed_contact_mm2 + 0.01 * s.height_mm * area_scale
+    }) {
+        proposals.push(p);
+    }
+    if unit_load.is_some()
+        && let Some(p) = pick(OrientationGoal::StrongestLoadAxis, &|s| {
+            // Penalize aligning principal load with weak Z inter-layer bonding.
+            let z_align = s.z_load_alignment.unwrap_or(1.0);
+            z_align * total_area * 2.0 + 0.5 * s.overhang_mm2 - 0.1 * s.bed_contact_mm2
+        })
+    {
+        proposals.push(p);
+    }
+    Ok(proposals)
 }
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -468,6 +710,60 @@ mod tests {
             ((z_max - z_min) - 20.0).abs() < 0.05,
             "expected tall part to lay flat inside Z=100 envelope, got {:.3} mm",
             z_max - z_min
+        );
+    }
+
+    #[test]
+    fn multi_option_auto_orient_proposes_fastest_least_support_cosmetic_and_strongest_load_axis() {
+        let (v, t) = t_bracket_mesh();
+        let envelope = AabbMm::new([0.0; 3], [220.0; 3]).unwrap();
+        let cancel = AtomicBool::new(false);
+        // Principal load runs along local Z (stem axis); StrongestLoadAxis must
+        // lay the stem flat into XY so tension runs along extrusions, not Z bonds!
+        let proposals = propose_orientations_for_mesh(
+            &v,
+            &t,
+            [0.0, 0.0, 0.0, 1.0],
+            envelope,
+            0.0125,
+            0.2,
+            Some([0.0, 0.0, 1.0]),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(proposals.len(), 4);
+        assert!(
+            proposals
+                .iter()
+                .all(|p| p.fits_bed && p.estimated_layers >= 1)
+        );
+
+        let fastest = proposals
+            .iter()
+            .find(|p| p.goal == OrientationGoal::Fastest)
+            .unwrap();
+        assert!(
+            (fastest.height_mm - 10.0).abs() < 0.1,
+            "Fastest must lay the 10 mm thin side flat, got height {:.2} mm",
+            fastest.height_mm
+        );
+        let least_support = proposals
+            .iter()
+            .find(|p| p.goal == OrientationGoal::LeastSupport)
+            .unwrap();
+        assert!(
+            least_support.overhang_area_mm2 < 1e-3,
+            "LeastSupport must eliminate elevated overhangs, got {:.2} mm^2",
+            least_support.overhang_area_mm2
+        );
+        let strongest = proposals
+            .iter()
+            .find(|p| p.goal == OrientationGoal::StrongestLoadAxis)
+            .unwrap();
+        assert!(
+            strongest.z_load_alignment.unwrap() < 0.05,
+            "StrongestLoadAxis must align load axis into XY (|dot(load,Z)| < 0.05), got {:?}",
+            strongest.z_load_alignment
         );
     }
 }

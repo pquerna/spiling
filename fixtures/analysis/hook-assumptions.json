@@ -73,7 +73,8 @@
       "small_hole_max_diameter_mm": 12.0,
       "xy_scale_factor": 1.0,
       "z_scale_factor": 1.0
-    }
+    },
+    "face_rules": []
   },
   "laws": {
     "name": "Explicit orthotropic planned-hook hypothesis; uncalibrated effective core at 30%",
@@ -291,7 +292,7 @@
         "monotonic": false,
         "one_wall_top": false,
         "ironing": null,
-      "uniform_outer_sheen": false
+        "uniform_outer_sheen": false
       },
       "scarf_seam": {
         "kind": "disabled"
@@ -302,7 +303,8 @@
         "small_hole_max_diameter_mm": 12.0,
         "xy_scale_factor": 1.0,
         "z_scale_factor": 1.0
-      }
+      },
+      "face_rules": []
     }
   },
   "maximum_span_mm": 12,

@@ -18,6 +18,7 @@ pub(crate) mod cathedral;
 mod combined;
 mod compensation;
 mod exposure;
+mod face_rules;
 mod native;
 mod partition;
 pub(crate) mod pipeline;
@@ -100,7 +101,17 @@ fn effective_wall_perimeters(intent: &ManufacturingIntent, index: u32, layer_cou
     {
         1
     } else {
-        intent.recipe.perimeter_count
+        let extra = intent
+            .recipe
+            .face_rules
+            .iter()
+            .filter_map(|rule| match rule.kind {
+                FaceRuleKind::Reinforce { extra_perimeters } => Some(extra_perimeters),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        intent.recipe.perimeter_count.saturating_add(extra)
     }
 }
 
@@ -960,10 +971,16 @@ fn admit_schedule<'model>(
         index = end;
     }
     *source_sections = tolerant::SectionStore::default();
+    let resolved_face_rules = face_rules::resolve(
+        input.occurrences,
+        input.definitions,
+        &input.intent.recipe.face_rules,
+    )?;
     compensation::apply(
         &mut sections,
         compensated_prefix_len,
         input.intent,
+        &resolved_face_rules.bore_fits,
         &native_surfaces,
         cancel,
     )?;
@@ -2621,7 +2638,33 @@ fn admit_schedule<'model>(
         region::cross_hatch::prune_lightning_layers(&mut layers, &sections, recipe, cancel)?;
         exposure::mark_exposed_top(&mut layers, &sections, cancel)?;
         exposure::mark_overhang_walls(&mut layers, &sections, input.intent, cancel)?;
-        exposure::plan_top_ironing(&mut layers, &sections, input.intent, cancel)?;
+        exposure::plan_top_ironing(
+            &mut layers,
+            &sections,
+            input.intent,
+            &resolved_face_rules.iron_top_z_mm,
+            cancel,
+        )?;
+        if !resolved_face_rules.support_free_underside_z_mm.is_empty() {
+            for &underside_z in &resolved_face_rules.support_free_underside_z_mm {
+                let conflict = layers.iter().any(|layer| {
+                    layer.z_mm <= underside_z + 0.05
+                        && layer.z_mm >= underside_z - 2.0 * recipe.layer_height_mm - 0.5
+                        && layer
+                            .paths
+                            .iter()
+                            .any(|p| p.kind == DepositionKind::SupportInterface)
+                });
+                if conflict {
+                    return Err(error(
+                        ManufacturingErrorCode::UnsupportedGeometry,
+                        format!(
+                            "support-free face rule at z = {underside_z:.2} mm conflicts with required overhang support; reorient part or remove the SupportFree rule"
+                        ),
+                    ));
+                }
+            }
+        }
         timing.mark("tail_exposed_top");
         support::object_volumes(&mut layers, input.intent)?;
         timing.mark("tail_volumes");
@@ -2658,6 +2701,7 @@ fn admit_schedule<'model>(
             schema_version: MANUFACTURING_SCHEMA_VERSION,
             sparse_bands: Vec::new(),
             adhesion,
+            resolved_seam_avoid_xy: resolved_face_rules.seam_avoid_xy,
             process_resolution: process_captures
                 .iter()
                 .flat_map(|capture| {

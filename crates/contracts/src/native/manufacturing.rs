@@ -1818,6 +1818,54 @@ impl TryFrom<rpc::PlanarPrintRecipe> for PlanarPrintRecipe {
                         z_scale_factor: c.z_scale_factor,
                     }
                 },
+                face_rules: value
+                    .face_rules
+                    .into_iter()
+                    .map(|rule| -> Result<SemanticFaceRule, String> {
+                        let occurrence_id =
+                            OccurrenceId::new(rule.occurrence_id).map_err(|e| e.to_string())?;
+                        let face_id = crate::geometry::FaceId::parse(&rule.face_id)
+                            .map_err(|e| e.to_string())?;
+                        let kind = match required(rule.kind, "semantic face rule kind")? {
+                            rpc::semantic_face_rule::Kind::CosmeticNoSeam(_) => {
+                                FaceRuleKind::CosmeticNoSeam
+                            }
+                            rpc::semantic_face_rule::Kind::BoreFit(bf) => {
+                                let class = match required(bf.kind, "bore fit class")? {
+                                    rpc::bore_fit_class::Kind::Clearance(_) => {
+                                        BoreFitClass::Clearance
+                                    }
+                                    rpc::bore_fit_class::Kind::HeatSetInsert(_) => {
+                                        BoreFitClass::HeatSetInsert
+                                    }
+                                    rpc::bore_fit_class::Kind::PressFit(_) => {
+                                        BoreFitClass::PressFit
+                                    }
+                                    rpc::bore_fit_class::Kind::ExactOffset(e) => {
+                                        BoreFitClass::ExactOffset {
+                                            radial_mm: e.radial_mm,
+                                        }
+                                    }
+                                };
+                                FaceRuleKind::BoreFit { class }
+                            }
+                            rpc::semantic_face_rule::Kind::SupportFree(_) => {
+                                FaceRuleKind::SupportFree
+                            }
+                            rpc::semantic_face_rule::Kind::IronTop(_) => FaceRuleKind::IronTop,
+                            rpc::semantic_face_rule::Kind::Reinforce(r) => {
+                                FaceRuleKind::Reinforce {
+                                    extra_perimeters: r.extra_perimeters,
+                                }
+                            }
+                        };
+                        Ok(SemanticFaceRule {
+                            occurrence_id,
+                            face_id,
+                            kind,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
             },
             Self::validate,
         )
@@ -1925,6 +1973,48 @@ impl TryFrom<PlanarPrintRecipe> for rpc::PlanarPrintRecipe {
                 xy_scale_factor: value.compensation.xy_scale_factor,
                 z_scale_factor: value.compensation.z_scale_factor,
             }),
+            face_rules: value
+                .face_rules
+                .into_iter()
+                .map(|rule| rpc::SemanticFaceRule {
+                    occurrence_id: rule.occurrence_id.get(),
+                    face_id: rule.face_id.as_str().to_string(),
+                    kind: Some(match rule.kind {
+                        FaceRuleKind::CosmeticNoSeam => {
+                            rpc::semantic_face_rule::Kind::CosmeticNoSeam(true)
+                        }
+                        FaceRuleKind::BoreFit { class } => {
+                            rpc::semantic_face_rule::Kind::BoreFit(rpc::BoreFitClass {
+                                kind: Some(match class {
+                                    BoreFitClass::Clearance => {
+                                        rpc::bore_fit_class::Kind::Clearance(true)
+                                    }
+                                    BoreFitClass::HeatSetInsert => {
+                                        rpc::bore_fit_class::Kind::HeatSetInsert(true)
+                                    }
+                                    BoreFitClass::PressFit => {
+                                        rpc::bore_fit_class::Kind::PressFit(true)
+                                    }
+                                    BoreFitClass::ExactOffset { radial_mm } => {
+                                        rpc::bore_fit_class::Kind::ExactOffset(
+                                            rpc::BoreFitExactOffset { radial_mm },
+                                        )
+                                    }
+                                }),
+                            })
+                        }
+                        FaceRuleKind::SupportFree => {
+                            rpc::semantic_face_rule::Kind::SupportFree(true)
+                        }
+                        FaceRuleKind::IronTop => rpc::semantic_face_rule::Kind::IronTop(true),
+                        FaceRuleKind::Reinforce { extra_perimeters } => {
+                            rpc::semantic_face_rule::Kind::Reinforce(rpc::FaceRuleReinforce {
+                                extra_perimeters,
+                            })
+                        }
+                    }),
+                })
+                .collect(),
         })
     }
 }

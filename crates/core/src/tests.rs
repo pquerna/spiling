@@ -524,6 +524,7 @@ pub(crate) fn manufacturing_intent() -> ManufacturingIntent {
             top_surface: TopSurfacePolicy::default(),
             scarf_seam: ScarfSeamPolicy::Disabled,
             compensation: DimensionalCompensation::default(),
+            face_rules: Vec::new(),
             first_layer_height_mm: None,
             skirt: None,
             brim: None,
@@ -623,6 +624,7 @@ pub(crate) fn manufacturing_bundle(project: &Project) -> ManufacturingBundle {
             process_resolution: vec![],
             sparse_bands: vec![],
             adhesion: Default::default(),
+            resolved_seam_avoid_xy: None,
             native_geometry: NativeGeometryCoverageSummary {
                 requested_shape_error_mm: 0.01,
                 achieved_shape_error_mm: 0.0,
@@ -3372,4 +3374,168 @@ fn policy_reassessment_requires_changed_semantics_and_never_mutates_current() {
         interior_policy_opportunity(&project.snapshot()).unwrap(),
         Some(opportunity)
     );
+}
+
+#[test]
+fn cad_revision_reload_remaps_overlays_face_rules_and_analysis_with_atomic_undo() {
+    let mut project = Project::new();
+    let v1_source = asset(
+        b"ISO-10303-21; /* bracket v1 */ END-ISO-10303-21;".to_vec(),
+        "bracket-v1.step",
+    );
+    let v1_def = v1_source.record.definition_id.clone();
+    edit(
+        &mut project,
+        Edit::Import {
+            source: v1_source.clone(),
+            pose: RigidPoseMm::IDENTITY,
+        },
+    );
+    let occ_id = *project.snapshot().occurrences.keys().next().unwrap();
+    let layout_id = project.snapshot().focused_layout.clone();
+
+    let preserved_v1 = FaceId::from_step_entity(10).unwrap();
+    let removed_v1 = FaceId::from_step_entity(20).unwrap();
+    let preserved_v2 = FaceId::from_step_entity(101).unwrap();
+
+    // Attach surface overlays on both faces.
+    edit(
+        &mut project,
+        Edit::AddSurfaceFinish {
+            scope: SurfaceScope::Occurrence {
+                occurrence_id: occ_id,
+                expected_definition_id: v1_def.clone(),
+            },
+            face_id: preserved_v1.clone(),
+            finish: SurfaceFinish::Smooth,
+        },
+    );
+    edit(
+        &mut project,
+        Edit::AddSurfaceFinish {
+            scope: SurfaceScope::Definition {
+                definition_id: v1_def.clone(),
+            },
+            face_id: removed_v1.clone(),
+            finish: SurfaceFinish::Smooth,
+        },
+    );
+
+    // Attach semantic face rules on both faces.
+    let mut m_intent = manufacturing_intent();
+    m_intent.recipe.face_rules = vec![
+        SemanticFaceRule {
+            occurrence_id: occ_id,
+            face_id: preserved_v1.clone(),
+            kind: FaceRuleKind::CosmeticNoSeam,
+        },
+        SemanticFaceRule {
+            occurrence_id: occ_id,
+            face_id: removed_v1.clone(),
+            kind: FaceRuleKind::IronTop,
+        },
+    ];
+    edit(
+        &mut project,
+        Edit::SetManufacturingIntent {
+            intent: Arc::new(m_intent),
+        },
+    );
+
+    // Attach an analysis case referencing both faces.
+    let case_id = spiling_contracts::analysis::AnalysisCaseId::new();
+    edit(
+        &mut project,
+        Edit::Analysis {
+            edit: spiling_contracts::analysis::AnalysisEdit::Put {
+                case: spiling_contracts::analysis::AnalysisCase {
+                    id: case_id.clone(),
+                    name: "Bracket load".into(),
+                    layout_id,
+                    occurrence_id: occ_id,
+                    definition_id: v1_def.clone(),
+                    source_hash: v1_source.record.provenance.source_hash.clone(),
+                    mode: spiling_contracts::analysis::AnalysisMode::Basic,
+                    loads: vec![spiling_contracts::analysis::AnalysisFaceLoad {
+                        face_id: preserved_v1.clone(),
+                        footprint: spiling_contracts::analysis::load::ForceFootprint::WholeFace {},
+                        force_n: [0.0, 0.0, -25.0],
+                        moment_n_mm: [0.0; 3],
+                    }],
+                    restraints: vec![spiling_contracts::analysis::AnalysisFaceRestraint {
+                        face_id: removed_v1.clone(),
+                        fixed_translation: [true, true, true],
+                    }],
+                    fasteners: Vec::new(),
+                },
+            },
+        },
+    );
+
+    // Execute atomic v1 -> v2 CAD revision reload.
+    let v2_source = asset(
+        b"ISO-10303-21; /* bracket v2 */ END-ISO-10303-21;".to_vec(),
+        "bracket-v2.step",
+    );
+    let v2_def = v2_source.record.definition_id.clone();
+    let mut remapping = BTreeMap::new();
+    remapping.insert(preserved_v1.clone(), Some(preserved_v2.clone()));
+    remapping.insert(removed_v1.clone(), None);
+
+    edit(
+        &mut project,
+        Edit::ReloadDefinition {
+            old_definition_id: v1_def.clone(),
+            new_source: v2_source.clone(),
+            face_remapping: remapping,
+        },
+    );
+
+    let snap = project.snapshot();
+    assert!(!snap.sources.contains_key(&v1_def));
+    assert!(snap.sources.contains_key(&v2_def));
+    assert_eq!(snap.occurrences[&occ_id].definition_id, v2_def);
+    assert_eq!(snap.surface_overlays.layers.len(), 1);
+    assert_eq!(snap.surface_overlays.layers[0].face_id, preserved_v2);
+    let rules = &snap
+        .manufacturing_intent
+        .as_ref()
+        .unwrap()
+        .recipe
+        .face_rules;
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].face_id, preserved_v2);
+    let reloaded_case = &snap.analysis.cases[0].case;
+    assert_eq!(reloaded_case.definition_id, v2_def);
+    assert_eq!(reloaded_case.loads.len(), 1);
+    assert_eq!(reloaded_case.loads[0].face_id, preserved_v2);
+    assert!(reloaded_case.restraints.is_empty());
+
+    // Atomic Undo restores v1 and every original face binding in one step.
+    project.undo().unwrap();
+    let undone = project.snapshot();
+    assert!(undone.sources.contains_key(&v1_def));
+    assert_eq!(undone.occurrences[&occ_id].definition_id, v1_def);
+    assert_eq!(undone.surface_overlays.layers.len(), 2);
+    assert_eq!(
+        undone
+            .manufacturing_intent
+            .as_ref()
+            .unwrap()
+            .recipe
+            .face_rules
+            .len(),
+        2
+    );
+    assert_eq!(undone.analysis.cases[0].case.loads[0].face_id, preserved_v1);
+    assert_eq!(
+        undone.analysis.cases[0].case.restraints[0].face_id,
+        removed_v1
+    );
+
+    // Redo cleanly reapplies v2.
+    project.redo().unwrap();
+    let redone = project.snapshot();
+    assert!(redone.sources.contains_key(&v2_def));
+    assert_eq!(redone.surface_overlays.layers[0].face_id, preserved_v2);
 }

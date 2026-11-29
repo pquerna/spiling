@@ -65,8 +65,15 @@ pub(super) fn validate_wall_seams(
             super::cancelled(cancel)?;
             let points = &path.points_mm;
             if path.owner == Some(DepositionOwner::Wall) && points.first() == points.last() {
+                let effective_seam_policy =
+                    match (path.kind, path.exposed, plan.resolved_seam_avoid_xy) {
+                        (DepositionKind::Perimeter, true, Some(xy)) => {
+                            SeamPolicy::PreferredBuildDirection { xy }
+                        }
+                        _ => recipe.seam_policy,
+                    };
                 let vertices = &points[..points.len() - 1];
-                let direction = match recipe.seam_policy {
+                let direction = match effective_seam_policy {
                     SeamPolicy::Nearest | SeamPolicy::AlignedCorner => None,
                     SeamPolicy::PreferredBuildDirection { xy } => Some(xy),
                     SeamPolicy::Distributed => {
@@ -84,7 +91,7 @@ pub(super) fn validate_wall_seams(
                         Some(COMPASS[((7 * u64::from(layer.index) + identity) % 16) as usize])
                     }
                 };
-                let corner_scores = if recipe.seam_policy == SeamPolicy::AlignedCorner {
+                let corner_scores = if effective_seam_policy == SeamPolicy::AlignedCorner {
                     let vn = vertices.len();
                     let mut pts = Vec::with_capacity(vn);
                     for &raw in vertices {

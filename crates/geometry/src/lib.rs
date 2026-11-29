@@ -6,6 +6,7 @@
 
 mod analysis;
 mod compute;
+pub mod correspondence;
 mod exact_coefficient;
 mod import;
 mod kernel;

@@ -116,6 +116,7 @@ fn intent() -> ManufacturingIntent {
             top_surface: TopSurfacePolicy::default(),
             scarf_seam: ScarfSeamPolicy::Disabled,
             compensation: DimensionalCompensation::default(),
+            face_rules: Vec::new(),
             first_layer_height_mm: None,
             skirt: None,
             brim: None,

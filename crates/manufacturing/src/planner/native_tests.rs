@@ -6137,3 +6137,168 @@ fn zero_gap_dissimilar_ams_flush_into_infill_and_model_resting_trees_verify_inde
         "flush-into-infill/support ({flush_with:.2} mm) must not exceed full chute flush ({flush_without:.2} mm)"
     );
 }
+
+#[test]
+fn semantic_face_rules_bore_fit_cosmetic_no_seam_iron_top_reinforce_and_support_free() {
+    use spiling_contracts::geometry::AnalyticSurfaceDescription;
+    let cancel = AtomicBool::new(false);
+    let through_hole_bytes = include_bytes!("../../../../fixtures/geometry/through-hole.step");
+    let hole_scene = NativeScene::new(through_hole_bytes, &[translated(10.0, 10.0, 0.0)]);
+    let occ_id = hole_scene.occurrences[0].occurrence_id;
+    let def = hole_scene
+        .definitions
+        .values()
+        .next()
+        .expect("through-hole definition");
+
+    let bore_face = def
+        .faces()
+        .iter()
+        .find(|f| {
+            matches!(
+                &f.geometry.analytic,
+                Some(AnalyticSurfaceDescription::Cylinder { axis_direction, .. })
+                    if axis_direction[2].abs() >= 0.995
+            )
+        })
+        .expect("through-hole must have a vertical cylindrical bore face");
+    let top_face = def
+        .faces()
+        .iter()
+        .find(|f| {
+            matches!(
+                &f.geometry.analytic,
+                Some(AnalyticSurfaceDescription::Plane { normal, .. })
+                    if (if f.orientation { normal[2] } else { -normal[2] }) >= 0.995
+            )
+        })
+        .expect("through-hole must have an upward-facing top planar face");
+    let side_face = def
+        .faces()
+        .iter()
+        .find(|f| {
+            matches!(
+                &f.geometry.analytic,
+                Some(AnalyticSurfaceDescription::Plane { normal, .. })
+                    if normal[0].hypot(normal[1]) >= 0.99
+            )
+        })
+        .expect("through-hole must have a vertical side planar face");
+
+    let mut base_intent = intent(false);
+    base_intent.recipe.top_surface.ironing = None;
+    base_intent.recipe.compensation = DimensionalCompensation::default();
+    let base_bundle = compile(hole_scene.input(&base_intent), &cancel).unwrap();
+    let base_report = crate::verify_bundle(&base_bundle, &cancel).unwrap();
+    assert!(base_report.verified);
+    let base_perims: usize = base_bundle.bundle.plan.layers[2]
+        .paths
+        .iter()
+        .filter(|p| p.kind == DepositionKind::Perimeter)
+        .count();
+    let base_ironing: usize = base_bundle
+        .bundle
+        .plan
+        .layers
+        .iter()
+        .flat_map(|l| &l.paths)
+        .filter(|p| p.kind == DepositionKind::Ironing)
+        .count();
+    assert_eq!(base_ironing, 0);
+
+    // Apply BoreFit (Clearance), CosmeticNoSeam, IronTop, and Reinforce (+2 walls).
+    let mut ruled_intent = base_intent.clone();
+    ruled_intent.recipe.face_rules = vec![
+        SemanticFaceRule {
+            occurrence_id: occ_id,
+            face_id: bore_face.face_id.clone(),
+            kind: FaceRuleKind::BoreFit {
+                class: BoreFitClass::Clearance,
+            },
+        },
+        SemanticFaceRule {
+            occurrence_id: occ_id,
+            face_id: side_face.face_id.clone(),
+            kind: FaceRuleKind::CosmeticNoSeam,
+        },
+        SemanticFaceRule {
+            occurrence_id: occ_id,
+            face_id: top_face.face_id.clone(),
+            kind: FaceRuleKind::IronTop,
+        },
+        SemanticFaceRule {
+            occurrence_id: occ_id,
+            face_id: bore_face.face_id.clone(),
+            kind: FaceRuleKind::Reinforce {
+                extra_perimeters: 2,
+            },
+        },
+    ];
+    let ruled_bundle = compile(hole_scene.input(&ruled_intent), &cancel).unwrap();
+    let ruled_report = crate::verify_bundle(&ruled_bundle, &cancel).unwrap();
+    assert!(
+        ruled_report.verified,
+        "semantic face rules must verify independently"
+    );
+    assert!(
+        ruled_bundle.bundle.plan.resolved_seam_avoid_xy.is_some(),
+        "CosmeticNoSeam must resolve an opposite seam-avoidance vector"
+    );
+    let ruled_ironing: usize = ruled_bundle
+        .bundle
+        .plan
+        .layers
+        .iter()
+        .flat_map(|l| &l.paths)
+        .filter(|p| p.kind == DepositionKind::Ironing)
+        .count();
+    assert!(
+        ruled_ironing > 0,
+        "IronTop face rule must emit verified ironing paths even with global ironing off"
+    );
+    let ruled_perims: usize = ruled_bundle.bundle.plan.layers[2]
+        .paths
+        .iter()
+        .filter(|p| p.kind == DepositionKind::Perimeter)
+        .count();
+    assert!(
+        ruled_perims > base_perims,
+        "Reinforce(+2) must increase perimeter wall loops ({ruled_perims} vs {base_perims})"
+    );
+    // BoreFit::Clearance (+0.15 mm radial) must shrink net solid area on bore layers.
+    assert!(
+        ruled_bundle.bundle.plan.layers[2]
+            .region_coverage
+            .source_section_area_mm2
+            < base_bundle.bundle.plan.layers[2]
+                .region_coverage
+                .source_section_area_mm2
+                - 0.1,
+        "BoreFit::Clearance must enlarge the vertical bore opening"
+    );
+
+    // SupportFree on a cantilevered underside requiring support must refuse explicitly.
+    let cant_scene = NativeScene::new(BOX, &[RigidPoseMm::IDENTITY, translated(10.0, 0.0, 8.0)]);
+    let cant_occ = cant_scene.occurrences[1].occurrence_id;
+    let cant_def = cant_scene.definitions.values().next().unwrap();
+    let bottom_face = cant_def
+        .faces()
+        .iter()
+        .find(|f| {
+            matches!(
+                &f.geometry.analytic,
+                Some(AnalyticSurfaceDescription::Plane { normal, .. })
+                    if (if f.orientation { normal[2] } else { -normal[2] }) <= -0.995
+            )
+        })
+        .expect("box must have a downward-facing bottom face");
+    let mut sf_intent = intent(true);
+    sf_intent.recipe.face_rules = vec![SemanticFaceRule {
+        occurrence_id: cant_occ,
+        face_id: bottom_face.face_id.clone(),
+        kind: FaceRuleKind::SupportFree,
+    }];
+    let err = compile(cant_scene.input(&sf_intent), &cancel)
+        .expect_err("SupportFree rule on unsupported cantilever underside must refuse explicitly");
+    assert_eq!(err.code, ManufacturingErrorCode::UnsupportedGeometry);
+}

@@ -24,11 +24,12 @@ pub(super) fn apply(
     sections: &mut Vec<SectionSpan>,
     already_compensated: usize,
     intent: &ManufacturingIntent,
+    bore_fits: &[super::face_rules::BoreFitTarget],
     native_surfaces: &[NativeSurfaceSpan],
     cancel: &AtomicBool,
 ) -> Result<(), ManufacturingError> {
     let comp = intent.recipe.compensation;
-    if comp.is_identity()
+    if (comp.is_identity() && bore_fits.is_empty())
         || already_compensated >= sections.len()
         || matches!(intent.printer.workflow, JobWorkflow::FixedDualMarlin { .. })
         || !native_surfaces.is_empty()
@@ -47,8 +48,10 @@ pub(super) fn apply(
         )?;
     }
 
-    // 2. Small vertical bore radial compensation on interior hole rings.
-    if comp.hole_compensation_mm.abs() > 1e-12 {
+    // 2. Small vertical bore radial compensation on interior hole rings, with
+    //    targeted semantic `BoreFit` rules overriding the global small-bore delta
+    //    on matching analytic bores.
+    if comp.hole_compensation_mm.abs() > 1e-12 || !bore_fits.is_empty() {
         for span in sections[already_compensated..].iter_mut() {
             check_cancel(cancel)?;
             if span.material.0.is_empty() {
@@ -61,6 +64,7 @@ pub(super) fn apply(
                 &span.material,
                 comp.hole_compensation_mm,
                 comp.small_hole_max_diameter_mm,
+                bore_fits,
                 cancel,
             )?;
             span.material = Arc::new(updated);
@@ -189,8 +193,9 @@ fn scale_xy(
 
 fn compensate_holes(
     material: &MultiPolygon<f64>,
-    delta_mm: f64,
+    default_delta_mm: f64,
     max_diameter_mm: f64,
+    bore_fits: &[super::face_rules::BoreFitTarget],
     cancel: &AtomicBool,
 ) -> Result<MultiPolygon<f64>, ManufacturingError> {
     let mut out = Vec::with_capacity(material.0.len());
@@ -207,8 +212,27 @@ fn compensate_holes(
             let Some(rect) = hole.bounding_rect() else {
                 continue;
             };
+            let cx = 0.5 * (rect.min().x + rect.max().x);
+            let cy = 0.5 * (rect.min().y + rect.max().y);
             let diameter = rect.width().max(rect.height());
-            if max_diameter_mm > 0.0 && diameter > max_diameter_mm {
+            let radius = 0.5 * diameter;
+            let matched_bore = bore_fits.iter().find(|b| {
+                let d_center = (cx - b.center_xy_mm[0]).hypot(cy - b.center_xy_mm[1]);
+                let d_radius = (radius - b.radius_mm).abs();
+                d_center <= (0.5 + 0.15 * b.radius_mm) && d_radius <= (0.5 + 0.15 * b.radius_mm)
+            });
+            let delta_mm = if let Some(bore) = matched_bore {
+                bore.radial_delta_mm
+            } else {
+                if default_delta_mm.abs() <= 1e-12 {
+                    continue;
+                }
+                if max_diameter_mm > 0.0 && diameter > max_diameter_mm {
+                    continue;
+                }
+                default_delta_mm
+            };
+            if delta_mm.abs() <= 1e-12 {
                 continue;
             }
             let hole_poly = MultiPolygon(vec![Polygon::new(hole.clone(), Vec::new())]);

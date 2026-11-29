@@ -476,6 +476,7 @@ pub fn create_default_intent_with_priority(
                 ScarfSeamPolicy::Disabled
             },
             compensation: default_compensation(priority, &material.polymer_family),
+            face_rules: Vec::new(),
         },
         printer,
     };

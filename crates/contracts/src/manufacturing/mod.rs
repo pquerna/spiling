@@ -31,6 +31,8 @@ mod job;
 pub use job::*;
 mod ams;
 pub use ams::*;
+mod face_rules;
+pub use face_rules::*;
 mod delivery;
 pub use delivery::*;
 mod lifecycle;
@@ -1495,6 +1497,9 @@ pub struct PlanarPrintRecipe {
     /// Dimensional fit & thermal shrinkage compensation (elephant's foot, small
     /// vertical bores, XY/Z polymer shrinkage scale).
     pub compensation: DimensionalCompensation,
+    /// Typed semantic manufacturing rules bound directly to BREP faces.
+    #[serde(deserialize_with = "face_rules::deserialize_face_rules")]
+    pub face_rules: Vec<SemanticFaceRule>,
 }
 
 /// Dimensional fit & thermal shrinkage compensation applied to sliced material
@@ -1567,6 +1572,15 @@ pub struct IroningPolicy {
     pub speed_mm_s: f64,
     /// Spacing between parallel 45° ironing passes, mm (0.05..=0.50).
     pub spacing_mm: f64,
+}
+impl Default for IroningPolicy {
+    fn default() -> Self {
+        Self {
+            flow_fraction: 0.10,
+            speed_mm_s: 30.0,
+            spacing_mm: 0.10,
+        }
+    }
 }
 impl IroningPolicy {
     pub fn validate(&self) -> Result<(), ManufacturingError> {
@@ -2149,6 +2163,7 @@ impl PlanarPrintRecipe {
         self.top_surface.validate()?;
         self.scarf_seam.validate()?;
         self.compensation.validate()?;
+        validate_face_rules(&self.face_rules)?;
         if matches!(self.sparse_infill, SparseInfillPolicy::WebRoof { .. })
             && (self.web_roof_spacing_mm() < self.bead_width_mm
                 || self.web_roof_spacing_mm() > self.automatic_web_roof_spacing_mm())
@@ -4346,6 +4361,10 @@ pub struct NormalizedPrintPlan {
     #[serde(deserialize_with = "sparse_bands")]
     pub sparse_bands: Vec<SparseBandDecision>,
     pub adhesion: AdhesionSummary,
+    /// Resolved XY seam direction derived from `CosmeticNoSeam` BREP face rules;
+    /// when present, closed outer walls place seams opposite cosmetic faces.
+    #[serde(deserialize_with = "required_option")]
+    pub resolved_seam_avoid_xy: Option<[f64; 2]>,
 }
 /// The first layer's skirt and brim as planned: closed path counts equal to
 /// the first layer's Skirt and Brim paths, and the requested loops left out
@@ -5086,8 +5105,14 @@ impl NormalizedPrintPlan {
                         brim_paths += 1;
                     }
                 }
+                let ironing_enabled = intent.recipe.top_surface.ironing.is_some()
+                    || intent
+                        .recipe
+                        .face_rules
+                        .iter()
+                        .any(|r| matches!(r.kind, FaceRuleKind::IronTop));
                 if path.kind.is_ironing()
-                    && (intent.recipe.top_surface.ironing.is_none()
+                    && (!ironing_enabled
                         || !path.arcs.is_empty()
                         || !path.overhangs.is_empty()
                         || !matches!(path.width, WidthProfile::Constant { .. })

@@ -2098,6 +2098,94 @@ impl GeometryLimits {
     };
 }
 
+/// Optimization goal for multi-option Auto-Orient trade-off proposals.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OrientationGoal {
+    LeastSupport,
+    Fastest,
+    BestCosmeticSurface,
+    StrongestLoadAxis,
+}
+
+/// One ranked print-plate orientation trade-off proposal returned by the engine.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct OrientationProposal {
+    pub goal: OrientationGoal,
+    pub rotation_xyzw: [f64; 4],
+    pub fits_bed: bool,
+    pub estimated_layers: u32,
+    pub overhang_area_mm2: f64,
+    pub bed_contact_area_mm2: f64,
+    pub height_mm: f64,
+    /// Alignment |dot(load_dir, Z)| in [0, 1] when a load axis was supplied
+    /// (lower means stronger XY extrusion alignment instead of weak Z bonding).
+    pub z_load_alignment: Option<f64>,
+}
+
+/// Classification of one BREP face across a CAD revision reload (`v1 -> v2`).
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FaceMatchStatus {
+    /// Unambiguously matched by surface family, orientation, and analytic geometry.
+    Preserved {
+        new_face_id: FaceId,
+        confidence: f64,
+    },
+    /// Candidate match exists with shifted/resized geometry or tie; requires confirmation.
+    NeedsConfirm {
+        candidate_face_id: FaceId,
+        reason: String,
+    },
+    /// No compatible face exists in the updated revision.
+    Removed { reason: String },
+}
+
+/// Correspondence entry for a single `v1` face during CAD revision reload.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FaceCorrespondence {
+    pub old_face_id: FaceId,
+    pub status: FaceMatchStatus,
+}
+
+/// Complete geometric face correspondence diff between two revisions of a part.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CadRevisionDiff {
+    pub old_definition_id: DefinitionId,
+    pub new_definition_id: DefinitionId,
+    pub correspondences: Vec<FaceCorrespondence>,
+    pub preserved_count: u32,
+    pub needs_confirm_count: u32,
+    pub removed_count: u32,
+}
+
+impl CadRevisionDiff {
+    /// Build a `FaceId -> Option<FaceId>` remapping table for atomic project reload.
+    /// `confirm_ambiguous == false` preserves only unambiguous matches and drops
+    /// `NeedsConfirm` bindings; `true` accepts `NeedsConfirm` candidates as well.
+    pub fn accepted_remapping(
+        &self,
+        confirm_ambiguous: bool,
+    ) -> std::collections::BTreeMap<FaceId, Option<FaceId>> {
+        self.correspondences
+            .iter()
+            .map(|entry| {
+                let mapped = match &entry.status {
+                    FaceMatchStatus::Preserved { new_face_id, .. } => Some(new_face_id.clone()),
+                    FaceMatchStatus::NeedsConfirm {
+                        candidate_face_id, ..
+                    } if confirm_ambiguous => Some(candidate_face_id.clone()),
+                    FaceMatchStatus::NeedsConfirm { .. } | FaceMatchStatus::Removed { .. } => None,
+                };
+                (entry.old_face_id.clone(), mapped)
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests;
 

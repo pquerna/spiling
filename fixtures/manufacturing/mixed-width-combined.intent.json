@@ -514,6 +514,7 @@
       "small_hole_max_diameter_mm": 12.0,
       "xy_scale_factor": 1.0,
       "z_scale_factor": 1.0
-    }
+    },
+    "face_rules": []
   }
 }

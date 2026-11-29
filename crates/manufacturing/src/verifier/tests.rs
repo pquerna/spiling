@@ -220,6 +220,7 @@ pub(super) fn fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
             top_surface: TopSurfacePolicy::default(),
             scarf_seam: ScarfSeamPolicy::Disabled,
             compensation: DimensionalCompensation::default(),
+            face_rules: Vec::new(),
             first_layer_height_mm: None,
             skirt: None,
             brim: None,
@@ -235,6 +236,7 @@ pub(super) fn fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
         schema_version: MANUFACTURING_SCHEMA_VERSION,
         sparse_bands: vec![],
         adhesion: Default::default(),
+        resolved_seam_avoid_xy: None,
         process_resolution: Vec::new(),
         native_geometry: NativeGeometryCoverageSummary {
             requested_shape_error_mm: intent.recipe.native_shape_error_mm(),
