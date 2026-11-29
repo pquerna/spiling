@@ -229,7 +229,9 @@ impl DefaultIntentRequest {
 }
 
 /// The polymer families the shipped generic profiles cover.
-pub const GENERIC_FAMILIES: [&str; 5] = ["PLA", "PETG", "ABS", "ASA", "TPU"];
+pub const GENERIC_FAMILIES: [&str; 11] = [
+    "PLA", "PETG", "ABS", "ASA", "TPU", "PA", "PA-CF", "PETG-CF", "PC", "PVA", "HIPS",
+];
 
 #[cfg(test)]
 mod tests {
@@ -249,7 +251,7 @@ mod tests {
     fn unknown_families_refuse_with_the_known_list() {
         let request = DefaultIntentRequest {
             material: DefaultMaterialChoice::Generic {
-                polymer_family: "nylon".into(),
+                polymer_family: "peek".into(),
             },
             quality: QualityPreset::Standard,
             priority: PrintPriority::Balanced,

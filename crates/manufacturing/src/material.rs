@@ -113,6 +113,113 @@ fn apply_thermal(job: &mut SingleExtruderJob, selection: &MaterialProfileSelecti
     }
 }
 
+/// Derive pressure advance, active chamber temperature, and auxiliary/exhaust
+/// fan lifecycle steps from concrete hardware physics facts and polymer family.
+fn apply_hardware_physics(
+    job: &mut SingleExtruderJob,
+    machine: &spiling_contracts::hardware::MachineDescription,
+    selection: &MaterialProfileSelection,
+) {
+    let family = spiling_contracts::manufacturing::generic_polymer_family(
+        &selection.profile.material.polymer_family,
+    );
+    let dialect = machine.dialect();
+    let insert_pos = job
+        .lifecycle
+        .start
+        .iter()
+        .rposition(|s| matches!(s, LifecycleStep::Prime))
+        .unwrap_or(job.lifecycle.start.len());
+    let mut start_steps = Vec::new();
+    let mut end_steps = Vec::new();
+
+    // 1. Pressure / Linear Advance: omit when the printer's firmware owns
+    // automatic flow dynamics calibration so slicer K values never fight it.
+    if !machine.firmware_auto_pressure_advance {
+        let base_k: f64 = match family {
+            Some("PETG") => 0.06,
+            Some("TPU") => 0.12,
+            Some("PA" | "PA-CF" | "PETG-CF") => 0.03,
+            _ => 0.04,
+        };
+        let k_s = match machine.extruder_drive {
+            ExtruderDrive::DirectDrive => base_k,
+            ExtruderDrive::Bowden => (base_k * 5.0).min(0.60),
+        };
+        let step = LifecycleStep::PressureAdvance { k_s };
+        if dialect.admits(&step) {
+            start_steps.push(step);
+        }
+    }
+
+    // 2. Active heated chamber (e.g., X1E): preheat for high-shrinkage polymers.
+    if machine.chamber_heater_max_c > 0.0 {
+        let desired_c: f64 = match family {
+            Some("PC") => 60.0,
+            Some("ABS" | "ASA" | "PA" | "PA-CF" | "HIPS") => 55.0,
+            _ => 0.0,
+        };
+        let target_c = desired_c.min(machine.chamber_heater_max_c).floor();
+        if target_c > 0.0 {
+            let start_step = LifecycleStep::ChamberTarget {
+                celsius: target_c,
+                wait: true,
+            };
+            let end_step = LifecycleStep::ChamberTarget {
+                celsius: 0.0,
+                wait: false,
+            };
+            if dialect.admits(&start_step) {
+                start_steps.push(start_step);
+                end_steps.push(end_step);
+            }
+        }
+    }
+
+    // 3. Auxiliary part cooling fan (P2) for PLA in enclosed chambers.
+    if machine.auxiliary_part_fan && family == Some("PLA") {
+        let on = LifecycleStep::AuxiliaryFan { index: 2, pwm: 179 };
+        let off = LifecycleStep::AuxiliaryFan { index: 2, pwm: 0 };
+        if dialect.admits(&on) {
+            start_steps.push(on);
+            end_steps.push(off);
+        }
+    }
+
+    // 4. Chamber exhaust/filter fan (P3): high exhaust for low-temp polymers to
+    // prevent heat creep; gentle filtered exhaust for high-temp styrene/nylon.
+    if machine.chamber_exhaust_fan {
+        let pwm = match family {
+            Some("PLA" | "PETG" | "PETG-CF" | "PVA") => 204,
+            Some("ABS" | "ASA" | "PC" | "PA" | "PA-CF" | "HIPS") => 102,
+            _ => 0,
+        };
+        if pwm > 0 {
+            let on = LifecycleStep::AuxiliaryFan { index: 3, pwm };
+            let off = LifecycleStep::AuxiliaryFan { index: 3, pwm: 0 };
+            if dialect.admits(&on) {
+                start_steps.push(on);
+                end_steps.push(off);
+            }
+        }
+    }
+
+    if !start_steps.is_empty() {
+        job.lifecycle
+            .start
+            .splice(insert_pos..insert_pos, start_steps);
+    }
+    if !end_steps.is_empty() {
+        let end_pos = job
+            .lifecycle
+            .end
+            .iter()
+            .rposition(|s| matches!(s, LifecycleStep::MotorsOff))
+            .unwrap_or(job.lifecycle.end.len());
+        job.lifecycle.end.splice(end_pos..end_pos, end_steps);
+    }
+}
+
 /// Resolve one explicitly addressed loaded tool; preserve all other tool captures.
 pub fn resolve_tool_material_profile(
     current: &ManufacturingIntent,
@@ -214,6 +321,9 @@ pub fn create_default_intent_with_priority(
         ));
     };
     apply_thermal(job, &selection);
+    if let Some(machine) = &hardware.setup.machine {
+        apply_hardware_physics(job, machine, &selection);
+    }
     let max_accel_mm_s2 = job.timing_model.as_ref().map(|m| m.acceleration_mm_s2);
     let corexy =
         hardware.setup.machine.as_ref().is_some_and(|m| {
@@ -486,7 +596,8 @@ fn tool_selection(
         setup: MaterialToolSetup {
             hotend_id: profile.hotend_id.clone(),
             nozzle_material: profile.nozzle_material.clone(),
-            abrasion_resistant_nozzle: false,
+            // X1C and X1E ship with factory hardened steel nozzles.
+            abrasion_resistant_nozzle: setup.id.starts_with("bambulab.x1"),
             cooling_configuration_id: profile.cooling_configuration_id.clone(),
             extruder_drive: setup
                 .machine

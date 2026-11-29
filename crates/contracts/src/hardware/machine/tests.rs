@@ -147,6 +147,11 @@ fn inheritance_refuses_cycles_missing_facts_and_foreign_defaults() {
         printer_model: None,
         delivery: None,
         bed_exclusions: None,
+        enclosed_chamber: None,
+        chamber_heater_max_c: None,
+        auxiliary_part_fan: None,
+        chamber_exhaust_fan: None,
+        firmware_auto_pressure_advance: None,
         limits: vec![],
         extruder_drive: None,
     };

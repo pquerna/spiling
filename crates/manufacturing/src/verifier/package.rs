@@ -114,9 +114,15 @@ fn generic_filament(family: &str) -> Option<(&'static str, &'static str, f64)> {
     match family.to_ascii_lowercase().as_str() {
         "pla" => Some(("GFL99", "PLA", 1.24)),
         "petg" => Some(("GFG99", "PETG", 1.27)),
+        "petg-cf" => Some(("GFG50", "PETG-CF", 1.29)),
         "abs" => Some(("GFB99", "ABS", 1.04)),
         "asa" => Some(("GFB98", "ASA", 1.04)),
         "tpu" => Some(("GFU99", "TPU", 1.24)),
+        "pa" => Some(("GFN99", "PA", 1.14)),
+        "pa-cf" => Some(("GFN98", "PA-CF", 1.20)),
+        "pc" => Some(("GFC99", "PC", 1.20)),
+        "pva" => Some(("GFS99", "PVA", 1.23)),
+        "hips" => Some(("GFS98", "HIPS", 1.04)),
         _ => None,
     }
 }

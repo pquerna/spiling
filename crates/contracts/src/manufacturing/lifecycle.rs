@@ -439,6 +439,24 @@ pub enum LifecycleStep {
     /// Bambu single-nozzle AMS final unload (`M620 S255`, `T255`, `M621 S255`).
     /// End sequence only, after park and before nozzle heater off.
     AmsUnload,
+    /// Linear / Pressure Advance K factor in seconds (`M900 K<k_s>` on
+    /// Marlin/Prusa/Bambu, `SET_PRESSURE_ADVANCE ADVANCE=<k_s>` on Klipper).
+    /// Start sequence only; omitted when firmware runs auto flow calibration.
+    PressureAdvance {
+        k_s: f64,
+    },
+    /// Active chamber heater target (`M141 S<c>`, or `M191 S<c>` when `wait`
+    /// is true and `celsius > 0`). Zero turns the chamber heater off.
+    ChamberTarget {
+        celsius: f64,
+        wait: bool,
+    },
+    /// Auxiliary part cooling (`index = 2`) or chamber exhaust/filter
+    /// (`index = 3`) fan speed (`M106 P<index> S<pwm>`).
+    AuxiliaryFan {
+        index: u8,
+        pwm: u8,
+    },
     Block {
         block: LifecycleBlock,
     },
@@ -618,6 +636,7 @@ impl FirmwareLifecycle {
                 | LifecycleStep::ProbeMesh
                 | LifecycleStep::RestoreMesh
                 | LifecycleStep::BedTarget
+                | LifecycleStep::PressureAdvance { .. }
                 | LifecycleStep::BedWait
                 | LifecycleStep::NozzleTarget { .. }
                 | LifecycleStep::NozzleWait { .. }
@@ -775,6 +794,27 @@ fn apply(
                 s.fan_off = true;
             }
         }
+        LifecycleStep::PressureAdvance { k_s } => {
+            if !k_s.is_finite() || !(0.0..=2.0).contains(k_s) {
+                return Err(invalid(
+                    "pressure advance K factor must be finite and in [0.0, 2.0] s",
+                ));
+            }
+        }
+        LifecycleStep::ChamberTarget { celsius, .. } => {
+            if !celsius.is_finite() || !(0.0..=120.0).contains(celsius) || celsius.fract() != 0.0 {
+                return Err(invalid(
+                    "chamber target temperature must be integral Celsius in [0, 120]",
+                ));
+            }
+        }
+        LifecycleStep::AuxiliaryFan { index, .. } => {
+            if !matches!(*index, 2 | 3) {
+                return Err(invalid(
+                    "auxiliary fan index must be 2 (auxiliary part fan) or 3 (chamber exhaust)",
+                ));
+            }
+        }
         LifecycleStep::CelsiusUnits
         | LifecycleStep::VolumetricOff
         | LifecycleStep::FeedScaleReset
@@ -863,6 +903,7 @@ impl OutputDialect {
             S::NozzleCheck | S::ModelCheck { .. } => prusa,
             S::RestoreMesh | S::LevellingOff => marlin || klipper || bambu,
             S::AmsLoad { .. } | S::AmsUnload => bambu,
+            S::AuxiliaryFan { .. } => marlin || klipper || bambu,
             _ => true,
         }
     }

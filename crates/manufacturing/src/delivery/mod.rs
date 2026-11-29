@@ -39,9 +39,15 @@ pub(crate) fn bambu_filament(family: &str) -> Option<(&'static str, &'static str
     Some(match family.to_ascii_lowercase().as_str() {
         "pla" => ("GFL99", "PLA", 1.24),
         "petg" => ("GFG99", "PETG", 1.27),
+        "petg-cf" => ("GFG50", "PETG-CF", 1.29),
         "abs" => ("GFB99", "ABS", 1.04),
         "asa" => ("GFB98", "ASA", 1.04),
         "tpu" => ("GFU99", "TPU", 1.24),
+        "pa" => ("GFN99", "PA", 1.14),
+        "pa-cf" => ("GFN98", "PA-CF", 1.20),
+        "pc" => ("GFC99", "PC", 1.20),
+        "pva" => ("GFS99", "PVA", 1.23),
+        "hips" => ("GFS98", "HIPS", 1.04),
         _ => return None,
     })
 }

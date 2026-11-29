@@ -446,7 +446,18 @@ message LifecycleStep {
     LifecycleBlock block = 24;
     uint32 ams_load = 25;
     google.protobuf.Empty ams_unload = 26;
+    double pressure_advance_k_s = 27;
+    ChamberTargetStep chamber_target = 28;
+    AuxiliaryFanStep auxiliary_fan = 29;
   }
+}
+message ChamberTargetStep {
+  double celsius = 1;
+  bool wait = 2;
+}
+message AuxiliaryFanStep {
+  uint32 index = 1;
+  uint32 pwm = 2;
 }
 message FirmwareLifecycle {
   repeated LifecycleStep start = 1;
@@ -722,7 +733,7 @@ enum MachineLimit {
 }
 message FactSource {oneof kind {string published=1;string family_default=2;google.protobuf.Empty operator_declared=3;}}
 message SourcedLimit {MachineLimit key=1;double value=2;FactSource source=3;}
-message MachineDescription {string id=1;repeated string lineage=2;FirmwareFamily firmware=3;MachineKinematics kinematics=4;BedLevelling levelling=5;bool heated_bed=6;bool arc_moves=7;repeated SourcedLimit limits=8;optional string printer_model=9;LifecycleBlock start_block=10;LifecycleBlock end_block=11;ExtruderDrive extruder_drive=12;DeliveryPackage delivery=13;repeated SourcedBedExclusion bed_exclusions=14;}
+message MachineDescription {string id=1;repeated string lineage=2;FirmwareFamily firmware=3;MachineKinematics kinematics=4;BedLevelling levelling=5;bool heated_bed=6;bool arc_moves=7;repeated SourcedLimit limits=8;optional string printer_model=9;LifecycleBlock start_block=10;LifecycleBlock end_block=11;ExtruderDrive extruder_drive=12;DeliveryPackage delivery=13;repeated SourcedBedExclusion bed_exclusions=14;bool enclosed_chamber=15;double chamber_heater_max_c=16;bool auxiliary_part_fan=17;bool chamber_exhaust_fan=18;bool firmware_auto_pressure_advance=19;}
 message SourcedBedExclusion {BedExclusion exclusion=1;FactSource source=2;}
 message HardwareSetupDefinition {string id=1;string label=2;HardwareModelDefinition model=3;PrinterSpecification printer=4;MachineDescription machine=5;}
 message PlateFaceDefinition {string key=1;string label=2;string surface=3;AabbMm usable_mm=4;repeated AabbMm keepouts_mm=5;double max_bed_celsius=6;}

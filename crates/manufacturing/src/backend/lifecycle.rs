@@ -201,6 +201,15 @@ pub(super) fn render(
             format!("M621 S{slot}A"),
         ]),
         S::AmsUnload => Emit::Lines(vec!["M620 S255".into(), "T255".into(), "M621 S255".into()]),
+        S::PressureAdvance { k_s } if klipper => {
+            Emit::Lines(vec![format!("SET_PRESSURE_ADVANCE ADVANCE={k_s:.4}")])
+        }
+        S::PressureAdvance { k_s } => Emit::Lines(vec![format!("M900 K{k_s:.4}")]),
+        S::ChamberTarget { celsius, wait } if *wait && *celsius > 0.0 => {
+            Emit::Lines(vec![format!("M191 S{celsius:.0}")])
+        }
+        S::ChamberTarget { celsius, .. } => Emit::Lines(vec![format!("M141 S{celsius:.0}")]),
+        S::AuxiliaryFan { index, pwm } => Emit::Lines(vec![format!("M106 P{index} S{pwm}")]),
         S::Block { block } => Emit::Lines(
             block
                 .lines

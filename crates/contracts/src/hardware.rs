@@ -313,7 +313,55 @@ impl ProjectHardwareCapture {
                 .enable_bambu_ams(ams.clone())
                 .map_err(|e| e.to_string())?;
         }
-        if installed != intent.printer {
+        // Per-job physics lifecycle steps (pressure advance, active chamber
+        // heater, auxiliary/exhaust fans) attach to a single-extruder job
+        // without altering installed hardware geometry; validate hardware
+        // capability before comparing base lifecycles.
+        let mut compared = intent.printer.clone();
+        if let crate::manufacturing::JobWorkflow::CompleteMarlin { job } = &mut compared.workflow {
+            let is_physics = |s: &crate::manufacturing::LifecycleStep| {
+                matches!(
+                    s,
+                    crate::manufacturing::LifecycleStep::PressureAdvance { .. }
+                        | crate::manufacturing::LifecycleStep::ChamberTarget { .. }
+                        | crate::manufacturing::LifecycleStep::AuxiliaryFan { .. }
+                )
+            };
+            if let Some(machine) = &self.setup.machine {
+                for step in job.lifecycle.start.iter().chain(&job.lifecycle.end) {
+                    match *step {
+                        crate::manufacturing::LifecycleStep::ChamberTarget { celsius, .. }
+                            if celsius > machine.chamber_heater_max_c =>
+                        {
+                            return Err(
+                                "chamber target temperature exceeds machine active chamber heater limit"
+                                    .into(),
+                            );
+                        }
+                        crate::manufacturing::LifecycleStep::AuxiliaryFan { index: 2, pwm }
+                            if pwm > 0 && !machine.auxiliary_part_fan =>
+                        {
+                            return Err(
+                                "auxiliary part fan command requires a machine declaring an auxiliary part fan"
+                                    .into(),
+                            );
+                        }
+                        crate::manufacturing::LifecycleStep::AuxiliaryFan { index: 3, pwm }
+                            if pwm > 0 && !machine.chamber_exhaust_fan =>
+                        {
+                            return Err(
+                                "chamber exhaust fan command requires a machine declaring a chamber exhaust fan"
+                                    .into(),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            job.lifecycle.start.retain(|s| !is_physics(s));
+            job.lifecycle.end.retain(|s| !is_physics(s));
+        }
+        if installed != compared {
             return Err("manufacturing printer differs from portable hardware capture".into());
         }
         if match &intent.printer.workflow {

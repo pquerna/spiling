@@ -5772,3 +5772,139 @@ fn dimensional_compensation_and_corner_mouse_ears_verify_independently() {
         "expected +0.20 mm bore diameter growth, got base={base_hole:.4}, comp={comp_hole:.4}"
     );
 }
+
+#[test]
+fn hardware_physics_pa_chamber_aux_fans_and_engineering_polymers_verify_independently() {
+    use spiling_contracts::hardware::{ProjectHardwareCapture, builtin_catalog};
+    let cancel = AtomicBool::new(false);
+    let catalog = builtin_catalog().unwrap();
+    let capture_for = |setup_id: &str| {
+        let setup = catalog
+            .setups
+            .iter()
+            .find(|s| s.id == setup_id)
+            .unwrap()
+            .clone();
+        let plate = catalog
+            .plates
+            .iter()
+            .find(|p| p.mounting_interface == setup.model.mounting_interface)
+            .unwrap()
+            .clone();
+        let face = plate.faces[0].key.clone();
+        (
+            setup.clone(),
+            Arc::new(ProjectHardwareCapture {
+                setup,
+                plate,
+                face,
+                accessories: Vec::new(),
+            }),
+        )
+    };
+    let scene = NativeScene::new(BOX, &[translated(100.0, 100.0, 0.0)]);
+
+    // 1. Bambu X1E (hardened nozzle + 60°C active chamber + firmware auto PA) + PA-CF
+    let (x1e_setup, x1e_hw) = capture_for("bambulab.x1e.04");
+    let pacf = crate::generic_selection(&x1e_setup, "PA-CF").unwrap();
+    let x1e_intent = crate::material::create_default_intent_with_priority(
+        x1e_hw,
+        pacf,
+        crate::QualityPreset::Standard,
+        crate::SupportChoice::Off,
+        PrintPriority::Strength,
+    )
+    .unwrap();
+    let x1e_bundle = compile(scene.input(&x1e_intent), &cancel).unwrap();
+    assert!(crate::verify_bundle(&x1e_bundle, &cancel).unwrap().verified);
+    let x1e_gcode = x1e_bundle.program_text().unwrap();
+    assert!(
+        x1e_gcode.contains("\nM191 S55\n"),
+        "X1E PA-CF must wait for 55°C chamber"
+    );
+    assert!(
+        x1e_gcode.contains("\nM141 S0\n"),
+        "X1E PA-CF must turn chamber heater off"
+    );
+    assert!(
+        x1e_gcode.contains("\nM106 P3 S102\n"),
+        "X1E PA-CF must enable 40% exhaust filter"
+    );
+    assert!(
+        x1e_gcode.contains("\nM106 P3 S0\n"),
+        "X1E PA-CF must turn exhaust off"
+    );
+    assert!(
+        !x1e_gcode.contains("M900 K"),
+        "X1E uses firmware auto PA; must not emit M900 K"
+    );
+
+    // 2. Prusa MK4S (brass nozzle) + PA-CF must refuse clearly (no invented success)
+    let (mk4s_setup, mk4s_hw) = capture_for("prusa.mk4s.04");
+    let pacf_err = crate::generic_selection(&mk4s_setup, "PA-CF").unwrap_err();
+    assert!(
+        pacf_err.message.contains("abrasion-resistant nozzle"),
+        "expected abrasion-resistant nozzle refusal, got {pacf_err:?}"
+    );
+
+    // 3. Prusa MK4S + PETG: emits M900 K0.0600, no chamber or aux fans
+    let petg = crate::generic_selection(&mk4s_setup, "PETG").unwrap();
+    let mk4s_intent = crate::create_default_intent(
+        mk4s_hw,
+        petg,
+        crate::QualityPreset::Standard,
+        crate::SupportChoice::Off,
+    )
+    .unwrap();
+    let mk4s_bundle = compile(scene.input(&mk4s_intent), &cancel).unwrap();
+    assert!(
+        crate::verify_bundle(&mk4s_bundle, &cancel)
+            .unwrap()
+            .verified
+    );
+    let mk4s_gcode = mk4s_bundle.program_text().unwrap();
+    assert!(
+        mk4s_gcode.contains("\nM900 K0.0600\n"),
+        "MK4S PETG must emit M900 K0.0600"
+    );
+    assert!(!mk4s_gcode.contains("M191") && !mk4s_gcode.contains("M106 P2"));
+
+    // 4. Generic Klipper + PLA: emits SET_PRESSURE_ADVANCE ADVANCE=0.0400
+    let (klipper_setup, klipper_hw) = capture_for("generic.klipper-cartesian.04");
+    let pla = crate::generic_selection(&klipper_setup, "PLA").unwrap();
+    let klipper_intent = crate::create_default_intent(
+        klipper_hw,
+        pla,
+        crate::QualityPreset::Standard,
+        crate::SupportChoice::Off,
+    )
+    .unwrap();
+    let klipper_bundle = compile(scene.input(&klipper_intent), &cancel).unwrap();
+    assert!(
+        crate::verify_bundle(&klipper_bundle, &cancel)
+            .unwrap()
+            .verified
+    );
+    let klipper_gcode = klipper_bundle.program_text().unwrap();
+    assert!(
+        klipper_gcode.contains("\nSET_PRESSURE_ADVANCE ADVANCE=0.0400\n"),
+        "Klipper PLA must emit SET_PRESSURE_ADVANCE"
+    );
+
+    // 5. Bambu X1C + PLA: enclosed passive chamber -> Aux P2 S179 + Exhaust P3 S204, no M191, no M900
+    let (x1c_setup, x1c_hw) = capture_for("bambulab.x1c.04");
+    let pla_x1c = crate::generic_selection(&x1c_setup, "PLA").unwrap();
+    let x1c_intent = crate::create_default_intent(
+        x1c_hw,
+        pla_x1c,
+        crate::QualityPreset::Standard,
+        crate::SupportChoice::Off,
+    )
+    .unwrap();
+    let x1c_bundle = compile(scene.input(&x1c_intent), &cancel).unwrap();
+    assert!(crate::verify_bundle(&x1c_bundle, &cancel).unwrap().verified);
+    let x1c_gcode = x1c_bundle.program_text().unwrap();
+    assert!(x1c_gcode.contains("\nM106 P2 S179\n"));
+    assert!(x1c_gcode.contains("\nM106 P3 S204\n"));
+    assert!(!x1c_gcode.contains("M191") && !x1c_gcode.contains("M900 K"));
+}

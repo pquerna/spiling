@@ -11,6 +11,11 @@
       "printer_model": null,
       "delivery": null,
       "bed_exclusions": null,
+      "enclosed_chamber": false,
+      "chamber_heater_max_c": 0,
+      "auxiliary_part_fan": false,
+      "chamber_exhaust_fan": false,
+      "firmware_auto_pressure_advance": false,
       "id": "generic.fff",
       "limits": [
         {
@@ -250,6 +255,11 @@
       "printer_model": null,
       "delivery": null,
       "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
       "id": "generic.klipper-cartesian",
       "limits": []
     },
@@ -264,6 +274,11 @@
       "printer_model": null,
       "delivery": null,
       "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
       "id": "generic.marlin-bedslinger",
       "limits": [
         {
@@ -303,6 +318,11 @@
       "printer_model": "MK4S",
       "delivery": null,
       "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
       "id": "prusa.mk4s",
       "limits": [
         {
@@ -476,6 +496,11 @@
         "series": "a1"
       },
       "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": true,
       "id": "bambulab.a1",
       "limits": [
         {
@@ -585,6 +610,11 @@
         "series": "a1"
       },
       "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": true,
       "id": "bambulab.a1-mini",
       "limits": [
         {
@@ -691,6 +721,11 @@
           }
         }
       ],
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
       "id": "bambulab.p1-x1",
       "limits": [
         {
@@ -776,6 +811,11 @@
         "series": "p1_x1"
       },
       "bed_exclusions": null,
+      "enclosed_chamber": true,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": true,
+      "chamber_exhaust_fan": true,
+      "firmware_auto_pressure_advance": null,
       "id": "bambulab.p1s",
       "limits": [
         {
@@ -813,6 +853,11 @@
         "series": "p1_x1"
       },
       "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
       "id": "bambulab.p1p",
       "limits": [
         {
@@ -850,6 +895,11 @@
         "series": "p1_x1"
       },
       "bed_exclusions": null,
+      "enclosed_chamber": true,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": true,
+      "chamber_exhaust_fan": true,
+      "firmware_auto_pressure_advance": true,
       "id": "bambulab.x1c",
       "limits": [
         {
@@ -887,6 +937,11 @@
         "series": "p1_x1"
       },
       "bed_exclusions": null,
+      "enclosed_chamber": true,
+      "chamber_heater_max_c": 60,
+      "auxiliary_part_fan": true,
+      "chamber_exhaust_fan": true,
+      "firmware_auto_pressure_advance": true,
       "id": "bambulab.x1e",
       "limits": [
         {
@@ -918,6 +973,11 @@
       "printer_model": null,
       "delivery": null,
       "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
       "id": "creality.ender-3-v3-se",
       "limits": [
         {

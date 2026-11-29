@@ -1768,5 +1768,2195 @@
       "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic FLEX], [filament:Generic FLEX @MK4S]",
       "source_revision": "2.4.0"
     }
+  },
+  {
+    "id": "spiling.generic-pa.0.25",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pa",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PA (Nylon)",
+      "polymer_family": "PA",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.25,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.1875,
+      "max_bead_width_mm": 0.46875,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.1875
+    },
+    "nozzle_temperature_c": 265,
+    "bed_temperature_c": 85,
+    "first_layer_nozzle_temperature_c": 270,
+    "first_layer_bed_temperature_c": 80,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 400,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 10,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 26,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 102,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 18,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 77,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PA]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pa.0.40",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pa",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PA (Nylon)",
+      "polymer_family": "PA",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.4,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.3,
+      "max_bead_width_mm": 0.75,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.3
+    },
+    "nozzle_temperature_c": 265,
+    "bed_temperature_c": 85,
+    "first_layer_nozzle_temperature_c": 270,
+    "first_layer_bed_temperature_c": 80,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 400,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 10,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 26,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 102,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 18,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 77,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PA]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pa.0.50",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pa",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PA (Nylon)",
+      "polymer_family": "PA",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.5,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.375,
+      "max_bead_width_mm": 0.9375,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.375
+    },
+    "nozzle_temperature_c": 265,
+    "bed_temperature_c": 85,
+    "first_layer_nozzle_temperature_c": 270,
+    "first_layer_bed_temperature_c": 80,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 400,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 10,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 26,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 102,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 18,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 77,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PA]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pa.0.60",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pa",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PA (Nylon)",
+      "polymer_family": "PA",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.6,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.45,
+      "max_bead_width_mm": 1.125,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.45
+    },
+    "nozzle_temperature_c": 265,
+    "bed_temperature_c": 85,
+    "first_layer_nozzle_temperature_c": 270,
+    "first_layer_bed_temperature_c": 80,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 400,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 10,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 26,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 102,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 18,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 77,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PA]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pa.0.80",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pa",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PA (Nylon)",
+      "polymer_family": "PA",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.8,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.6,
+      "max_bead_width_mm": 1.5,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.6
+    },
+    "nozzle_temperature_c": 265,
+    "bed_temperature_c": 85,
+    "first_layer_nozzle_temperature_c": 270,
+    "first_layer_bed_temperature_c": 80,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 400,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 10,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 26,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 102,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 18,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 77,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PA]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pa-cf.0.25",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pa-cf",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PA-CF",
+      "polymer_family": "PA-CF",
+      "filler": {
+        "kind": "carbon_fiber",
+        "mass_fraction": 0.15
+      },
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": true
+    },
+    "nozzle_diameter_mm": 0.25,
+    "hotend_id": "generic",
+    "nozzle_material": "hardened_steel",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.1875,
+      "max_bead_width_mm": 0.46875,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.1875
+    },
+    "nozzle_temperature_c": 280,
+    "bed_temperature_c": 95,
+    "first_layer_nozzle_temperature_c": 285,
+    "first_layer_bed_temperature_c": 90,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 400,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 10,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 26,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 89,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 18,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 64,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PA-CF]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pa-cf.0.40",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pa-cf",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PA-CF",
+      "polymer_family": "PA-CF",
+      "filler": {
+        "kind": "carbon_fiber",
+        "mass_fraction": 0.15
+      },
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": true
+    },
+    "nozzle_diameter_mm": 0.4,
+    "hotend_id": "generic",
+    "nozzle_material": "hardened_steel",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.3,
+      "max_bead_width_mm": 0.75,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.3
+    },
+    "nozzle_temperature_c": 280,
+    "bed_temperature_c": 95,
+    "first_layer_nozzle_temperature_c": 285,
+    "first_layer_bed_temperature_c": 90,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 400,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 10,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 26,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 89,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 18,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 64,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PA-CF]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pa-cf.0.50",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pa-cf",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PA-CF",
+      "polymer_family": "PA-CF",
+      "filler": {
+        "kind": "carbon_fiber",
+        "mass_fraction": 0.15
+      },
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": true
+    },
+    "nozzle_diameter_mm": 0.5,
+    "hotend_id": "generic",
+    "nozzle_material": "hardened_steel",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.375,
+      "max_bead_width_mm": 0.9375,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.375
+    },
+    "nozzle_temperature_c": 280,
+    "bed_temperature_c": 95,
+    "first_layer_nozzle_temperature_c": 285,
+    "first_layer_bed_temperature_c": 90,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 400,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 10,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 26,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 89,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 18,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 64,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PA-CF]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pa-cf.0.60",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pa-cf",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PA-CF",
+      "polymer_family": "PA-CF",
+      "filler": {
+        "kind": "carbon_fiber",
+        "mass_fraction": 0.15
+      },
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": true
+    },
+    "nozzle_diameter_mm": 0.6,
+    "hotend_id": "generic",
+    "nozzle_material": "hardened_steel",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.45,
+      "max_bead_width_mm": 1.125,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.45
+    },
+    "nozzle_temperature_c": 280,
+    "bed_temperature_c": 95,
+    "first_layer_nozzle_temperature_c": 285,
+    "first_layer_bed_temperature_c": 90,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 400,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 10,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 26,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 89,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 18,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 64,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PA-CF]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pa-cf.0.80",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pa-cf",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PA-CF",
+      "polymer_family": "PA-CF",
+      "filler": {
+        "kind": "carbon_fiber",
+        "mass_fraction": 0.15
+      },
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": true
+    },
+    "nozzle_diameter_mm": 0.8,
+    "hotend_id": "generic",
+    "nozzle_material": "hardened_steel",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.6,
+      "max_bead_width_mm": 1.5,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.6
+    },
+    "nozzle_temperature_c": 280,
+    "bed_temperature_c": 95,
+    "first_layer_nozzle_temperature_c": 285,
+    "first_layer_bed_temperature_c": 90,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 400,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 10,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 26,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 89,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 18,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 64,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PA-CF]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-petg-cf.0.25",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-petg-cf",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PETG-CF",
+      "polymer_family": "PETG-CF",
+      "filler": {
+        "kind": "carbon_fiber",
+        "mass_fraction": 0.15
+      },
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": true
+    },
+    "nozzle_diameter_mm": 0.25,
+    "hotend_id": "generic",
+    "nozzle_material": "hardened_steel",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.1875,
+      "max_bead_width_mm": 0.46875,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.1875
+    },
+    "nozzle_temperature_c": 250,
+    "bed_temperature_c": 85,
+    "first_layer_nozzle_temperature_c": 255,
+    "first_layer_bed_temperature_c": 80,
+    "standby_nozzle_temperature_c": 175,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 500,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 12,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 64,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.92,
+      "bridge_fan_pwm": 128,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 10,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 20,
+      "fan_short_layer_pwm": 115,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 6,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PETG-CF]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-petg-cf.0.40",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-petg-cf",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PETG-CF",
+      "polymer_family": "PETG-CF",
+      "filler": {
+        "kind": "carbon_fiber",
+        "mass_fraction": 0.15
+      },
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": true
+    },
+    "nozzle_diameter_mm": 0.4,
+    "hotend_id": "generic",
+    "nozzle_material": "hardened_steel",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.3,
+      "max_bead_width_mm": 0.75,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.3
+    },
+    "nozzle_temperature_c": 250,
+    "bed_temperature_c": 85,
+    "first_layer_nozzle_temperature_c": 255,
+    "first_layer_bed_temperature_c": 80,
+    "standby_nozzle_temperature_c": 175,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 500,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 12,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 64,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.92,
+      "bridge_fan_pwm": 128,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 10,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 20,
+      "fan_short_layer_pwm": 115,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 6,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PETG-CF]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-petg-cf.0.50",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-petg-cf",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PETG-CF",
+      "polymer_family": "PETG-CF",
+      "filler": {
+        "kind": "carbon_fiber",
+        "mass_fraction": 0.15
+      },
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": true
+    },
+    "nozzle_diameter_mm": 0.5,
+    "hotend_id": "generic",
+    "nozzle_material": "hardened_steel",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.375,
+      "max_bead_width_mm": 0.9375,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.375
+    },
+    "nozzle_temperature_c": 250,
+    "bed_temperature_c": 85,
+    "first_layer_nozzle_temperature_c": 255,
+    "first_layer_bed_temperature_c": 80,
+    "standby_nozzle_temperature_c": 175,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 500,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 12,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 64,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.92,
+      "bridge_fan_pwm": 128,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 10,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 20,
+      "fan_short_layer_pwm": 115,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 6,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PETG-CF]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-petg-cf.0.60",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-petg-cf",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PETG-CF",
+      "polymer_family": "PETG-CF",
+      "filler": {
+        "kind": "carbon_fiber",
+        "mass_fraction": 0.15
+      },
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": true
+    },
+    "nozzle_diameter_mm": 0.6,
+    "hotend_id": "generic",
+    "nozzle_material": "hardened_steel",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.45,
+      "max_bead_width_mm": 1.125,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.45
+    },
+    "nozzle_temperature_c": 250,
+    "bed_temperature_c": 85,
+    "first_layer_nozzle_temperature_c": 255,
+    "first_layer_bed_temperature_c": 80,
+    "standby_nozzle_temperature_c": 175,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 500,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 12,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 64,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.92,
+      "bridge_fan_pwm": 128,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 10,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 20,
+      "fan_short_layer_pwm": 115,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 6,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PETG-CF]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-petg-cf.0.80",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-petg-cf",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PETG-CF",
+      "polymer_family": "PETG-CF",
+      "filler": {
+        "kind": "carbon_fiber",
+        "mass_fraction": 0.15
+      },
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": true
+    },
+    "nozzle_diameter_mm": 0.8,
+    "hotend_id": "generic",
+    "nozzle_material": "hardened_steel",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.6,
+      "max_bead_width_mm": 1.5,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.6
+    },
+    "nozzle_temperature_c": 250,
+    "bed_temperature_c": 85,
+    "first_layer_nozzle_temperature_c": 255,
+    "first_layer_bed_temperature_c": 80,
+    "standby_nozzle_temperature_c": 175,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 500,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 12,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 64,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.92,
+      "bridge_fan_pwm": 128,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 10,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 20,
+      "fan_short_layer_pwm": 115,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 6,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PETG-CF]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pc.0.25",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pc",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PC",
+      "polymer_family": "PC",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.25,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.1875,
+      "max_bead_width_mm": 0.46875,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.1875
+    },
+    "nozzle_temperature_c": 275,
+    "bed_temperature_c": 110,
+    "first_layer_nozzle_temperature_c": 280,
+    "first_layer_bed_temperature_c": 110,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 500,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 12,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 26,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 77,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 20,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 51,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PC]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pc.0.40",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pc",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PC",
+      "polymer_family": "PC",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.4,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.3,
+      "max_bead_width_mm": 0.75,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.3
+    },
+    "nozzle_temperature_c": 275,
+    "bed_temperature_c": 110,
+    "first_layer_nozzle_temperature_c": 280,
+    "first_layer_bed_temperature_c": 110,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 500,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 12,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 26,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 77,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 20,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 51,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PC]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pc.0.50",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pc",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PC",
+      "polymer_family": "PC",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.5,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.375,
+      "max_bead_width_mm": 0.9375,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.375
+    },
+    "nozzle_temperature_c": 275,
+    "bed_temperature_c": 110,
+    "first_layer_nozzle_temperature_c": 280,
+    "first_layer_bed_temperature_c": 110,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 500,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 12,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 26,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 77,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 20,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 51,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PC]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pc.0.60",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pc",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PC",
+      "polymer_family": "PC",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.6,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.45,
+      "max_bead_width_mm": 1.125,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.45
+    },
+    "nozzle_temperature_c": 275,
+    "bed_temperature_c": 110,
+    "first_layer_nozzle_temperature_c": 280,
+    "first_layer_bed_temperature_c": 110,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 500,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 12,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 26,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 77,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 20,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 51,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PC]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pc.0.80",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pc",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PC",
+      "polymer_family": "PC",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.8,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.6,
+      "max_bead_width_mm": 1.5,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.6
+    },
+    "nozzle_temperature_c": 275,
+    "bed_temperature_c": 110,
+    "first_layer_nozzle_temperature_c": 280,
+    "first_layer_bed_temperature_c": 110,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 500,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 12,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 26,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 77,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 20,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 51,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PC]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pva.0.25",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pva",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PVA",
+      "polymer_family": "PVA",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.25,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.1875,
+      "max_bead_width_mm": 0.46875,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.1875
+    },
+    "nozzle_temperature_c": 205,
+    "bed_temperature_c": 60,
+    "first_layer_nozzle_temperature_c": 210,
+    "first_layer_bed_temperature_c": 55,
+    "standby_nozzle_temperature_c": 150,
+    "requires_heated_bed": false,
+    "print_speed_mm_s": 200,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 6,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 153,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.92,
+      "bridge_fan_pwm": 204,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 30,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 10,
+      "minimum_print_speed_mm_s": 12,
+      "fan_short_layer_time_s": 18,
+      "fan_short_layer_pwm": 204,
+      "fan_ramp_layers": 3,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 35,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PVA]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pva.0.40",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pva",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PVA",
+      "polymer_family": "PVA",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.4,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.3,
+      "max_bead_width_mm": 0.75,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.3
+    },
+    "nozzle_temperature_c": 205,
+    "bed_temperature_c": 60,
+    "first_layer_nozzle_temperature_c": 210,
+    "first_layer_bed_temperature_c": 55,
+    "standby_nozzle_temperature_c": 150,
+    "requires_heated_bed": false,
+    "print_speed_mm_s": 200,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 6,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 153,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.92,
+      "bridge_fan_pwm": 204,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 30,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 10,
+      "minimum_print_speed_mm_s": 12,
+      "fan_short_layer_time_s": 18,
+      "fan_short_layer_pwm": 204,
+      "fan_ramp_layers": 3,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 35,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PVA]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pva.0.50",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pva",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PVA",
+      "polymer_family": "PVA",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.5,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.375,
+      "max_bead_width_mm": 0.9375,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.375
+    },
+    "nozzle_temperature_c": 205,
+    "bed_temperature_c": 60,
+    "first_layer_nozzle_temperature_c": 210,
+    "first_layer_bed_temperature_c": 55,
+    "standby_nozzle_temperature_c": 150,
+    "requires_heated_bed": false,
+    "print_speed_mm_s": 200,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 6,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 153,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.92,
+      "bridge_fan_pwm": 204,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 30,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 10,
+      "minimum_print_speed_mm_s": 12,
+      "fan_short_layer_time_s": 18,
+      "fan_short_layer_pwm": 204,
+      "fan_ramp_layers": 3,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 35,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PVA]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pva.0.60",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pva",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PVA",
+      "polymer_family": "PVA",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.6,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.45,
+      "max_bead_width_mm": 1.125,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.45
+    },
+    "nozzle_temperature_c": 205,
+    "bed_temperature_c": 60,
+    "first_layer_nozzle_temperature_c": 210,
+    "first_layer_bed_temperature_c": 55,
+    "standby_nozzle_temperature_c": 150,
+    "requires_heated_bed": false,
+    "print_speed_mm_s": 200,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 6,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 153,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.92,
+      "bridge_fan_pwm": 204,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 30,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 10,
+      "minimum_print_speed_mm_s": 12,
+      "fan_short_layer_time_s": 18,
+      "fan_short_layer_pwm": 204,
+      "fan_ramp_layers": 3,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 35,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PVA]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-pva.0.80",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-pva",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic PVA",
+      "polymer_family": "PVA",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.8,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.6,
+      "max_bead_width_mm": 1.5,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.6
+    },
+    "nozzle_temperature_c": 205,
+    "bed_temperature_c": 60,
+    "first_layer_nozzle_temperature_c": 210,
+    "first_layer_bed_temperature_c": 55,
+    "standby_nozzle_temperature_c": 150,
+    "requires_heated_bed": false,
+    "print_speed_mm_s": 200,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 6,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 153,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.92,
+      "bridge_fan_pwm": 204,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 30,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 10,
+      "minimum_print_speed_mm_s": 12,
+      "fan_short_layer_time_s": 18,
+      "fan_short_layer_pwm": 204,
+      "fan_ramp_layers": 3,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 35,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic PVA]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-hips.0.25",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-hips",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic HIPS",
+      "polymer_family": "HIPS",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.25,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.1875,
+      "max_bead_width_mm": 0.46875,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.1875
+    },
+    "nozzle_temperature_c": 240,
+    "bed_temperature_c": 105,
+    "first_layer_nozzle_temperature_c": 245,
+    "first_layer_bed_temperature_c": 100,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 500,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 11,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 38,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 77,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 18,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 64,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic HIPS]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-hips.0.40",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-hips",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic HIPS",
+      "polymer_family": "HIPS",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.4,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.3,
+      "max_bead_width_mm": 0.75,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.3
+    },
+    "nozzle_temperature_c": 240,
+    "bed_temperature_c": 105,
+    "first_layer_nozzle_temperature_c": 245,
+    "first_layer_bed_temperature_c": 100,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 500,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 11,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 38,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 77,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 18,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 64,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic HIPS]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-hips.0.50",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-hips",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic HIPS",
+      "polymer_family": "HIPS",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.5,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.375,
+      "max_bead_width_mm": 0.9375,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.375
+    },
+    "nozzle_temperature_c": 240,
+    "bed_temperature_c": 105,
+    "first_layer_nozzle_temperature_c": 245,
+    "first_layer_bed_temperature_c": 100,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 500,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 11,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 38,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 77,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 18,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 64,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic HIPS]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-hips.0.60",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-hips",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic HIPS",
+      "polymer_family": "HIPS",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.6,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.45,
+      "max_bead_width_mm": 1.125,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.45
+    },
+    "nozzle_temperature_c": 240,
+    "bed_temperature_c": 105,
+    "first_layer_nozzle_temperature_c": 245,
+    "first_layer_bed_temperature_c": 100,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 500,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 11,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 38,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 77,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 18,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 64,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic HIPS]",
+      "source_revision": "2.4.0"
+    }
+  },
+  {
+    "id": "spiling.generic-hips.0.80",
+    "revision": "1",
+    "material": {
+      "id": "spiling.generic-hips",
+      "revision": "1",
+      "manufacturer": "Generic",
+      "product": "Generic HIPS",
+      "polymer_family": "HIPS",
+      "filler": null,
+      "filament_diameter_mm": 1.75,
+      "requires_abrasion_resistant_nozzle": false
+    },
+    "nozzle_diameter_mm": 0.8,
+    "hotend_id": "generic",
+    "nozzle_material": "brass",
+    "cooling_configuration_id": "part-fan",
+    "deposition_limits": {
+      "min_bead_width_mm": 0.6,
+      "max_bead_width_mm": 1.5,
+      "min_bead_height_mm": 0.000001,
+      "max_bead_height_mm": 0.6
+    },
+    "nozzle_temperature_c": 240,
+    "bed_temperature_c": 105,
+    "first_layer_nozzle_temperature_c": 245,
+    "first_layer_bed_temperature_c": 100,
+    "standby_nozzle_temperature_c": 170,
+    "requires_heated_bed": true,
+    "print_speed_mm_s": 500,
+    "flow_multiplier": 1,
+    "max_volumetric_flow_mm3_s": 11,
+    "process": {
+      "first_layer_speed_factor": 1,
+      "first_layer_flow_factor": 1,
+      "fan_first_layers": 0,
+      "fan_after_first_layers": 38,
+      "bridge_speed_factor": 1,
+      "bridge_flow_factor": 0.9,
+      "bridge_fan_pwm": 77,
+      "max_bridge_span_mm": 10,
+      "retraction": {
+        "kind": "enabled",
+        "distance_mm": 0.8,
+        "speed_mm_s": 35,
+        "minimum_travel_mm": 1.5,
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
+      },
+      "minimum_layer_time_s": 18,
+      "minimum_print_speed_mm_s": 15,
+      "fan_short_layer_time_s": 25,
+      "fan_short_layer_pwm": 64,
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
+    },
+    "bowden_retraction": {
+      "kind": "enabled",
+      "distance_mm": 5,
+      "speed_mm_s": 40,
+      "minimum_travel_mm": 2,
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
+    },
+    "source": {
+      "kind": "imported_recommendation",
+      "source_id": "PrusaSlicer 2.9.4 PrusaResearch.ini [filament:Generic HIPS]",
+      "source_revision": "2.4.0"
+    }
   }
 ]

@@ -39,6 +39,11 @@ const layer = (l: Partial<MachineLayer> & Pick<MachineLayer, "id" | "limits">): 
   printer_model: null,
   delivery: null,
   bed_exclusions: null,
+  enclosed_chamber: null,
+  chamber_heater_max_c: null,
+  auxiliary_part_fan: null,
+  chamber_exhaust_fan: null,
+  firmware_auto_pressure_advance: null,
   ...l,
 });
 
@@ -53,6 +58,11 @@ const fff = layer({
   arc_moves: true,
   extruder_drive: "direct_drive",
   levelling: "probe_mesh",
+  enclosed_chamber: false,
+  chamber_heater_max_c: 0,
+  auxiliary_part_fan: false,
+  chamber_exhaust_fan: false,
+  firmware_auto_pressure_advance: false,
   limits: family("generic.fff", {
     bed_x_mm: 350,
     bed_y_mm: 350,
@@ -152,6 +162,7 @@ const a1 = layer({
   parent: fff.id,
   firmware: "bambu_lab",
   kinematics: "bed_slinger",
+  firmware_auto_pressure_advance: true,
   delivery: {
     kind: "bambu_gcode3mf",
     printer_model_id: "N2S",
@@ -184,6 +195,7 @@ const a1Mini = layer({
   parent: fff.id,
   firmware: "bambu_lab",
   kinematics: "bed_slinger",
+  firmware_auto_pressure_advance: true,
   delivery: {
     kind: "bambu_gcode3mf",
     printer_model_id: "N1",
@@ -256,6 +268,9 @@ const x1eUrl = "https://cdn1.bambulab.com/x1e/spec/X1E%20Spec(EN).pdf";
 const p1s = layer({
   id: "bambulab.p1s",
   parent: bambuP1X1.id,
+  enclosed_chamber: true,
+  auxiliary_part_fan: true,
+  chamber_exhaust_fan: true,
   delivery: bambuDelivery("C12", "Bambu Lab P1S"),
   limits: published(p1sUrl, { max_nozzle_temperature_c: 300, max_bed_temperature_c: 100 }),
 });
@@ -268,12 +283,21 @@ const p1p = layer({
 const x1c = layer({
   id: "bambulab.x1c",
   parent: bambuP1X1.id,
+  enclosed_chamber: true,
+  auxiliary_part_fan: true,
+  chamber_exhaust_fan: true,
+  firmware_auto_pressure_advance: true,
   delivery: bambuDelivery("BL-P001", "Bambu Lab X1 Carbon"),
   limits: published(x1cUrl, { max_nozzle_temperature_c: 300, max_bed_temperature_c: 110 }),
 });
 const x1e = layer({
   id: "bambulab.x1e",
   parent: bambuP1X1.id,
+  enclosed_chamber: true,
+  chamber_heater_max_c: 60,
+  auxiliary_part_fan: true,
+  chamber_exhaust_fan: true,
+  firmware_auto_pressure_advance: true,
   delivery: bambuDelivery("C13", "Bambu Lab X1E"),
   limits: published(x1eUrl, { max_nozzle_temperature_c: 320, max_bed_temperature_c: 110 }),
 });

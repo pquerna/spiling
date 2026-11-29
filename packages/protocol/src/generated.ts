@@ -767,7 +767,7 @@ export type LibraryWriteReceipt = { identity: LibraryIdentity, request_id: strin
 
 export type LifecycleBlock = { label: string, lines: Array<string>, effects: BlockEffects, };
 
-export type LifecycleStep = { "kind": "celsius_units" } | { "kind": "volumetric_off" } | { "kind": "feed_scale_reset" } | { "kind": "flow_scale_reset" } | { "kind": "fan_off" } | { "kind": "nozzle_check" } | { "kind": "model_check", model: string, } | { "kind": "bed_target" } | { "kind": "bed_wait" } | { "kind": "nozzle_target", standby_c: number | null, } | { "kind": "nozzle_wait", standby_c: number | null, } | { "kind": "home" } | { "kind": "probe_mesh" } | { "kind": "restore_mesh" } | { "kind": "levelling_off" } | { "kind": "restore_modes" } | { "kind": "reset_extrusion" } | { "kind": "prime" } | { "kind": "barrier" } | { "kind": "park" } | { "kind": "nozzle_off" } | { "kind": "bed_off" } | { "kind": "motors_off" } | { "kind": "ams_load", slot: number, } | { "kind": "ams_unload" } | { "kind": "block", block: LifecycleBlock, };
+export type LifecycleStep = { "kind": "celsius_units" } | { "kind": "volumetric_off" } | { "kind": "feed_scale_reset" } | { "kind": "flow_scale_reset" } | { "kind": "fan_off" } | { "kind": "nozzle_check" } | { "kind": "model_check", model: string, } | { "kind": "bed_target" } | { "kind": "bed_wait" } | { "kind": "nozzle_target", standby_c: number | null, } | { "kind": "nozzle_wait", standby_c: number | null, } | { "kind": "home" } | { "kind": "probe_mesh" } | { "kind": "restore_mesh" } | { "kind": "levelling_off" } | { "kind": "restore_modes" } | { "kind": "reset_extrusion" } | { "kind": "prime" } | { "kind": "barrier" } | { "kind": "park" } | { "kind": "nozzle_off" } | { "kind": "bed_off" } | { "kind": "motors_off" } | { "kind": "ams_load", slot: number, } | { "kind": "ams_unload" } | { "kind": "pressure_advance", k_s: number, } | { "kind": "chamber_target", celsius: number, wait: boolean, } | { "kind": "auxiliary_fan", index: number, pwm: number, } | { "kind": "block", block: LifecycleBlock, };
 
 export type LoadedMaterial = { id: string, revision: string, polymer_family: string, };
 
@@ -798,6 +798,26 @@ delivery: DeliveryPackage | null,
  */
 bed_exclusions: Array<SourcedBedExclusion>,
 /**
+ * Machine has a physically enclosed build chamber.
+ */
+enclosed_chamber: boolean,
+/**
+ * Maximum active chamber heater temperature in °C (0 = passive/none).
+ */
+chamber_heater_max_c: number,
+/**
+ * Machine has a controllable auxiliary part cooling fan (`M106 P2`).
+ */
+auxiliary_part_fan: boolean,
+/**
+ * Machine has a controllable chamber exhaust/filter fan (`M106 P3`).
+ */
+chamber_exhaust_fan: boolean,
+/**
+ * Firmware performs automatic pressure advance / flow dynamics calibration.
+ */
+firmware_auto_pressure_advance: boolean,
+/**
  * Exactly one entry per `MachineLimit`, in `MachineLimit::ALL` order.
  */
 limits: Array<SourcedLimit>,
@@ -821,7 +841,27 @@ delivery: DeliveryPackage | null,
 /**
  * Bed exclusion regions; null inherits the parent's, a list replaces them.
  */
-bed_exclusions: Array<SourcedBedExclusion> | null, limits: Array<SourcedLimit>, };
+bed_exclusions: Array<SourcedBedExclusion> | null,
+/**
+ * Machine has a physically enclosed build chamber.
+ */
+enclosed_chamber: boolean | null,
+/**
+ * Maximum active chamber heater temperature in °C (0 = passive/none).
+ */
+chamber_heater_max_c: number | null,
+/**
+ * Machine has a controllable auxiliary part cooling fan (`M106 P2`).
+ */
+auxiliary_part_fan: boolean | null,
+/**
+ * Machine has a controllable chamber exhaust/filter fan (`M106 P3`).
+ */
+chamber_exhaust_fan: boolean | null,
+/**
+ * Firmware performs automatic pressure advance / flow dynamics calibration.
+ */
+firmware_auto_pressure_advance: boolean | null, limits: Array<SourcedLimit>, };
 
 export type MachineLimit = "bed_x_mm" | "bed_y_mm" | "max_z_mm" | "nozzle_diameter_mm" | "filament_diameter_mm" | "max_print_feed_mm_s" | "max_travel_feed_mm_s" | "max_acceleration_mm_s2" | "max_volumetric_flow_mm3_s" | "max_nozzle_temperature_c" | "min_extrusion_temperature_c" | "max_bed_temperature_c" | "min_bead_width_per_nozzle" | "max_bead_width_per_nozzle" | "max_bead_height_per_nozzle" | "xy_resolution_mm" | "z_resolution_mm" | "toolhead_radius_mm" | "toolhead_height_mm" | "first_layer_speed_mm_s" | "outer_wall_speed_mm_s" | "inner_wall_speed_mm_s" | "sparse_infill_speed_mm_s" | "solid_infill_speed_mm_s" | "top_skin_speed_mm_s" | "support_speed_mm_s" | "bridge_speed_mm_s" | "first_layer_infill_speed_mm_s";
 

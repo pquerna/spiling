@@ -392,7 +392,7 @@ mod tests {
         assert!(d.profiles.iter().all(|p| &p.material == material));
         assert!(d.profiles.iter().any(|p| p.nozzle_diameter_mm == 0.4));
         if let CatalogItem::Filament { declaration, .. } = &mut row.item {
-            declaration.material_label = Some("Nylon".into());
+            declaration.material_label = Some("PEEK".into());
         }
         row.origin.content = row.item.content_hash().unwrap();
         let d = row.filament_definition().unwrap();

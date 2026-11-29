@@ -251,6 +251,15 @@ impl<'a> Lifecycle<'a> {
                 format!("M621 S{slot}A"),
             ],
             S::AmsUnload => vec!["M620 S255".into(), "T255".into(), "M621 S255".into()],
+            S::PressureAdvance { k_s } if klipper => {
+                vec![format!("SET_PRESSURE_ADVANCE ADVANCE={k_s:.4}")]
+            }
+            S::PressureAdvance { k_s } => vec![format!("M900 K{k_s:.4}")],
+            S::ChamberTarget { celsius, wait } if *wait && *celsius > 0.0 => {
+                vec![format!("M191 S{celsius:.0}")]
+            }
+            S::ChamberTarget { celsius, .. } => vec![format!("M141 S{celsius:.0}")],
+            S::AuxiliaryFan { index, pwm } => vec![format!("M106 P{index} S{pwm}")],
             S::Block { block } => block
                 .lines
                 .iter()

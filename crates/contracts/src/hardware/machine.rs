@@ -267,6 +267,21 @@ pub struct MachineLayer {
     /// Bed exclusion regions; null inherits the parent's, a list replaces them.
     #[serde(deserialize_with = "required_option")]
     pub bed_exclusions: Option<Vec<SourcedBedExclusion>>,
+    /// Machine has a physically enclosed build chamber.
+    #[serde(deserialize_with = "required_option")]
+    pub enclosed_chamber: Option<bool>,
+    /// Maximum active chamber heater temperature in °C (0 = passive/none).
+    #[serde(deserialize_with = "required_option")]
+    pub chamber_heater_max_c: Option<f64>,
+    /// Machine has a controllable auxiliary part cooling fan (`M106 P2`).
+    #[serde(deserialize_with = "required_option")]
+    pub auxiliary_part_fan: Option<bool>,
+    /// Machine has a controllable chamber exhaust/filter fan (`M106 P3`).
+    #[serde(deserialize_with = "required_option")]
+    pub chamber_exhaust_fan: Option<bool>,
+    /// Firmware performs automatic pressure advance / flow dynamics calibration.
+    #[serde(deserialize_with = "required_option")]
+    pub firmware_auto_pressure_advance: Option<bool>,
     pub limits: Vec<SourcedLimit>,
 }
 
@@ -292,6 +307,16 @@ pub struct MachineDescription {
     pub delivery: Option<DeliveryPackage>,
     /// Bed regions where material must stay below a ceiling (or off the bed).
     pub bed_exclusions: Vec<SourcedBedExclusion>,
+    /// Machine has a physically enclosed build chamber.
+    pub enclosed_chamber: bool,
+    /// Maximum active chamber heater temperature in °C (0 = passive/none).
+    pub chamber_heater_max_c: f64,
+    /// Machine has a controllable auxiliary part cooling fan (`M106 P2`).
+    pub auxiliary_part_fan: bool,
+    /// Machine has a controllable chamber exhaust/filter fan (`M106 P3`).
+    pub chamber_exhaust_fan: bool,
+    /// Firmware performs automatic pressure advance / flow dynamics calibration.
+    pub firmware_auto_pressure_advance: bool,
     /// Exactly one entry per `MachineLimit`, in `MachineLimit::ALL` order.
     pub limits: Vec<SourcedLimit>,
     /// Operator start/end blocks (for example Klipper `START_PRINT` and
@@ -363,6 +388,16 @@ impl MachineDescription {
                 return Err("machine bed exclusions must have distinct identities".into());
             }
         }
+        if !self.chamber_heater_max_c.is_finite()
+            || !(0.0..=120.0).contains(&self.chamber_heater_max_c)
+            || self.chamber_heater_max_c.fract() != 0.0
+            || (self.chamber_heater_max_c > 0.0 && !self.enclosed_chamber)
+        {
+            return Err(
+                "chamber heater maximum must be integral Celsius in [0, 120] and requires an enclosed chamber"
+                    .into(),
+            );
+        }
         let v = |k| self.limit(k);
         if (self.heated_bed != (v(MachineLimit::MaxBedTemperatureC) > 0.0))
             || v(MachineLimit::MinBeadWidthPerNozzle) > v(MachineLimit::MaxBeadWidthPerNozzle)
@@ -426,6 +461,11 @@ impl MachineDescription {
         let mut printer_model = None;
         let mut delivery = None;
         let mut exclusions = None;
+        let mut enclosed_chamber = None;
+        let mut chamber_heater_max_c = None;
+        let mut auxiliary_part_fan = None;
+        let mut chamber_exhaust_fan = None;
+        let mut firmware_auto_pressure_advance = None;
         for layer in &chain {
             text(&layer.id)?;
             let mut declared = std::collections::BTreeSet::new();
@@ -449,6 +489,13 @@ impl MachineDescription {
             printer_model = layer.printer_model.clone().or(printer_model);
             delivery = layer.delivery.clone().or(delivery);
             exclusions = layer.bed_exclusions.clone().or(exclusions);
+            enclosed_chamber = layer.enclosed_chamber.or(enclosed_chamber);
+            chamber_heater_max_c = layer.chamber_heater_max_c.or(chamber_heater_max_c);
+            auxiliary_part_fan = layer.auxiliary_part_fan.or(auxiliary_part_fan);
+            chamber_exhaust_fan = layer.chamber_exhaust_fan.or(chamber_exhaust_fan);
+            firmware_auto_pressure_advance = layer
+                .firmware_auto_pressure_advance
+                .or(firmware_auto_pressure_advance);
         }
         let missing = |what: &str| format!("machine {leaf} does not declare {what}");
         let limits = MachineLimit::ALL
@@ -467,6 +514,11 @@ impl MachineDescription {
             printer_model,
             delivery,
             bed_exclusions: exclusions.unwrap_or_default(),
+            enclosed_chamber: enclosed_chamber.unwrap_or(false),
+            chamber_heater_max_c: chamber_heater_max_c.unwrap_or(0.0),
+            auxiliary_part_fan: auxiliary_part_fan.unwrap_or(false),
+            chamber_exhaust_fan: chamber_exhaust_fan.unwrap_or(false),
+            firmware_auto_pressure_advance: firmware_auto_pressure_advance.unwrap_or(false),
             limits,
             start_block: None,
             end_block: None,

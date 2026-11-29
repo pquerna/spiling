@@ -238,6 +238,81 @@ pub(super) fn details(ui: &mut egui::Ui, review: &crate::manufacture::Review) {
             };
             crate::ui::resolved_value(ui, "Adhesion", &brim_label, "Material + geometry");
         }
+        if let JobWorkflow::CompleteMarlin { job } =
+            &review.bundle.provenance.intent.printer.workflow
+        {
+            let pa_label = job
+                .lifecycle
+                .start
+                .iter()
+                .find_map(|s| match s {
+                    LifecycleStep::PressureAdvance { k_s } => Some(format!("K = {k_s:.3} s")),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    if review
+                        .bundle
+                        .provenance
+                        .intent
+                        .hardware
+                        .as_ref()
+                        .and_then(|h| h.setup.machine.as_ref())
+                        .is_some_and(|m| m.firmware_auto_pressure_advance)
+                    {
+                        "Firmware auto flow dynamics".into()
+                    } else {
+                        "Not commanded".into()
+                    }
+                });
+            crate::ui::resolved_value(ui, "Pressure advance", &pa_label, "Hardware + material");
+            let chamber_label = job
+                .lifecycle
+                .start
+                .iter()
+                .find_map(|s| match s {
+                    LifecycleStep::ChamberTarget { celsius, .. } if *celsius > 0.0 => {
+                        Some(format!("Active {:.0} °C", celsius))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    if review
+                        .bundle
+                        .provenance
+                        .intent
+                        .hardware
+                        .as_ref()
+                        .and_then(|h| h.setup.machine.as_ref())
+                        .is_some_and(|m| m.enclosed_chamber)
+                    {
+                        "Enclosed passive".into()
+                    } else {
+                        "Open frame".into()
+                    }
+                });
+            crate::ui::resolved_value(ui, "Chamber", &chamber_label, "Hardware + material");
+            let aux_fans: Vec<String> = job
+                .lifecycle
+                .start
+                .iter()
+                .filter_map(|s| match s {
+                    LifecycleStep::AuxiliaryFan { index, pwm } if *pwm > 0 => Some(format!(
+                        "{} {:.0}%",
+                        if *index == 2 { "Aux P2" } else { "Exhaust P3" },
+                        f64::from(*pwm) / 2.55
+                    )),
+                    _ => None,
+                })
+                .collect();
+            if !aux_fans.is_empty() {
+                crate::ui::resolved_value(
+                    ui,
+                    "Enclosure fans",
+                    &aux_fans.join(" · "),
+                    "Hardware + material",
+                );
+            }
+        }
     });
     ui.collapsing("Actual accounting",|ui|{
         ui.label(format!("Object: {} strokes · {:.4} mm³ · {:.4} mm filament",report.deposition_segments,report.deposited_volume_mm3,report.filament_length_mm));

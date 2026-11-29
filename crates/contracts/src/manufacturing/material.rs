@@ -425,15 +425,28 @@ pub fn generic_material_profiles() -> Result<Vec<MaterialProcessProfile>, String
 pub fn generic_polymer_family(label: &str) -> Option<&'static str> {
     let label = label.to_ascii_uppercase();
     [
+        ("PA-CF", "PA-CF"),
+        ("PA6-CF", "PA-CF"),
+        ("PA12-CF", "PA-CF"),
+        ("NYLON-CF", "PA-CF"),
+        ("PETG-CF", "PETG-CF"),
         ("PETG", "PETG"),
         ("PCTG", "PETG"),
         ("PET", "PETG"),
+        ("HIPS", "HIPS"),
         ("ASA", "ASA"),
         ("ABS", "ABS"),
         ("TPU", "TPU"),
         ("TPE", "TPU"),
         ("FLEX", "TPU"),
+        ("PVA", "PVA"),
+        ("POLYCARBONATE", "PC"),
+        ("PC", "PC"),
+        ("NYLON", "PA"),
+        ("PA12", "PA"),
+        ("PA6", "PA"),
         ("PLA", "PLA"),
+        ("PA", "PA"),
     ]
     .into_iter()
     .find(|(token, _)| label.contains(token))

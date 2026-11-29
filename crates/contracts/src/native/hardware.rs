@@ -705,6 +705,11 @@ impl TryFrom<rpc::MachineDescription> for MachineDescription {
                 .delivery
                 .map(super::manufacturing::delivery_from_rpc)
                 .transpose()?,
+            enclosed_chamber: v.enclosed_chamber,
+            chamber_heater_max_c: v.chamber_heater_max_c,
+            auxiliary_part_fan: v.auxiliary_part_fan,
+            chamber_exhaust_fan: v.chamber_exhaust_fan,
+            firmware_auto_pressure_advance: v.firmware_auto_pressure_advance,
             start_block: v.start_block.map(block_from_rpc).transpose()?,
             end_block: v.end_block.map(block_from_rpc).transpose()?,
             limits: v
@@ -749,6 +754,11 @@ impl TryFrom<MachineDescription> for rpc::MachineDescription {
             extruder_drive: super::manufacturing::drive_to_rpc(v.extruder_drive),
             printer_model: v.printer_model,
             delivery: v.delivery.map(super::manufacturing::delivery_to_rpc),
+            enclosed_chamber: v.enclosed_chamber,
+            chamber_heater_max_c: v.chamber_heater_max_c,
+            auxiliary_part_fan: v.auxiliary_part_fan,
+            chamber_exhaust_fan: v.chamber_exhaust_fan,
+            firmware_auto_pressure_advance: v.firmware_auto_pressure_advance,
             start_block: v.start_block.map(block_to_rpc),
             end_block: v.end_block.map(block_to_rpc),
             limits: v
@@ -869,6 +879,16 @@ fn step_from_rpc(v: rpc::LifecycleStep) -> Result<LifecycleStep, String> {
             slot: u8::try_from(slot).map_err(|_| "AMS load slot exceeds u8".to_string())?,
         },
         R::AmsUnload(()) => S::AmsUnload,
+        R::PressureAdvanceKS(k_s) => S::PressureAdvance { k_s },
+        R::ChamberTarget(c) => S::ChamberTarget {
+            celsius: c.celsius,
+            wait: c.wait,
+        },
+        R::AuxiliaryFan(f) => S::AuxiliaryFan {
+            index: u8::try_from(f.index)
+                .map_err(|_| "auxiliary fan index exceeds u8".to_string())?,
+            pwm: u8::try_from(f.pwm).map_err(|_| "auxiliary fan pwm exceeds u8".to_string())?,
+        },
         R::Block(block) => S::Block {
             block: block_from_rpc(block)?,
         },
@@ -903,6 +923,14 @@ fn step_to_rpc(v: LifecycleStep) -> rpc::LifecycleStep {
         S::MotorsOff => R::MotorsOff(()),
         S::AmsLoad { slot } => R::AmsLoad(u32::from(slot)),
         S::AmsUnload => R::AmsUnload(()),
+        S::PressureAdvance { k_s } => R::PressureAdvanceKS(k_s),
+        S::ChamberTarget { celsius, wait } => {
+            R::ChamberTarget(rpc::ChamberTargetStep { celsius, wait })
+        }
+        S::AuxiliaryFan { index, pwm } => R::AuxiliaryFan(rpc::AuxiliaryFanStep {
+            index: u32::from(index),
+            pwm: u32::from(pwm),
+        }),
         S::Block { block } => R::Block(block_to_rpc(block)),
     };
     rpc::LifecycleStep { step: Some(step) }
