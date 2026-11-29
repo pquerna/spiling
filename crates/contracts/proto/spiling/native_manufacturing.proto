@@ -663,6 +663,7 @@ enum LanDeliveryProtocol {
   LAN_DELIVERY_PROTOCOL_UNSPECIFIED = 0;
   LAN_DELIVERY_PROTOCOL_BAMBU_LAN_FTPS_MQTT = 1;
   LAN_DELIVERY_PROTOCOL_KLIPPER_MOONRAKER_HTTP = 2;
+  LAN_DELIVERY_PROTOCOL_PRUSA_LINK_HTTP = 3;
 }
 enum SubmissionOutcome {
   SUBMISSION_OUTCOME_UNSPECIFIED = 0;
@@ -690,6 +691,14 @@ message BambuLanDeliveryTarget {
   string access_code = 10;
   optional string tls_cert_sha256 = 11;
 }
+message PrusaLinkDeliveryTarget {
+  string host = 1;
+  uint32 port = 2;
+  string storage = 3;
+  bool start_print = 4;
+  bool use_tls = 5;
+  string api_key = 6;
+}
 message SendToPrinterRequest {
   string parent = 1;
   string layout_id = 2;
@@ -699,6 +708,7 @@ message SendToPrinterRequest {
   oneof target {
     MoonrakerDeliveryTarget moonraker = 6;
     BambuLanDeliveryTarget bambu_lan = 7;
+    PrusaLinkDeliveryTarget prusa_link = 8;
   }
 }
 message SubmissionReceipt {

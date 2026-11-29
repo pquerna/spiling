@@ -1092,6 +1092,33 @@ impl manufacturing_server::Manufacturing for Service {
                         }
                         execute_bambu_lan_submission(&target, &sub, &package_bytes, &access_code, timeout)
                     }
+                    PrinterDeliveryTarget::PrusaLink { target, api_key } => {
+                        let program_bytes = asset.program.to_vec().map_err(|error| {
+                            spiling_contracts::manufacturing::ManufacturingError::new(
+                                spiling_contracts::manufacturing::ManufacturingErrorCode::Io,
+                                format!("could not decode program stream for LAN delivery: {error}"),
+                            )
+                        })?;
+                        let sub = prepare_prusalink_submission(
+                            &target,
+                            &inspection.report,
+                            &cmd.filename,
+                            &program_bytes,
+                        )?;
+                        if cancel_blocking.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Err(spiling_contracts::manufacturing::ManufacturingError::new(
+                                spiling_contracts::manufacturing::ManufacturingErrorCode::Cancelled,
+                                "LAN printer delivery cancelled before transmission",
+                            ));
+                        }
+                        execute_prusalink_submission(
+                            &target,
+                            &sub,
+                            &program_bytes,
+                            &api_key,
+                            timeout,
+                        )
+                    }
                 };
                 receipt.validate()?;
                 Ok(receipt)
@@ -1404,7 +1431,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .add_service(tonic::service::interceptor::InterceptedService::new(
             libraries_server::LibrariesServer::new(library)
                 .max_decoding_message_size(MAX_CONTROL_BYTES as usize)
-                .max_encoding_message_size(MAX_CONTROL_BYTES as usize),
+                .max_encoding_message_size(
+                    spiling_contracts::hardware::MAX_HARDWARE_CATALOG_BYTES as usize,
+                ),
             authenticate.clone(),
         ))
         .add_service(tonic::service::interceptor::InterceptedService::new(

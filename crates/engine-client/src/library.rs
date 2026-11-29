@@ -90,7 +90,11 @@ impl EngineRpc {
     pub async fn hardware_catalog(
         &self,
     ) -> Result<spiling_contracts::hardware::HardwareCatalog, ClientError> {
-        self.libraries()
+        rpc::libraries_client::LibrariesClient::new(self.channel.clone())
+            .max_encoding_message_size(MAX_CONTROL_BYTES as usize)
+            .max_decoding_message_size(
+                spiling_contracts::hardware::MAX_HARDWARE_CATALOG_BYTES as usize,
+            )
             .get_hardware_catalog(self.request(()))
             .await
             .map_err(rpc_error)?

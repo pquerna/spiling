@@ -118,6 +118,7 @@ impl DeliveryPackageDescriptor {
 pub enum LanDeliveryProtocol {
     BambuLanFtpsMqtt,
     KlipperMoonrakerHttp,
+    PrusaLinkHttp,
 }
 
 /// Transport delivery outcome for an explicit LAN print submission.
@@ -204,6 +205,35 @@ impl MoonrakerTarget {
         validate_lan_host(&self.host)?;
         if self.port == 0 {
             return Err(invalid("Moonraker port must be non-zero"));
+        }
+        Ok(())
+    }
+}
+
+/// Explicit PrusaLink LAN HTTP(S) upload endpoint (`PUT /api/v1/files/<storage>/<filename>`).
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PrusaLinkTarget {
+    /// Printer LAN IP address (RFC 1918 / ULA / link-local / loopback) or `.local` hostname.
+    pub host: String,
+    /// PrusaLink HTTP(S) port (typically 80 or 443).
+    pub port: u16,
+    /// PrusaLink storage root (`usb` on MK4/MK4S/CORE One/MINI+/XL or `local`).
+    pub storage: String,
+    /// Start printing immediately after upload (`Print-After-Upload: ?1`).
+    pub start_print: bool,
+    /// Connect over HTTPS (TLS) instead of plain HTTP.
+    pub use_tls: bool,
+}
+
+impl PrusaLinkTarget {
+    pub fn validate(&self) -> Result<(), ManufacturingError> {
+        validate_lan_host(&self.host)?;
+        if self.port == 0 {
+            return Err(invalid("PrusaLink port must be non-zero"));
+        }
+        if !matches!(self.storage.as_str(), "usb" | "local") {
+            return Err(invalid("PrusaLink storage must be \"usb\" or \"local\""));
         }
         Ok(())
     }

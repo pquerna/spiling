@@ -480,6 +480,218 @@
       ]
     },
     {
+      "parent": "prusa.mk4s",
+      "firmware": null,
+      "kinematics": null,
+      "levelling": null,
+      "heated_bed": null,
+      "arc_moves": null,
+      "extruder_drive": null,
+      "printer_model": null,
+      "delivery": null,
+      "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
+      "id": "prusa.mk4s.025",
+      "limits": [
+        {
+          "key": "nozzle_diameter_mm",
+          "value": 0.25,
+          "source": {
+            "kind": "published",
+            "reference": "https://www.prusa3d.com/product/original-prusa-mk4s-3d-printer-5/"
+          }
+        }
+      ]
+    },
+    {
+      "parent": "prusa.mk4s",
+      "firmware": null,
+      "kinematics": null,
+      "levelling": null,
+      "heated_bed": null,
+      "arc_moves": null,
+      "extruder_drive": null,
+      "printer_model": null,
+      "delivery": null,
+      "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
+      "id": "prusa.mk4s.06",
+      "limits": [
+        {
+          "key": "nozzle_diameter_mm",
+          "value": 0.6,
+          "source": {
+            "kind": "published",
+            "reference": "https://www.prusa3d.com/product/original-prusa-mk4s-3d-printer-5/"
+          }
+        }
+      ]
+    },
+    {
+      "parent": "prusa.mk4s",
+      "firmware": null,
+      "kinematics": null,
+      "levelling": null,
+      "heated_bed": null,
+      "arc_moves": null,
+      "extruder_drive": null,
+      "printer_model": null,
+      "delivery": null,
+      "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
+      "id": "prusa.mk4s.08",
+      "limits": [
+        {
+          "key": "nozzle_diameter_mm",
+          "value": 0.8,
+          "source": {
+            "kind": "published",
+            "reference": "https://www.prusa3d.com/product/original-prusa-mk4s-3d-printer-5/"
+          }
+        }
+      ]
+    },
+    {
+      "parent": "generic.fff",
+      "firmware": "prusa_buddy",
+      "kinematics": "core_xy",
+      "levelling": null,
+      "heated_bed": null,
+      "arc_moves": null,
+      "extruder_drive": null,
+      "printer_model": "COREONE",
+      "delivery": null,
+      "bed_exclusions": null,
+      "enclosed_chamber": true,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": true,
+      "firmware_auto_pressure_advance": null,
+      "id": "prusa.core-one",
+      "limits": [
+        {
+          "key": "bed_x_mm",
+          "value": 250,
+          "source": {
+            "kind": "published",
+            "reference": "https://www.prusa3d.com/product/prusa-core-one/"
+          }
+        },
+        {
+          "key": "bed_y_mm",
+          "value": 220,
+          "source": {
+            "kind": "published",
+            "reference": "https://www.prusa3d.com/product/prusa-core-one/"
+          }
+        },
+        {
+          "key": "max_z_mm",
+          "value": 270,
+          "source": {
+            "kind": "published",
+            "reference": "https://www.prusa3d.com/product/prusa-core-one/"
+          }
+        },
+        {
+          "key": "nozzle_diameter_mm",
+          "value": 0.4,
+          "source": {
+            "kind": "published",
+            "reference": "https://www.prusa3d.com/product/prusa-core-one/"
+          }
+        },
+        {
+          "key": "filament_diameter_mm",
+          "value": 1.75,
+          "source": {
+            "kind": "published",
+            "reference": "https://www.prusa3d.com/product/prusa-core-one/"
+          }
+        },
+        {
+          "key": "max_nozzle_temperature_c",
+          "value": 290,
+          "source": {
+            "kind": "published",
+            "reference": "https://www.prusa3d.com/product/prusa-core-one/"
+          }
+        },
+        {
+          "key": "max_bed_temperature_c",
+          "value": 120,
+          "source": {
+            "kind": "published",
+            "reference": "https://www.prusa3d.com/product/prusa-core-one/"
+          }
+        },
+        {
+          "key": "max_print_feed_mm_s",
+          "value": 300,
+          "source": {
+            "kind": "published",
+            "reference": "PrusaSlicer 2.9.4 resources/profiles/PrusaResearch.ini [printer:Original Prusa CORE One 0.4 nozzle]"
+          }
+        },
+        {
+          "key": "max_travel_feed_mm_s",
+          "value": 400,
+          "source": {
+            "kind": "published",
+            "reference": "PrusaSlicer 2.9.4 resources/profiles/PrusaResearch.ini [printer:Original Prusa CORE One 0.4 nozzle]"
+          }
+        },
+        {
+          "key": "max_acceleration_mm_s2",
+          "value": 7000,
+          "source": {
+            "kind": "published",
+            "reference": "PrusaSlicer 2.9.4 resources/profiles/PrusaResearch.ini [printer:Original Prusa CORE One 0.4 nozzle]"
+          }
+        }
+      ]
+    },
+    {
+      "parent": "prusa.core-one",
+      "firmware": null,
+      "kinematics": null,
+      "levelling": null,
+      "heated_bed": null,
+      "arc_moves": null,
+      "extruder_drive": null,
+      "printer_model": null,
+      "delivery": null,
+      "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
+      "id": "prusa.core-one.06",
+      "limits": [
+        {
+          "key": "nozzle_diameter_mm",
+          "value": 0.6,
+          "source": {
+            "kind": "published",
+            "reference": "https://www.prusa3d.com/product/prusa-core-one/"
+          }
+        }
+      ]
+    },
+    {
       "parent": "generic.fff",
       "firmware": "bambu_lab",
       "kinematics": "bed_slinger",
@@ -594,6 +806,62 @@
       ]
     },
     {
+      "parent": "bambulab.a1",
+      "firmware": null,
+      "kinematics": null,
+      "levelling": null,
+      "heated_bed": null,
+      "arc_moves": null,
+      "extruder_drive": null,
+      "printer_model": null,
+      "delivery": null,
+      "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
+      "id": "bambulab.a1.06",
+      "limits": [
+        {
+          "key": "nozzle_diameter_mm",
+          "value": 0.6,
+          "source": {
+            "kind": "published",
+            "reference": "https://bambulab.com/en/a1/tech-specs (via crcibernetica.com/bambu-lab-a1)"
+          }
+        }
+      ]
+    },
+    {
+      "parent": "bambulab.a1",
+      "firmware": null,
+      "kinematics": null,
+      "levelling": null,
+      "heated_bed": null,
+      "arc_moves": null,
+      "extruder_drive": null,
+      "printer_model": null,
+      "delivery": null,
+      "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
+      "id": "bambulab.a1.08",
+      "limits": [
+        {
+          "key": "nozzle_diameter_mm",
+          "value": 0.8,
+          "source": {
+            "kind": "published",
+            "reference": "https://bambulab.com/en/a1/tech-specs (via crcibernetica.com/bambu-lab-a1)"
+          }
+        }
+      ]
+    },
+    {
       "parent": "generic.fff",
       "firmware": "bambu_lab",
       "kinematics": "bed_slinger",
@@ -684,6 +952,34 @@
         {
           "key": "max_bed_temperature_c",
           "value": 80,
+          "source": {
+            "kind": "published",
+            "reference": "https://bambulab.com/en/a1-mini/tech-specs (via crcibernetica.com/bambu-lab-a1-mini)"
+          }
+        }
+      ]
+    },
+    {
+      "parent": "bambulab.a1-mini",
+      "firmware": null,
+      "kinematics": null,
+      "levelling": null,
+      "heated_bed": null,
+      "arc_moves": null,
+      "extruder_drive": null,
+      "printer_model": null,
+      "delivery": null,
+      "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
+      "id": "bambulab.a1-mini.06",
+      "limits": [
+        {
+          "key": "nozzle_diameter_mm",
+          "value": 0.6,
           "source": {
             "kind": "published",
             "reference": "https://bambulab.com/en/a1-mini/tech-specs (via crcibernetica.com/bambu-lab-a1-mini)"
@@ -837,6 +1133,62 @@
       ]
     },
     {
+      "parent": "bambulab.p1s",
+      "firmware": null,
+      "kinematics": null,
+      "levelling": null,
+      "heated_bed": null,
+      "arc_moves": null,
+      "extruder_drive": null,
+      "printer_model": null,
+      "delivery": null,
+      "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
+      "id": "bambulab.p1s.06",
+      "limits": [
+        {
+          "key": "nozzle_diameter_mm",
+          "value": 0.6,
+          "source": {
+            "kind": "published",
+            "reference": "https://us.store.bambulab.com/products/p1s (tech specs)"
+          }
+        }
+      ]
+    },
+    {
+      "parent": "bambulab.p1s",
+      "firmware": null,
+      "kinematics": null,
+      "levelling": null,
+      "heated_bed": null,
+      "arc_moves": null,
+      "extruder_drive": null,
+      "printer_model": null,
+      "delivery": null,
+      "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
+      "id": "bambulab.p1s.08",
+      "limits": [
+        {
+          "key": "nozzle_diameter_mm",
+          "value": 0.8,
+          "source": {
+            "kind": "published",
+            "reference": "https://us.store.bambulab.com/products/p1s (tech specs)"
+          }
+        }
+      ]
+    },
+    {
       "parent": "bambulab.p1-x1",
       "firmware": null,
       "kinematics": null,
@@ -913,6 +1265,62 @@
         {
           "key": "max_bed_temperature_c",
           "value": 110,
+          "source": {
+            "kind": "published",
+            "reference": "https://public-cdn.bambulab.com/store/bambulab-X1-carbon-tech-specs.pdf"
+          }
+        }
+      ]
+    },
+    {
+      "parent": "bambulab.x1c",
+      "firmware": null,
+      "kinematics": null,
+      "levelling": null,
+      "heated_bed": null,
+      "arc_moves": null,
+      "extruder_drive": null,
+      "printer_model": null,
+      "delivery": null,
+      "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
+      "id": "bambulab.x1c.06",
+      "limits": [
+        {
+          "key": "nozzle_diameter_mm",
+          "value": 0.6,
+          "source": {
+            "kind": "published",
+            "reference": "https://public-cdn.bambulab.com/store/bambulab-X1-carbon-tech-specs.pdf"
+          }
+        }
+      ]
+    },
+    {
+      "parent": "bambulab.x1c",
+      "firmware": null,
+      "kinematics": null,
+      "levelling": null,
+      "heated_bed": null,
+      "arc_moves": null,
+      "extruder_drive": null,
+      "printer_model": null,
+      "delivery": null,
+      "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
+      "id": "bambulab.x1c.08",
+      "limits": [
+        {
+          "key": "nozzle_diameter_mm",
+          "value": 0.8,
           "source": {
             "kind": "published",
             "reference": "https://public-cdn.bambulab.com/store/bambulab-X1-carbon-tech-specs.pdf"
@@ -1045,14 +1453,356 @@
           }
         }
       ]
+    },
+    {
+      "parent": "generic.klipper-cartesian",
+      "firmware": null,
+      "kinematics": null,
+      "levelling": null,
+      "heated_bed": null,
+      "arc_moves": null,
+      "extruder_drive": null,
+      "printer_model": null,
+      "delivery": null,
+      "bed_exclusions": null,
+      "enclosed_chamber": true,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
+      "id": "voron.24-300",
+      "limits": [
+        {
+          "key": "bed_x_mm",
+          "value": 300,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron2.4"
+          }
+        },
+        {
+          "key": "bed_y_mm",
+          "value": 300,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron2.4"
+          }
+        },
+        {
+          "key": "max_z_mm",
+          "value": 280,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron2.4"
+          }
+        },
+        {
+          "key": "nozzle_diameter_mm",
+          "value": 0.4,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron2.4"
+          }
+        },
+        {
+          "key": "filament_diameter_mm",
+          "value": 1.75,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron2.4"
+          }
+        },
+        {
+          "key": "max_nozzle_temperature_c",
+          "value": 300,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron2.4"
+          }
+        },
+        {
+          "key": "max_bed_temperature_c",
+          "value": 120,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron2.4"
+          }
+        }
+      ]
+    },
+    {
+      "parent": "voron.24-300",
+      "firmware": null,
+      "kinematics": null,
+      "levelling": null,
+      "heated_bed": null,
+      "arc_moves": null,
+      "extruder_drive": null,
+      "printer_model": null,
+      "delivery": null,
+      "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
+      "id": "voron.24-300.06",
+      "limits": [
+        {
+          "key": "nozzle_diameter_mm",
+          "value": 0.6,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron2.4"
+          }
+        }
+      ]
+    },
+    {
+      "parent": "generic.klipper-cartesian",
+      "firmware": null,
+      "kinematics": null,
+      "levelling": null,
+      "heated_bed": null,
+      "arc_moves": null,
+      "extruder_drive": null,
+      "printer_model": null,
+      "delivery": null,
+      "bed_exclusions": null,
+      "enclosed_chamber": true,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
+      "id": "voron.24-350",
+      "limits": [
+        {
+          "key": "bed_x_mm",
+          "value": 350,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron2.4"
+          }
+        },
+        {
+          "key": "bed_y_mm",
+          "value": 350,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron2.4"
+          }
+        },
+        {
+          "key": "max_z_mm",
+          "value": 330,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron2.4"
+          }
+        },
+        {
+          "key": "nozzle_diameter_mm",
+          "value": 0.4,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron2.4"
+          }
+        },
+        {
+          "key": "filament_diameter_mm",
+          "value": 1.75,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron2.4"
+          }
+        },
+        {
+          "key": "max_nozzle_temperature_c",
+          "value": 300,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron2.4"
+          }
+        },
+        {
+          "key": "max_bed_temperature_c",
+          "value": 120,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron2.4"
+          }
+        }
+      ]
+    },
+    {
+      "parent": "voron.24-350",
+      "firmware": null,
+      "kinematics": null,
+      "levelling": null,
+      "heated_bed": null,
+      "arc_moves": null,
+      "extruder_drive": null,
+      "printer_model": null,
+      "delivery": null,
+      "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
+      "id": "voron.24-350.06",
+      "limits": [
+        {
+          "key": "nozzle_diameter_mm",
+          "value": 0.6,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron2.4"
+          }
+        }
+      ]
+    },
+    {
+      "parent": "generic.klipper-cartesian",
+      "firmware": null,
+      "kinematics": null,
+      "levelling": null,
+      "heated_bed": null,
+      "arc_moves": null,
+      "extruder_drive": null,
+      "printer_model": null,
+      "delivery": null,
+      "bed_exclusions": null,
+      "enclosed_chamber": true,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
+      "id": "voron.trident-300",
+      "limits": [
+        {
+          "key": "bed_x_mm",
+          "value": 300,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron_trident"
+          }
+        },
+        {
+          "key": "bed_y_mm",
+          "value": 300,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron_trident"
+          }
+        },
+        {
+          "key": "max_z_mm",
+          "value": 250,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron_trident"
+          }
+        },
+        {
+          "key": "nozzle_diameter_mm",
+          "value": 0.4,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron_trident"
+          }
+        },
+        {
+          "key": "filament_diameter_mm",
+          "value": 1.75,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron_trident"
+          }
+        },
+        {
+          "key": "max_nozzle_temperature_c",
+          "value": 300,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron_trident"
+          }
+        },
+        {
+          "key": "max_bed_temperature_c",
+          "value": 120,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron_trident"
+          }
+        }
+      ]
+    },
+    {
+      "parent": "voron.trident-300",
+      "firmware": null,
+      "kinematics": null,
+      "levelling": null,
+      "heated_bed": null,
+      "arc_moves": null,
+      "extruder_drive": null,
+      "printer_model": null,
+      "delivery": null,
+      "bed_exclusions": null,
+      "enclosed_chamber": null,
+      "chamber_heater_max_c": null,
+      "auxiliary_part_fan": null,
+      "chamber_exhaust_fan": null,
+      "firmware_auto_pressure_advance": null,
+      "id": "voron.trident-300.06",
+      "limits": [
+        {
+          "key": "nozzle_diameter_mm",
+          "value": 0.6,
+          "source": {
+            "kind": "published",
+            "reference": "https://vorondesign.com/voron_trident"
+          }
+        }
+      ]
     }
   ],
   "setups": [
+    {
+      "id": "prusa.mk4s.025",
+      "label": "Prusa MK4S · 0.25 mm",
+      "model": "prusa.mk4s",
+      "machine": "prusa.mk4s.025"
+    },
     {
       "id": "prusa.mk4s.04",
       "label": "Prusa MK4S · 0.4 mm",
       "model": "prusa.mk4s",
       "machine": "prusa.mk4s"
+    },
+    {
+      "id": "prusa.mk4s.06",
+      "label": "Prusa MK4S · 0.6 mm",
+      "model": "prusa.mk4s",
+      "machine": "prusa.mk4s.06"
+    },
+    {
+      "id": "prusa.mk4s.08",
+      "label": "Prusa MK4S · 0.8 mm",
+      "model": "prusa.mk4s",
+      "machine": "prusa.mk4s.08"
+    },
+    {
+      "id": "prusa.core-one.04",
+      "label": "Prusa CORE One · 0.4 mm",
+      "model": "prusa.core-one",
+      "machine": "prusa.core-one"
+    },
+    {
+      "id": "prusa.core-one.06",
+      "label": "Prusa CORE One · 0.6 mm",
+      "model": "prusa.core-one",
+      "machine": "prusa.core-one.06"
     },
     {
       "id": "bambulab.a1.04",
@@ -1061,16 +1811,46 @@
       "machine": "bambulab.a1"
     },
     {
+      "id": "bambulab.a1.06",
+      "label": "Bambu Lab A1 · 0.6 mm",
+      "model": "bambulab.a1",
+      "machine": "bambulab.a1.06"
+    },
+    {
+      "id": "bambulab.a1.08",
+      "label": "Bambu Lab A1 · 0.8 mm",
+      "model": "bambulab.a1",
+      "machine": "bambulab.a1.08"
+    },
+    {
       "id": "bambulab.a1-mini.04",
       "label": "Bambu Lab A1 mini · 0.4 mm",
       "model": "bambulab.a1-mini",
       "machine": "bambulab.a1-mini"
     },
     {
+      "id": "bambulab.a1-mini.06",
+      "label": "Bambu Lab A1 mini · 0.6 mm",
+      "model": "bambulab.a1-mini",
+      "machine": "bambulab.a1-mini.06"
+    },
+    {
       "id": "bambulab.p1s.04",
       "label": "Bambu Lab P1S · 0.4 mm",
       "model": "bambulab.p1s",
       "machine": "bambulab.p1s"
+    },
+    {
+      "id": "bambulab.p1s.06",
+      "label": "Bambu Lab P1S · 0.6 mm",
+      "model": "bambulab.p1s",
+      "machine": "bambulab.p1s.06"
+    },
+    {
+      "id": "bambulab.p1s.08",
+      "label": "Bambu Lab P1S · 0.8 mm",
+      "model": "bambulab.p1s",
+      "machine": "bambulab.p1s.08"
     },
     {
       "id": "bambulab.p1p.04",
@@ -1085,6 +1865,18 @@
       "machine": "bambulab.x1c"
     },
     {
+      "id": "bambulab.x1c.06",
+      "label": "Bambu Lab X1 Carbon · 0.6 mm",
+      "model": "bambulab.x1c",
+      "machine": "bambulab.x1c.06"
+    },
+    {
+      "id": "bambulab.x1c.08",
+      "label": "Bambu Lab X1 Carbon · 0.8 mm",
+      "model": "bambulab.x1c",
+      "machine": "bambulab.x1c.08"
+    },
+    {
       "id": "bambulab.x1e.04",
       "label": "Bambu Lab X1E · 0.4 mm",
       "model": "bambulab.x1e",
@@ -1095,6 +1887,42 @@
       "label": "Creality Ender-3 V3 SE · 0.4 mm",
       "model": "creality.ender-3-v3-se",
       "machine": "creality.ender-3-v3-se"
+    },
+    {
+      "id": "voron.24-300.04",
+      "label": "Voron 2.4 300 · 0.4 mm",
+      "model": "voron.24-300",
+      "machine": "voron.24-300"
+    },
+    {
+      "id": "voron.24-300.06",
+      "label": "Voron 2.4 300 · 0.6 mm",
+      "model": "voron.24-300",
+      "machine": "voron.24-300.06"
+    },
+    {
+      "id": "voron.24-350.04",
+      "label": "Voron 2.4 350 · 0.4 mm",
+      "model": "voron.24-350",
+      "machine": "voron.24-350"
+    },
+    {
+      "id": "voron.24-350.06",
+      "label": "Voron 2.4 350 · 0.6 mm",
+      "model": "voron.24-350",
+      "machine": "voron.24-350.06"
+    },
+    {
+      "id": "voron.trident-300.04",
+      "label": "Voron Trident 300 · 0.4 mm",
+      "model": "voron.trident-300",
+      "machine": "voron.trident-300"
+    },
+    {
+      "id": "voron.trident-300.06",
+      "label": "Voron Trident 300 · 0.6 mm",
+      "model": "voron.trident-300",
+      "machine": "voron.trident-300.06"
     },
     {
       "id": "generic.klipper-cartesian.04",

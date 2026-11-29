@@ -48,11 +48,12 @@ struct BeadStatistics {
 struct LanDeliveryForm {
     initialized: bool,
     selected_route_id: Option<String>,
-    protocol: u8, // 0 = Moonraker HTTP(S), 1 = Bambu LAN FTPS + MQTT
+    protocol: u8, // 0 = Moonraker HTTP(S), 1 = Bambu LAN FTPS + MQTT, 2 = PrusaLink HTTP(S)
     host: String,
     port: String,
     use_tls: bool,
     api_key: String,
+    storage: String,
     serial: String,
     access_code: String,
     filename: String,
@@ -106,6 +107,19 @@ impl LanDeliveryForm {
                 self.serial = route.expected_identity.clone();
                 if self.filename.is_empty() || !self.filename.ends_with(".gcode.3mf") {
                     self.filename = "spiling-plate.gcode.3mf".into();
+                }
+            }
+            ConnectionFamily::PrusaLink => {
+                let (host, port, use_tls) = parse_lan_endpoint(&route.endpoint, 80);
+                self.protocol = 2;
+                self.host = host;
+                self.port = port.to_string();
+                self.use_tls = use_tls;
+                if self.storage.is_empty() {
+                    self.storage = "usb".into();
+                }
+                if self.filename.is_empty() || self.filename.ends_with(".gcode.3mf") {
+                    self.filename = "spiling-plate.gcode".into();
                 }
             }
             _ => {}
@@ -549,7 +563,7 @@ impl Workbench {
     ) {
         use spiling_contracts::hardware::ConnectionFamily;
         use spiling_contracts::manufacturing::{
-            BambuLanTarget, MoonrakerTarget, SubmissionOutcome,
+            BambuLanTarget, MoonrakerTarget, PrusaLinkTarget, SubmissionOutcome,
         };
         use spiling_contracts::native::{PrinterDeliveryTarget, SendToPrinterCommand};
         let Some(hello) = self.state.hello.clone() else {
@@ -568,7 +582,9 @@ impl Workbench {
                     .filter(|r| {
                         matches!(
                             r.family,
-                            ConnectionFamily::Moonraker | ConnectionFamily::BambuDeveloperLan
+                            ConnectionFamily::Moonraker
+                                | ConnectionFamily::PrusaLink
+                                | ConnectionFamily::BambuDeveloperLan
                         )
                     })
                     .map(|r| {
@@ -581,6 +597,7 @@ impl Workbench {
                             .unwrap_or("Saved printer");
                         let proto = match r.family {
                             ConnectionFamily::Moonraker => "Moonraker",
+                            ConnectionFamily::PrusaLink => "PrusaLink",
                             ConnectionFamily::BambuDeveloperLan => "Bambu LAN",
                             _ => "LAN",
                         };
@@ -667,25 +684,28 @@ impl Workbench {
                     f.host = "192.168.1.100".into();
                 }
                 if f.port.is_empty() {
-                    f.port = if f.protocol == 0 {
-                        if f.use_tls { "443".into() } else { "7125".into() }
-                    } else {
-                        "990".into()
+                    f.port = match f.protocol {
+                        0 => if f.use_tls { "443" } else { "7125" }.into(),
+                        2 => if f.use_tls { "443" } else { "80" }.into(),
+                        _ => "990".into(),
                     };
                 }
+                if f.storage.is_empty() {
+                    f.storage = "usb".into();
+                }
                 if f.filename.is_empty() {
-                    f.filename = if f.protocol == 0 {
-                        "spiling-plate.gcode".into()
-                    } else {
+                    f.filename = if f.protocol == 1 {
                         "spiling-plate.gcode.3mf".into()
+                    } else {
+                        "spiling-plate.gcode".into()
                     };
                 }
                 let prev_proto = f.protocol;
                 egui::ComboBox::from_id_salt("lan-delivery-protocol")
-                    .selected_text(if f.protocol == 0 {
-                        "Klipper / Moonraker (HTTP/HTTPS)"
-                    } else {
-                        "Bambu Lab LAN (FTPS + MQTTS)"
+                    .selected_text(match f.protocol {
+                        0 => "Klipper / Moonraker (HTTP/HTTPS)",
+                        2 => "PrusaLink (HTTP/HTTPS)",
+                        _ => "Bambu Lab LAN (FTPS + MQTTS)",
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
@@ -693,19 +713,20 @@ impl Workbench {
                             0,
                             "Klipper / Moonraker (HTTP/HTTPS)",
                         );
+                        ui.selectable_value(&mut f.protocol, 2, "PrusaLink (HTTP/HTTPS)");
                         ui.selectable_value(&mut f.protocol, 1, "Bambu Lab LAN (FTPS + MQTTS)");
                     });
                 if f.protocol != prev_proto {
                     f.selected_route_id = None;
-                    f.port = if f.protocol == 0 {
-                        if f.use_tls { "443".into() } else { "7125".into() }
-                    } else {
-                        "990".into()
+                    f.port = match f.protocol {
+                        0 => if f.use_tls { "443" } else { "7125" }.into(),
+                        2 => if f.use_tls { "443" } else { "80" }.into(),
+                        _ => "990".into(),
                     };
-                    f.filename = if f.protocol == 0 {
-                        "spiling-plate.gcode".into()
-                    } else {
+                    f.filename = if f.protocol == 1 {
                         "spiling-plate.gcode.3mf".into()
+                    } else {
+                        "spiling-plate.gcode".into()
                     };
                 }
                 ui.horizontal(|ui| {
@@ -713,18 +734,26 @@ impl Workbench {
                     ui.text_edit_singleline(&mut f.host);
                 });
                 ui.horizontal(|ui| {
-                    ui.label(if f.protocol == 0 { "Port" } else { "FTPS port" });
+                    ui.label(if f.protocol == 1 { "FTPS port" } else { "Port" });
                     ui.text_edit_singleline(&mut f.port);
                 });
-                if f.protocol == 0 {
+                if f.protocol == 0 || f.protocol == 2 {
                     let prev_tls = f.use_tls;
                     ui.checkbox(&mut f.use_tls, "Use HTTPS (TLS)");
                     if f.use_tls != prev_tls {
-                        if f.use_tls && f.port.trim() == "7125" {
+                        let http_default = if f.protocol == 0 { "7125" } else { "80" };
+                        if f.use_tls && f.port.trim() == http_default {
                             f.port = "443".into();
                         } else if !f.use_tls && f.port.trim() == "443" {
-                            f.port = "7125".into();
+                            f.port = http_default.into();
                         }
+                    }
+                    if f.protocol == 2 {
+                        ui.horizontal(|ui| {
+                            ui.label("Storage");
+                            ui.radio_value(&mut f.storage, "usb".to_owned(), "USB (Buddy)");
+                            ui.radio_value(&mut f.storage, "local".to_owned(), "Local (RPi)");
+                        });
                     }
                     ui.horizontal(|ui| {
                         ui.label("API key");
@@ -733,6 +762,8 @@ impl Workbench {
                                 .password(true)
                                 .hint_text(if selected_has_credential {
                                     "Using saved My Hardware key (leave blank)"
+                                } else if f.protocol == 2 {
+                                    "Required PrusaLink X-Api-Key"
                                 } else {
                                     "Optional (X-Api-Key)"
                                 }),
@@ -773,20 +804,35 @@ impl Workbench {
                                 Some("Port must be a valid integer (1..=65535)".into());
                         }
                         Ok(port) => {
-                            let target = if f.protocol == 0 {
-                                let api_key = (!f.api_key.trim().is_empty())
-                                    .then(|| f.api_key.clone());
-                                PrinterDeliveryTarget::Moonraker {
-                                    target: MoonrakerTarget {
+                            let target = match f.protocol {
+                                0 => {
+                                    let api_key = (!f.api_key.trim().is_empty())
+                                        .then(|| f.api_key.clone());
+                                    PrinterDeliveryTarget::Moonraker {
+                                        target: MoonrakerTarget {
+                                            host: f.host.trim().to_owned(),
+                                            port,
+                                            start_print: f.start_print,
+                                            use_tls: f.use_tls,
+                                        },
+                                        api_key,
+                                    }
+                                }
+                                2 => PrinterDeliveryTarget::PrusaLink {
+                                    target: PrusaLinkTarget {
                                         host: f.host.trim().to_owned(),
                                         port,
+                                        storage: if f.storage == "local" {
+                                            "local".into()
+                                        } else {
+                                            "usb".into()
+                                        },
                                         start_print: f.start_print,
                                         use_tls: f.use_tls,
                                     },
-                                    api_key,
-                                }
-                            } else {
-                                PrinterDeliveryTarget::BambuLan {
+                                    api_key: f.api_key.clone(),
+                                },
+                                _ => PrinterDeliveryTarget::BambuLan {
                                     target: BambuLanTarget {
                                         host: f.host.trim().to_owned(),
                                         serial: f.serial.trim().to_owned(),
@@ -800,7 +846,7 @@ impl Workbench {
                                         tls_cert_sha256: None,
                                     },
                                     access_code: f.access_code.clone(),
-                                }
+                                },
                             };
                             let route_id = selected_has_credential
                                 .then(|| f.selected_route_id.clone())

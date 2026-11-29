@@ -639,8 +639,9 @@ impl TryFrom<HardwareCatalog> for rpc::HardwareCatalog {
                 .map(TryInto::try_into)
                 .collect::<Result<_, _>>()?,
         };
-        if prost::Message::encoded_len(&wire) > crate::MAX_CONTROL_BYTES as usize {
-            return Err("hardware catalog exceeds one control frame".into());
+        if prost::Message::encoded_len(&wire) > crate::hardware::MAX_HARDWARE_CATALOG_BYTES as usize
+        {
+            return Err("hardware catalog exceeds catalog frame budget".into());
         }
         Ok(wire)
     }

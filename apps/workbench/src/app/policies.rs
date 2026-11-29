@@ -37,6 +37,27 @@ pub(super) fn fields(ui: &mut egui::Ui, intent: &mut ManufacturingIntent) {
         ui.add_enabled_ui(intent.material_profile.is_none(), |ui| { ui::number(ui,"Filament diameter (mm)",&mut intent.recipe.filament_diameter_mm,0.01); });
         ui::number(ui,"Minimum wall width (mm)",&mut intent.printer.deposition_limits.min_bead_width_mm,0.01);
         ui::number(ui,"Maximum wall width (mm)",&mut intent.printer.deposition_limits.max_bead_width_mm,0.01);
+        ui.horizontal(|ui| {
+            ui.label("Wall order");
+            let order_label = |o: WallOrderPolicy| match o {
+                WallOrderPolicy::Auto => "Auto",
+                WallOrderPolicy::InnerFirst => "Inner first",
+                WallOrderPolicy::OuterFirst => "Outer first",
+                WallOrderPolicy::InnerOuterInner => "Inner / Outer / Inner",
+            };
+            egui::ComboBox::from_id_salt("wall-order-policy")
+                .selected_text(order_label(intent.recipe.wall_order))
+                .show_ui(ui, |ui| {
+                    for variant in [
+                        WallOrderPolicy::Auto,
+                        WallOrderPolicy::InnerFirst,
+                        WallOrderPolicy::OuterFirst,
+                        WallOrderPolicy::InnerOuterInner,
+                    ] {
+                        ui.selectable_value(&mut intent.recipe.wall_order, variant, order_label(variant));
+                    }
+                });
+        });
         ui.weak("Declared software limits; native admission and actual-program verification remain mandatory.");
     });
     let infill_label = match intent.recipe.sparse_infill {
@@ -207,6 +228,141 @@ pub(super) fn fields(ui: &mut egui::Ui, intent: &mut ManufacturingIntent) {
                     });
             }
         });
+    let top_summary = if intent.recipe.top_surface.ironing.is_some() {
+        "Ironing on"
+    } else if intent.recipe.top_surface.monotonic {
+        "Monotonic"
+    } else {
+        "Standard"
+    };
+    egui::CollapsingHeader::new(format!("Top surface & sheen · {top_summary}"))
+        .id_salt("top-surface-policy")
+        .show(ui, |ui| {
+            let ts = &mut intent.recipe.top_surface;
+            ui.checkbox(&mut ts.monotonic, "Monotonic top skin order")
+                .on_hover_text(
+                    "Orders top skin rows monotonically so sheen stays uniform around holes.",
+                );
+            ui.checkbox(&mut ts.one_wall_top, "One wall on exposed top layers")
+                .on_hover_text("Reduces terminal top layers to a single perimeter wall.");
+            ui.checkbox(&mut ts.uniform_outer_sheen, "Uniform outer sheen")
+                .on_hover_text(
+                    "Caps outer-wall speed to keep surface gloss consistent across stepped layers.",
+                );
+            let mut ironing_on = ts.ironing.is_some();
+            if ui
+                .checkbox(&mut ironing_on, "Nozzle ironing (45° micro-flow pass)")
+                .changed()
+            {
+                ts.ironing = ironing_on.then(IroningPolicy::default);
+            }
+            if let Some(ironing) = &mut ts.ironing {
+                ui::number(
+                    ui,
+                    "Ironing flow fraction",
+                    &mut ironing.flow_fraction,
+                    0.01,
+                );
+                ui::number(ui, "Ironing speed (mm/s)", &mut ironing.speed_mm_s, 1.0);
+                ui::number(ui, "Ironing spacing (mm)", &mut ironing.spacing_mm, 0.01);
+            }
+        });
+    let adhesion_summary = match (&intent.recipe.brim, &intent.recipe.skirt) {
+        (Some(b), _) => match b.placement {
+            BrimPlacement::AutoCorners => "Mouse ears",
+            BrimPlacement::NarrowTall => "Auto brim",
+            BrimPlacement::Always => "Full brim",
+        },
+        (None, Some(_)) => "Skirt",
+        (None, None) => "None",
+    };
+    egui::CollapsingHeader::new(format!("Bed adhesion · {adhesion_summary}"))
+        .id_salt("bed-adhesion-policy")
+        .show(ui, |ui| {
+            let mut brim_on = intent.recipe.brim.is_some();
+            if ui.checkbox(&mut brim_on, "Brim / mouse ears").changed() {
+                intent.recipe.brim = brim_on.then_some(BrimPolicy {
+                    width_mm: 5.0,
+                    separation_mm: 0.1,
+                    placement: BrimPlacement::AutoCorners,
+                });
+            }
+            if let Some(brim) = &mut intent.recipe.brim {
+                let placement_label = |p: BrimPlacement| match p {
+                    BrimPlacement::AutoCorners => "Mouse ears (sharp corners)",
+                    BrimPlacement::NarrowTall => "Auto (narrow/tall parts)",
+                    BrimPlacement::Always => "Full brim (always)",
+                };
+                egui::ComboBox::from_id_salt("brim-placement")
+                    .selected_text(placement_label(brim.placement))
+                    .show_ui(ui, |ui| {
+                        for variant in [
+                            BrimPlacement::AutoCorners,
+                            BrimPlacement::NarrowTall,
+                            BrimPlacement::Always,
+                        ] {
+                            ui.selectable_value(
+                                &mut brim.placement,
+                                variant,
+                                placement_label(variant),
+                            );
+                        }
+                    });
+                ui::number(ui, "Brim width (mm)", &mut brim.width_mm, 0.5);
+                ui::number(ui, "Brim separation (mm)", &mut brim.separation_mm, 0.02);
+            }
+            let mut skirt_on = intent.recipe.skirt.is_some();
+            if ui.checkbox(&mut skirt_on, "Skirt").changed() {
+                intent.recipe.skirt = skirt_on.then_some(SkirtPolicy {
+                    loops: 2,
+                    distance_mm: 3.0,
+                    minimum_length_mm: 20.0,
+                });
+            }
+            if let Some(skirt) = &mut intent.recipe.skirt {
+                ui::number(ui, "Skirt loops", &mut skirt.loops, 1.0);
+                ui::number(ui, "Skirt distance (mm)", &mut skirt.distance_mm, 0.5);
+                ui::number(
+                    ui,
+                    "Skirt min length (mm)",
+                    &mut skirt.minimum_length_mm,
+                    1.0,
+                );
+            }
+        });
+    let comp = &intent.recipe.compensation;
+    let comp_active = comp.elephant_foot_mm > 0.0
+        || comp.hole_compensation_mm.abs() > 0.0
+        || (comp.xy_scale_factor - 1.0).abs() > 1e-6
+        || (comp.z_scale_factor - 1.0).abs() > 1e-6;
+    egui::CollapsingHeader::new(format!(
+        "Dimensional compensation · {}",
+        if comp_active { "Active" } else { "Default" }
+    ))
+    .id_salt("dimensional-compensation")
+    .show(ui, |ui| {
+        let c = &mut intent.recipe.compensation;
+        ui::number(
+            ui,
+            "Elephant's foot inset (mm)",
+            &mut c.elephant_foot_mm,
+            0.01,
+        );
+        ui::number(
+            ui,
+            "Hole radial compensation (mm)",
+            &mut c.hole_compensation_mm,
+            0.01,
+        );
+        ui::number(
+            ui,
+            "Max compensated hole Ø (mm)",
+            &mut c.small_hole_max_diameter_mm,
+            0.5,
+        );
+        ui::number(ui, "XY shrinkage scale", &mut c.xy_scale_factor, 0.0005);
+        ui::number(ui, "Z shrinkage scale", &mut c.z_scale_factor, 0.0005);
+    });
 }
 
 pub(super) fn seam_fields(ui: &mut egui::Ui, intent: &mut ManufacturingIntent) {
@@ -217,6 +373,33 @@ pub(super) fn seam_fields(ui: &mut egui::Ui, intent: &mut ManufacturingIntent) {
     .id_salt("seam-policy")
     .show(ui, |ui| {
         ui::seam_policy_fields(ui, &mut intent.recipe.seam_policy);
+        ui.separator();
+        let mut scarf_on = matches!(
+            intent.recipe.scarf_seam,
+            ScarfSeamPolicy::SmoothContours { .. }
+        );
+        if ui
+            .checkbox(&mut scarf_on, "Scarf seam on smooth contours")
+            .on_hover_text("Gradual Z-ramp and complementary flow over closed smooth outer walls.")
+            .changed()
+        {
+            intent.recipe.scarf_seam = if scarf_on {
+                ScarfSeamPolicy::SmoothContours {
+                    length_mm: 10.0,
+                    start_height_fraction: 0.10,
+                }
+            } else {
+                ScarfSeamPolicy::Disabled
+            };
+        }
+        if let ScarfSeamPolicy::SmoothContours {
+            length_mm,
+            start_height_fraction,
+        } = &mut intent.recipe.scarf_seam
+        {
+            ui::number(ui, "Scarf length (mm)", length_mm, 0.5);
+            ui::number(ui, "Start height fraction", start_height_fraction, 0.02);
+        }
     });
 }
 
@@ -241,9 +424,16 @@ pub(super) fn process_fields(ui: &mut egui::Ui, p: &mut ProcessPolicy) {
             ("First-layer fan PWM", &mut p.fan_first_layers),
             ("Later-layer fan PWM", &mut p.fan_after_first_layers),
             ("Bridge fan PWM", &mut p.bridge_fan_pwm),
+            ("Short-layer fan PWM", &mut p.fan_short_layer_pwm),
         ] {
             ui::number(ui, label, value, 1.0);
         }
+        ui::number(ui, "Fan ramp layers", &mut p.fan_ramp_layers, 1.0);
+        ui::number(ui, "Minimum layer time (s)", &mut p.minimum_layer_time_s, 0.5);
+        ui::number(ui, "Minimum print speed (mm/s)", &mut p.minimum_print_speed_mm_s, 1.0);
+        ui::number(ui, "Short-layer fan time (s)", &mut p.fan_short_layer_time_s, 0.5);
+        ui.checkbox(&mut p.avoid_crossing_walls, "Avoid crossing outer walls")
+            .on_hover_text("Routes same-layer travels through interior corridors when a direct move would cross an exposed outer wall.");
     });
     egui::CollapsingHeader::new(format!(
         "Retraction · {}",

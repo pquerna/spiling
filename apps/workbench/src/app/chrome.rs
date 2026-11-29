@@ -209,24 +209,68 @@ impl Workbench {
                         Action::Open,
                         Action::OpenReadOnly,
                         Action::Recover,
-                        Action::Save,
-                        Action::SaveAs,
-                        Action::Import,
                     ] {
+                        self.button(ui, action);
+                    }
+                    if !self.prefs.recent_projects.is_empty() {
+                        let can_open = self.disabled(Action::Open).is_none();
+                        ui.menu_button("Recent projects", |ui| {
+                            let recents = self.prefs.recent_projects.clone();
+                            let mut clear_recents = false;
+                            for path in recents {
+                                let label = path
+                                    .to_os_string()
+                                    .ok()
+                                    .map(std::path::PathBuf::from)
+                                    .map(|p| {
+                                        let name = p
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| p.to_string_lossy().into_owned());
+                                        (name, p.to_string_lossy().into_owned())
+                                    })
+                                    .unwrap_or_else(|| ("Project.spil".into(), String::new()));
+                                let resp = ui
+                                    .add_enabled(can_open, egui::Button::new(&label.0))
+                                    .on_hover_text(&label.1);
+                                if resp.clicked() {
+                                    self.queued_open = Some(crate::launch::Open::Project {
+                                        path,
+                                        read_only: false,
+                                    });
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Clear recent").clicked() {
+                                clear_recents = true;
+                                ui.close();
+                            }
+                            if clear_recents {
+                                self.prefs.recent_projects.clear();
+                            }
+                        });
+                    }
+                    for action in [Action::Save, Action::SaveAs, Action::Import] {
                         self.button(ui, action);
                     }
                     ui.menu_button("Model import options", |ui| {
                         egui::ComboBox::from_id_salt("import_stl_units")
                             .selected_text(match self.import_options.stl_unit {
                                 None | Some(SourceUnit::Millimetre) => "STL · mm",
+                                Some(SourceUnit::Centimetre) => "STL · cm",
+                                Some(SourceUnit::Micrometre) => "STL · µm",
                                 Some(SourceUnit::Inch) => "STL · inch",
+                                Some(SourceUnit::Foot) => "STL · ft",
                                 Some(SourceUnit::Metre) => "STL · m",
-                                _ => "STL units",
                             })
                             .show_ui(ui, |ui| {
                                 for (unit, label) in [
                                     (None, "Millimetres (default)"),
+                                    (Some(SourceUnit::Centimetre), "Centimetres"),
+                                    (Some(SourceUnit::Micrometre), "Micrometres"),
                                     (Some(SourceUnit::Inch), "Inches"),
+                                    (Some(SourceUnit::Foot), "Feet"),
                                     (Some(SourceUnit::Metre), "Metres"),
                                 ] {
                                     ui.selectable_value(
@@ -300,21 +344,26 @@ impl Workbench {
                         ui.close();
                     }
                     self.button(ui, Action::License);
-                    self.button(ui, Action::Gallery);
-                    ui.menu_button("Diagnostics", |ui| {
+                    ui.menu_button("Engine", |ui| {
                         for action in [Action::Restart, Action::Cancel, Action::Resume] {
                             self.button(ui, action);
                         }
-                        if ui
-                            .add_enabled(
-                                self.state.phase == Phase::Running && !self.state.busy,
-                                egui::Button::new("Run unitless triangle diagnostic"),
-                            )
-                            .clicked()
-                        {
-                            self.queued_host = Some(Command::Diagnostic);
-                        }
                     });
+                    if cfg!(debug_assertions) {
+                        ui.separator();
+                        ui.menu_button("Developer", |ui| {
+                            self.button(ui, Action::Gallery);
+                            if ui
+                                .add_enabled(
+                                    self.state.phase == Phase::Running && !self.state.busy,
+                                    egui::Button::new("Run unitless triangle diagnostic"),
+                                )
+                                .clicked()
+                            {
+                                self.queued_host = Some(Command::Diagnostic);
+                            }
+                        });
+                    }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui

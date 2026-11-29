@@ -40,6 +40,8 @@ struct Preferences {
     /// The last one-step print settings choice, a preselection only.
     #[serde(default)]
     new_job: Option<print_settings::Remembered>,
+    #[serde(default)]
+    recent_projects: Vec<NativePath>,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -52,6 +54,7 @@ impl Default for Preferences {
             analysis_pins: Vec::new(),
             dismissed_policy_contexts: Vec::new(),
             new_job: None,
+            recent_projects: Vec::new(),
         }
     }
 }
@@ -103,6 +106,7 @@ pub struct Workbench {
     queued_geometry: Option<GeometryCommand>,
     queued_host: Option<Command>,
     queued_picker: Option<Picker>,
+    queued_open: Option<crate::launch::Open>,
     queued_reload: Option<DefinitionId>,
     import_options: ModelImportOptions,
     queued_manufacturing: Option<spiling_contracts::manufacturing::ManufacturingCommand>,
@@ -197,6 +201,7 @@ impl Workbench {
             queued_geometry: None,
             queued_host: None,
             queued_picker: None,
+            queued_open: None,
             queued_reload: None,
             import_options: ModelImportOptions::default(),
             queued_manufacturing: None,
@@ -851,6 +856,56 @@ impl eframe::App for Workbench {
                 Err(error) => self.local_problem = Some(error),
             }
         }
+        if let Some(path) = self.state.project_path.as_ref()
+            && self.prefs.recent_projects.first() != Some(path)
+        {
+            self.prefs
+                .recent_projects
+                .retain(|existing| existing != path);
+            self.prefs.recent_projects.insert(0, path.clone());
+            self.prefs.recent_projects.truncate(10);
+        }
+        let dropped_path =
+            ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
+        if let Some(path) = dropped_path
+            && self.state.phase == Phase::Running
+            && !self.state.busy
+            && !self.state.picker_open
+            && self.state.confirmation.is_none()
+        {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase());
+            match NativePath::from_os_str(path.as_os_str()) {
+                Ok(native) => match ext.as_deref() {
+                    Some("spil") => {
+                        self.queued_open = Some(crate::launch::Open::Project {
+                            path: native,
+                            read_only: false,
+                        });
+                    }
+                    Some("step" | "stp" | "stl" | "3mf") => {
+                        self.queued_open = Some(crate::launch::Open::Import { path: native });
+                    }
+                    _ => {
+                        self.local_problem = Some(
+                            "Drop a STEP (.step/.stp), STL (.stl), 3MF (.3mf), or Spiling project (.spil) file"
+                                .into(),
+                        );
+                    }
+                },
+                Err(error) => self.local_problem = Some(error.to_string()),
+            }
+        }
+        if let Some(open) = self.queued_open.take()
+            && let Some(host) = &self.host
+        {
+            match host.open_from_launch(open) {
+                Ok(()) => self.awaiting_serial = Some(self.state.serial),
+                Err(error) => self.local_problem = Some(error),
+            }
+        }
         if let Some(definition_id) = self.queued_reload.take()
             && let Some(host) = &mut self.host
         {
@@ -1467,6 +1522,7 @@ impl eframe::App for Workbench {
             || self.queued_geometry.is_some()
             || self.queued_host.is_some()
             || self.queued_picker.is_some()
+            || self.queued_open.is_some()
             || self.queued_manufacturing.is_some()
             || self.queued_send.is_some()
             || self.queued_reload.is_some()

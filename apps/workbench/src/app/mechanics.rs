@@ -610,10 +610,15 @@ impl Workbench {
                                 AnalysisMode::Basic,
                                 "Basic",
                             );
-                            ui.selectable_value(
-                                &mut draft.value.mode,
-                                AnalysisMode::Enhanced,
-                                "Enhanced",
+                            ui.add_enabled(
+                                false,
+                                egui::Button::selectable(
+                                    draft.value.mode == AnalysisMode::Enhanced,
+                                    "Enhanced (unavailable)",
+                                ),
+                            )
+                            .on_disabled_hover_text(
+                                "Enhanced multi-feature FEA is not yet implemented; use Basic.",
                             );
                         });
                         ui.weak(format!(

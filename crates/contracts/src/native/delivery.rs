@@ -18,15 +18,24 @@ pub enum PrinterDeliveryTarget {
         target: BambuLanTarget,
         access_code: String,
     },
+    PrusaLink {
+        target: PrusaLinkTarget,
+        api_key: String,
+    },
+}
+
+fn validate_api_key(label: &str, key: &str) -> Result<(), String> {
+    if key.trim().is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
+        return Err(format!(
+            "{label} API key must be 1..=256 non-control characters"
+        ));
+    }
+    Ok(())
 }
 
 fn validate_moonraker_api_key(api_key: &Option<String>) -> Result<(), String> {
-    if let Some(key) = api_key
-        && (key.trim().is_empty() || key.len() > 256 || key.chars().any(char::is_control))
-    {
-        return Err(
-            "Moonraker API key must be 1..=256 non-control characters when provided".into(),
-        );
+    if let Some(key) = api_key {
+        validate_api_key("Moonraker", key)?;
     }
     Ok(())
 }
@@ -84,6 +93,26 @@ impl TryFrom<rpc::SendToPrinterRequest> for SendToPrinterCommand {
                 PrinterDeliveryTarget::BambuLan {
                     target,
                     access_code: b.access_code,
+                }
+            }
+            rpc::send_to_printer_request::Target::PrusaLink(p) => {
+                let port = u16::try_from(p.port).map_err(|_| "PrusaLink port out of u16 range")?;
+                validate_api_key("PrusaLink", &p.api_key)?;
+                let target = PrusaLinkTarget {
+                    host: p.host,
+                    port,
+                    storage: if p.storage.is_empty() {
+                        "usb".into()
+                    } else {
+                        p.storage
+                    },
+                    start_print: p.start_print,
+                    use_tls: p.use_tls,
+                };
+                target.validate().map_err(|e| e.to_string())?;
+                PrinterDeliveryTarget::PrusaLink {
+                    target,
+                    api_key: p.api_key,
                 }
             }
         };
@@ -144,6 +173,18 @@ impl TryFrom<SendToPrinterCommand> for rpc::SendToPrinterRequest {
                     tls_cert_sha256: b.tls_cert_sha256,
                 })
             }
+            PrinterDeliveryTarget::PrusaLink { target: p, api_key } => {
+                p.validate().map_err(|e| e.to_string())?;
+                validate_api_key("PrusaLink", &api_key)?;
+                rpc::send_to_printer_request::Target::PrusaLink(rpc::PrusaLinkDeliveryTarget {
+                    host: p.host,
+                    port: u32::from(p.port),
+                    storage: p.storage,
+                    start_print: p.start_print,
+                    use_tls: p.use_tls,
+                    api_key,
+                })
+            }
         };
         Ok(Self {
             parent: format!("sessions/{}", value.session_id.as_str()),
@@ -169,6 +210,7 @@ impl TryFrom<rpc::SubmissionReceipt> for SubmissionReceipt {
             rpc::LanDeliveryProtocol::KlipperMoonrakerHttp => {
                 LanDeliveryProtocol::KlipperMoonrakerHttp
             }
+            rpc::LanDeliveryProtocol::PrusaLinkHttp => LanDeliveryProtocol::PrusaLinkHttp,
         };
         let outcome = match rpc::SubmissionOutcome::try_from(value.outcome)
             .map_err(|_| "unknown submission outcome")?
@@ -209,6 +251,9 @@ impl TryFrom<SubmissionReceipt> for rpc::SubmissionReceipt {
                 }
                 LanDeliveryProtocol::KlipperMoonrakerHttp => {
                     rpc::LanDeliveryProtocol::KlipperMoonrakerHttp as i32
+                }
+                LanDeliveryProtocol::PrusaLinkHttp => {
+                    rpc::LanDeliveryProtocol::PrusaLinkHttp as i32
                 }
             },
             outcome: match value.outcome {

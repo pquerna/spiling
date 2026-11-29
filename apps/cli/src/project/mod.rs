@@ -384,6 +384,7 @@ pub fn parse(
     let mut send_filename: Option<String> = None;
     let mut bambu_access_code: Option<String> = None;
     let mut moonraker_api_key: Option<String> = None;
+    let mut prusalink_storage = String::from("usb");
     let mut bambu_ftps_port: u16 = 990;
     let mut bambu_mqtt_port: u16 = 8883;
     let mut layout_style = LayoutStyle::Balanced;
@@ -1115,6 +1116,46 @@ pub fn parse(
                     filename,
                 });
             }
+            Some("--prusalink-storage") => {
+                let s = text(&mut args, "--prusalink-storage usb|local")?;
+                if !matches!(s.as_str(), "usb" | "local") {
+                    return Err("--prusalink-storage must be \"usb\" or \"local\"".into());
+                }
+                prusalink_storage = s;
+            }
+            Some("--send-prusalink") => {
+                let raw = text(&mut args, "--send-prusalink <[http(s)://]host[:port]>")?;
+                let (use_tls, rest, default_port) = if let Some(r) = raw.strip_prefix("https://") {
+                    (true, r.trim_end_matches('/'), 443u16)
+                } else if let Some(r) = raw.strip_prefix("http://") {
+                    (false, r.trim_end_matches('/'), 80u16)
+                } else {
+                    (false, raw.trim_end_matches('/'), 80u16)
+                };
+                let (host, port) = if let Some((h, p)) = rest.rsplit_once(':') {
+                    (h.to_owned(), p.parse::<u16>()?)
+                } else {
+                    (rest.to_owned(), default_port)
+                };
+                let target = PrusaLinkTarget {
+                    host,
+                    port,
+                    storage: prusalink_storage.clone(),
+                    start_print: send_start_print,
+                    use_tls,
+                };
+                target.validate()?;
+                let filename = send_filename
+                    .clone()
+                    .unwrap_or_else(|| "spiling-plate.gcode".to_owned());
+                operations.push(Operation::SendToPrinter {
+                    target: spiling_contracts::native::PrinterDeliveryTarget::PrusaLink {
+                        target,
+                        api_key: String::new(),
+                    },
+                    filename,
+                });
+            }
             Some("--send-bambu-lan") => {
                 let spec = text(&mut args, "--send-bambu-lan <host:serial>")?;
                 let (host, serial) = spec
@@ -1170,9 +1211,12 @@ pub fn parse(
             Some("--import-units") => {
                 import_options.stl_unit = Some(match text(&mut args, "--import-units")?.as_str() {
                     "mm" => SourceUnit::Millimetre,
+                    "cm" => SourceUnit::Centimetre,
+                    "um" | "µm" => SourceUnit::Micrometre,
                     "m" => SourceUnit::Metre,
-                    "inch" => SourceUnit::Inch,
-                    _ => return Err("--import-units expects mm, m or inch".into()),
+                    "inch" | "in" => SourceUnit::Inch,
+                    "ft" | "foot" => SourceUnit::Foot,
+                    _ => return Err("--import-units expects mm, cm, um, m, inch or ft".into()),
                 })
             }
             Some("--source-plate") => {
@@ -1294,6 +1338,20 @@ pub fn parse(
                             "--send-bambu-lan requires --access-code <code|env:VAR> or SPILING_BAMBU_ACCESS_CODE",
                         )?;
                     *access_code = code;
+                }
+                spiling_contracts::native::PrinterDeliveryTarget::PrusaLink {
+                    target: p,
+                    api_key,
+                } => {
+                    p.storage = prusalink_storage.clone();
+                    p.start_print = send_start_print;
+                    let key = moonraker_api_key
+                        .clone()
+                        .or_else(|| env::var("SPILING_PRUSALINK_API_KEY").ok())
+                        .ok_or(
+                            "--send-prusalink requires --api-key <key|env:VAR> or SPILING_PRUSALINK_API_KEY",
+                        )?;
+                    *api_key = key;
                 }
             }
         }
@@ -5073,6 +5131,39 @@ mod tests {
                 && target.ftps_port == 9990
                 && target.mqtt_port == 8884
                 && access_code == "12345678"
+        )));
+
+        // PrusaLink LAN delivery with HTTPS, API key, and storage root.
+        let prusa = parse_args(&[
+            "open",
+            "part.spil",
+            "--api-key",
+            "prusa-key-99",
+            "--prusalink-storage",
+            "usb",
+            "--start-print",
+            "--send-prusalink",
+            "https://mk4s.local",
+        ])
+        .unwrap()
+        .unwrap();
+        let Command::Project { workflow, .. } = prusa.command else {
+            panic!("project expected");
+        };
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::SendToPrinter {
+                target: spiling_contracts::native::PrinterDeliveryTarget::PrusaLink {
+                    target,
+                    api_key,
+                },
+                ..
+            } if target.host == "mk4s.local"
+                && target.port == 443
+                && target.storage == "usb"
+                && target.use_tls
+                && target.start_print
+                && api_key == "prusa-key-99"
         )));
 
         // Reject malformed goals, load axes, face rules, missing Bambu serial, and non-LAN public IPs.

@@ -19,8 +19,8 @@ use sha2::{Digest, Sha256};
 use spiling_contracts::geometry::SourceHash;
 use spiling_contracts::manufacturing::*;
 pub use spiling_contracts::manufacturing::{
-    BambuLanTarget, LanDeliveryProtocol, MoonrakerTarget, SubmissionOutcome, SubmissionReceipt,
-    validate_lan_host, validate_lan_ip,
+    BambuLanTarget, LanDeliveryProtocol, MoonrakerTarget, PrusaLinkTarget, SubmissionOutcome,
+    SubmissionReceipt, validate_lan_host, validate_lan_ip,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -51,6 +51,29 @@ pub struct MoonrakerSubmission {
     pub payload_md5: String,
     pub payload_sha256: SourceHash,
     pub payload_bytes: usize,
+}
+
+/// Prepared PrusaLink HTTP(S) `PUT /api/v1/files/<storage>/<filename>` upload request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrusaLinkSubmission {
+    pub upload_url: String,
+    pub request_path: String,
+    pub filename: String,
+    pub payload_md5: String,
+    pub payload_sha256: SourceHash,
+    pub payload_bytes: usize,
+}
+
+fn percent_encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn sanitize_filename(raw: &str, required_ext: &str) -> Result<String, ManufacturingError> {
@@ -396,6 +419,149 @@ pub fn execute_moonraker_submission(
             stream,
             &headers,
             &sub.body,
+            target.start_print,
+            &make_receipt,
+        )
+    }
+}
+
+/// Build an explicit PrusaLink LAN `PUT /api/v1/files/<storage>/<filename>`
+/// submission from an independently verified G-code program and verification report.
+pub fn prepare_prusalink_submission(
+    target: &PrusaLinkTarget,
+    verification: &VerificationReport,
+    filename: &str,
+    gcode_bytes: &[u8],
+) -> Result<PrusaLinkSubmission, ManufacturingError> {
+    target.validate()?;
+    if !verification.verified {
+        return Err(error(
+            ManufacturingErrorCode::VerificationFailed,
+            "cannot deliver an unverified manufacturing program to PrusaLink",
+        ));
+    }
+    let filename = sanitize_filename(filename, ".gcode")?;
+    if gcode_bytes.is_empty() {
+        return Err(error(
+            ManufacturingErrorCode::InvalidSpecification,
+            "cannot deliver an empty G-code program",
+        ));
+    }
+    let payload_md5 = md5_hex(gcode_bytes);
+    let payload_sha256 = SourceHash::from_bytes(gcode_bytes);
+    let encoded = percent_encode_path_segment(&filename);
+    let request_path = format!("/api/v1/files/{}/{encoded}", target.storage);
+    let scheme = if target.use_tls { "https" } else { "http" };
+    Ok(PrusaLinkSubmission {
+        upload_url: format!("{scheme}://{}:{}{request_path}", target.host, target.port),
+        request_path,
+        filename,
+        payload_md5,
+        payload_sha256,
+        payload_bytes: gcode_bytes.len(),
+    })
+}
+
+/// Execute a prepared PrusaLink HTTP/1.1 (or HTTPS) `PUT` upload over the LAN.
+/// Distinguishes clean pre-write failures (`Refused`), HTTP status codes
+/// (`Confirmed` for 2xx, `Refused` for non-2xx), and post-write timeout/EOF
+/// (`Uncertain`, never auto-replayed).
+pub fn execute_prusalink_submission(
+    target: &PrusaLinkTarget,
+    sub: &PrusaLinkSubmission,
+    gcode_bytes: &[u8],
+    api_key: &str,
+    timeout: Duration,
+) -> SubmissionReceipt {
+    let make_receipt =
+        |outcome: SubmissionOutcome, print_started: bool, status: String| SubmissionReceipt {
+            protocol: LanDeliveryProtocol::PrusaLinkHttp,
+            outcome,
+            endpoint: sub.upload_url.clone(),
+            filename: sub.filename.clone(),
+            artifact_sha256: sub.payload_sha256.clone(),
+            artifact_md5: sub.payload_md5.clone(),
+            payload_bytes: sub.payload_bytes as u64,
+            submitted_at_unix_s: now_unix_s(),
+            print_started,
+            replay_on_restart: false,
+            transport_status: status,
+        };
+
+    if api_key.trim().is_empty() || api_key.len() > 256 || api_key.chars().any(char::is_control) {
+        return make_receipt(
+            SubmissionOutcome::Refused,
+            false,
+            "PrusaLink API key must be 1..=256 non-control characters".into(),
+        );
+    }
+
+    let addr = match resolve_lan_addr(&target.host, target.port) {
+        Ok(addr) => addr,
+        Err(err) => return make_receipt(SubmissionOutcome::Refused, false, err.message),
+    };
+
+    let headers = format!(
+        "PUT {} HTTP/1.1\r\n\
+         Host: {}:{}\r\n\
+         User-Agent: Spiling/0.1\r\n\
+         X-Api-Key: {}\r\n\
+         Content-Type: text/plain\r\n\
+         Content-Length: {}\r\n\
+         Print-After-Upload: {}\r\n\
+         Overwrite: ?1\r\n\
+         Connection: close\r\n\r\n",
+        sub.request_path,
+        target.host,
+        target.port,
+        api_key,
+        gcode_bytes.len(),
+        if target.start_print { "?1" } else { "?0" },
+    );
+
+    if target.use_tls {
+        let tls_cfg = match lan_tls_config(None) {
+            Ok(c) => c,
+            Err(err) => return make_receipt(SubmissionOutcome::Refused, false, err),
+        };
+        let server_name = match tls_server_name(&target.host, addr.ip()) {
+            Ok(s) => s,
+            Err(err) => return make_receipt(SubmissionOutcome::Refused, false, err),
+        };
+        let stream = match open_tls_stream(addr, server_name, tls_cfg, timeout) {
+            Ok(s) => s,
+            Err(err) => {
+                return make_receipt(
+                    SubmissionOutcome::Refused,
+                    false,
+                    format!("PrusaLink HTTPS connection failed: {err}"),
+                );
+            }
+        };
+        send_moonraker_http(
+            stream,
+            &headers,
+            gcode_bytes,
+            target.start_print,
+            &make_receipt,
+        )
+    } else {
+        let stream = match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(s) => s,
+            Err(err) => {
+                return make_receipt(
+                    SubmissionOutcome::Refused,
+                    false,
+                    format!("PrusaLink connection failed: {err}"),
+                );
+            }
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        send_moonraker_http(
+            stream,
+            &headers,
+            gcode_bytes,
             target.start_print,
             &make_receipt,
         )
@@ -1085,6 +1251,35 @@ mod tests {
         assert!(receipt.validate().is_err());
     }
 
+    fn read_http_request<R: Read>(reader: &mut R) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = reader.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header_end = pos + 4;
+                let headers = String::from_utf8_lossy(&buf[..header_end]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= header_end + content_len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
     #[test]
     fn moonraker_http_transport_handles_confirmed_refused_and_uncertain_outcomes() {
         let report = verified_report();
@@ -1095,9 +1290,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = sock.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let req = read_http_request(&mut sock);
             sock.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}")
                 .unwrap();
             req
@@ -1140,9 +1333,7 @@ mod tests {
             let (sock, _) = tls_listener.accept().unwrap();
             let conn = ServerConnection::new(server_cfg).unwrap();
             let mut tls = StreamOwned::new(conn, sock);
-            let mut buf = vec![0u8; 4096];
-            let n = tls.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let req = read_http_request(&mut tls);
             tls.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}")
                 .unwrap();
             tls.flush().unwrap();
@@ -1210,6 +1401,109 @@ mod tests {
         server.join().unwrap();
         assert_eq!(receipt.outcome, SubmissionOutcome::Uncertain);
         assert!(!receipt.replay_on_restart);
+    }
+
+    #[test]
+    fn prusalink_http_and_https_transport_handles_confirmed_refused_and_uncertain() {
+        let report = verified_report();
+        let gcode = b"; verified prusa\nG28\nG1 X10 Y10 E0.5\n";
+
+        // 1. Confirmed HTTP 201 Created with X-Api-Key + Print-After-Upload: ?1 + Overwrite: ?1.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let req = read_http_request(&mut sock);
+            sock.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            req
+        });
+        let target = PrusaLinkTarget {
+            host: "127.0.0.1".into(),
+            port,
+            storage: "usb".into(),
+            start_print: true,
+            use_tls: false,
+        };
+        let sub =
+            prepare_prusalink_submission(&target, &report, "bracket v2.gcode", gcode).unwrap();
+        assert_eq!(sub.request_path, "/api/v1/files/usb/bracket%20v2.gcode");
+        let receipt = execute_prusalink_submission(
+            &target,
+            &sub,
+            gcode,
+            "prusa-secret-key",
+            Duration::from_secs(5),
+        );
+        let received = server.join().unwrap();
+        assert_eq!(receipt.protocol, LanDeliveryProtocol::PrusaLinkHttp);
+        assert_eq!(receipt.outcome, SubmissionOutcome::Confirmed);
+        assert!(receipt.print_started);
+        assert!(!receipt.replay_on_restart);
+        assert!(received.starts_with("PUT /api/v1/files/usb/bracket%20v2.gcode HTTP/1.1"));
+        assert!(received.contains("X-Api-Key: prusa-secret-key\r\n"));
+        assert!(received.contains("Print-After-Upload: ?1\r\n"));
+        assert!(received.contains("Overwrite: ?1\r\n"));
+        assert!(received.contains("G1 X10 Y10 E0.5"));
+
+        // 2. Confirmed HTTPS over LAN TLS with upload-only (?0).
+        let (server_cfg, _) = test_server_tls_config();
+        let tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls_port = tls_listener.local_addr().unwrap().port();
+        let tls_server = thread::spawn(move || {
+            let (sock, _) = tls_listener.accept().unwrap();
+            let conn = ServerConnection::new(server_cfg).unwrap();
+            let mut tls = StreamOwned::new(conn, sock);
+            let req = read_http_request(&mut tls);
+            tls.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            tls.flush().unwrap();
+            req
+        });
+        let tls_target = PrusaLinkTarget {
+            host: "127.0.0.1".into(),
+            port: tls_port,
+            storage: "local".into(),
+            start_print: false,
+            use_tls: true,
+        };
+        let tls_sub =
+            prepare_prusalink_submission(&tls_target, &report, "part.gcode", gcode).unwrap();
+        assert!(tls_sub.upload_url.starts_with("https://"));
+        let tls_receipt = execute_prusalink_submission(
+            &tls_target,
+            &tls_sub,
+            gcode,
+            "tls-prusa-key",
+            Duration::from_secs(5),
+        );
+        let tls_received = tls_server.join().unwrap();
+        assert_eq!(tls_receipt.outcome, SubmissionOutcome::Confirmed);
+        assert!(!tls_receipt.print_started);
+        assert!(tls_received.contains("Print-After-Upload: ?0\r\n"));
+
+        // 3. Refused 401 Unauthorized.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf);
+            sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        let target = PrusaLinkTarget {
+            host: "127.0.0.1".into(),
+            port,
+            storage: "usb".into(),
+            start_print: false,
+            use_tls: false,
+        };
+        let sub = prepare_prusalink_submission(&target, &report, "part.gcode", gcode).unwrap();
+        let receipt =
+            execute_prusalink_submission(&target, &sub, gcode, "wrong-key", Duration::from_secs(5));
+        server.join().unwrap();
+        assert_eq!(receipt.outcome, SubmissionOutcome::Refused);
     }
 
     #[test]

@@ -238,11 +238,19 @@ fn shipped_setups_resolve_by_id_label_or_words_and_never_guess() {
         catalog.find_setup("klipper").unwrap().id,
         "generic.klipper-cartesian.04"
     );
+    assert_eq!(
+        catalog.find_setup("prusa core one 0.6").unwrap().id,
+        "prusa.core-one.06"
+    );
+    assert_eq!(
+        catalog.find_setup("voron 2.4 300 0.4").unwrap().id,
+        "voron.24-300.04"
+    );
     let ambiguous = catalog.find_setup("generic").unwrap_err();
     assert!(ambiguous.contains("ambiguous") && ambiguous.contains("klipper"));
     let a1 = catalog.find_setup("a1").unwrap_err();
     assert!(a1.contains("a1-mini"), "{a1}");
-    let missing = catalog.find_setup("voron").unwrap_err();
+    let missing = catalog.find_setup("nonexistent-printer").unwrap_err();
     assert!(missing.contains("prusa.mk4s.04"), "{missing}");
     assert!(catalog.find_setup("  ").is_err());
     for setup in &catalog.setups {

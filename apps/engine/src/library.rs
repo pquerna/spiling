@@ -152,7 +152,14 @@ impl rpc::libraries_server::Libraries for LibraryService {
         &self,
         _: Request<()>,
     ) -> Result<Response<rpc::HardwareCatalog>, Status> {
-        reply(spiling_contracts::hardware::builtin_catalog().map_err(Status::internal)?)
+        let catalog = spiling_contracts::hardware::builtin_catalog().map_err(Status::internal)?;
+        let value = rpc::HardwareCatalog::try_from(catalog).map_err(Status::internal)?;
+        if value.encoded_len() > spiling_contracts::hardware::MAX_HARDWARE_CATALOG_BYTES as usize {
+            return Err(Status::resource_exhausted(
+                "hardware catalog exceeds catalog budget",
+            ));
+        }
+        Ok(Response::new(value))
     }
     async fn get_hardware(&self, _: Request<()>) -> Result<Response<rpc::LibraryHardware>, Status> {
         let store = self.store()?;

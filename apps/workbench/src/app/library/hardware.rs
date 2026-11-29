@@ -604,7 +604,9 @@ impl Workbench {
                         ui.label("Use Export in Review to save the freshly verified program and reports locally.");
                     } else if matches!(
                         route.family,
-                        ConnectionFamily::Moonraker | ConnectionFamily::BambuDeveloperLan
+                        ConnectionFamily::Moonraker
+                            | ConnectionFamily::PrusaLink
+                            | ConnectionFamily::BambuDeveloperLan
                     ) {
                         ui.weak("Available in Review → Send to LAN printer. Saved credentials stay in the local credential store.");
                     } else {
@@ -669,12 +671,20 @@ impl Workbench {
             if family != ConnectionFamily::File {
                 if matches!(
                     family,
-                    ConnectionFamily::Moonraker | ConnectionFamily::BambuDeveloperLan
+                    ConnectionFamily::Moonraker
+                        | ConnectionFamily::PrusaLink
+                        | ConnectionFamily::BambuDeveloperLan
                 ) {
-                    ui.weak(if family == ConnectionFamily::Moonraker {
-                        "Endpoint example: 192.168.1.50:7125 or https://voron.local (add an API key below after saving if required)."
-                    } else {
-                        "Endpoint example: 192.168.1.60 or 192.168.1.60:990. Put the printer serial number in Expected device identity and save the LAN access code as the credential."
+                    ui.weak(match family {
+                        ConnectionFamily::Moonraker => {
+                            "Endpoint example: 192.168.1.50:7125 or https://voron.local (add an API key below after saving if required)."
+                        }
+                        ConnectionFamily::PrusaLink => {
+                            "Endpoint example: 192.168.1.70 or https://mk4s.local (save your PrusaLink API key as the credential below after saving)."
+                        }
+                        _ => {
+                            "Endpoint example: 192.168.1.60 or 192.168.1.60:990. Put the printer serial number in Expected device identity and save the LAN access code as the credential."
+                        }
                     });
                 } else {
                     ui.label("Save a future connection configuration. This build cannot communicate using this protocol.");
@@ -985,7 +995,7 @@ fn connection_label(family: ConnectionFamily) -> &'static str {
         ConnectionFamily::BambuDeveloperLan => "Bambu developer LAN",
         ConnectionFamily::Moonraker => "Klipper / Moonraker",
         ConnectionFamily::OctoPrint => "OctoPrint (not supported)",
-        ConnectionFamily::PrusaLink => "PrusaLink (not supported)",
+        ConnectionFamily::PrusaLink => "PrusaLink",
         ConnectionFamily::DevelopmentSimulator => "Development simulator (not production)",
     }
 }

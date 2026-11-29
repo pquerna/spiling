@@ -825,7 +825,7 @@ mod tests {
     #[test]
     fn a_created_intent_seeds_its_own_choice() {
         let catalog = builtin_catalog().unwrap();
-        let setup = catalog.find_setup("mk4s").unwrap();
+        let setup = catalog.find_setup("prusa.mk4s.04").unwrap();
         let hardware = std::sync::Arc::new(catalog.stock_capture(setup).unwrap());
         let intent = spiling_manufacturing_free_intent(hardware);
         let seeded = seed_from_intent(&intent, Some(&catalog), &[]);

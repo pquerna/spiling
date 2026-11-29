@@ -323,11 +323,143 @@ const ender = layer({
   ],
 });
 
+const coreOneUrl = "https://www.prusa3d.com/product/prusa-core-one/";
+const coreOne = layer({
+  id: "prusa.core-one",
+  parent: fff.id,
+  firmware: "prusa_buddy",
+  kinematics: "core_xy",
+  printer_model: "COREONE",
+  enclosed_chamber: true,
+  chamber_exhaust_fan: true,
+  limits: [
+    ...published(coreOneUrl, {
+      bed_x_mm: 250,
+      bed_y_mm: 220,
+      max_z_mm: 270,
+      nozzle_diameter_mm: 0.4,
+      filament_diameter_mm: 1.75,
+      max_nozzle_temperature_c: 290,
+      max_bed_temperature_c: 120,
+    }),
+    ...published(prusaBundle("[printer:Original Prusa CORE One 0.4 nozzle]"), {
+      max_print_feed_mm_s: 300,
+      max_travel_feed_mm_s: 400,
+      max_acceleration_mm_s2: 7000,
+    }),
+  ],
+});
+
+const voron24Url = "https://vorondesign.com/voron2.4";
+const voronTridentUrl = "https://vorondesign.com/voron_trident";
+const voron24_300 = layer({
+  id: "voron.24-300",
+  parent: klipper.id,
+  enclosed_chamber: true,
+  limits: published(voron24Url, {
+    bed_x_mm: 300,
+    bed_y_mm: 300,
+    max_z_mm: 280,
+    nozzle_diameter_mm: 0.4,
+    filament_diameter_mm: 1.75,
+    max_nozzle_temperature_c: 300,
+    max_bed_temperature_c: 120,
+  }),
+});
+const voron24_350 = layer({
+  id: "voron.24-350",
+  parent: klipper.id,
+  enclosed_chamber: true,
+  limits: published(voron24Url, {
+    bed_x_mm: 350,
+    bed_y_mm: 350,
+    max_z_mm: 330,
+    nozzle_diameter_mm: 0.4,
+    filament_diameter_mm: 1.75,
+    max_nozzle_temperature_c: 300,
+    max_bed_temperature_c: 120,
+  }),
+});
+const voronTrident300 = layer({
+  id: "voron.trident-300",
+  parent: klipper.id,
+  enclosed_chamber: true,
+  limits: published(voronTridentUrl, {
+    bed_x_mm: 300,
+    bed_y_mm: 300,
+    max_z_mm: 250,
+    nozzle_diameter_mm: 0.4,
+    filament_diameter_mm: 1.75,
+    max_nozzle_temperature_c: 300,
+    max_bed_temperature_c: 120,
+  }),
+});
+
+const nozzleVariant = (parent: MachineLayer, mm: number, suffix: string, reference: string) =>
+  layer({
+    id: `${parent.id}.${suffix}`,
+    parent: parent.id,
+    limits: published(reference, { nozzle_diameter_mm: mm }),
+  });
+
+const mk4s025 = nozzleVariant(mk4s, 0.25, "025", mk4sUrl);
+const mk4s06 = nozzleVariant(mk4s, 0.6, "06", mk4sUrl);
+const mk4s08 = nozzleVariant(mk4s, 0.8, "08", mk4sUrl);
+const coreOne06 = nozzleVariant(coreOne, 0.6, "06", coreOneUrl);
+const a106 = nozzleVariant(a1, 0.6, "06", a1Url);
+const a108 = nozzleVariant(a1, 0.8, "08", a1Url);
+const a1Mini06 = nozzleVariant(a1Mini, 0.6, "06", a1MiniUrl);
+const p1s06 = nozzleVariant(p1s, 0.6, "06", p1sUrl);
+const p1s08 = nozzleVariant(p1s, 0.8, "08", p1sUrl);
+const x1c06 = nozzleVariant(x1c, 0.6, "06", x1cUrl);
+const x1c08 = nozzleVariant(x1c, 0.8, "08", x1cUrl);
+const voron24_300_06 = nozzleVariant(voron24_300, 0.6, "06", voron24Url);
+const voron24_350_06 = nozzleVariant(voron24_350, 0.6, "06", voron24Url);
+const voronTrident300_06 = nozzleVariant(voronTrident300, 0.6, "06", voronTridentUrl);
+
 export default {
-  layers: [fff, klipper, marlin, mk4s, a1, a1Mini, bambuP1X1, p1s, p1p, x1c, x1e, ender],
+  layers: [
+    fff,
+    klipper,
+    marlin,
+    mk4s,
+    mk4s025,
+    mk4s06,
+    mk4s08,
+    coreOne,
+    coreOne06,
+    a1,
+    a106,
+    a108,
+    a1Mini,
+    a1Mini06,
+    bambuP1X1,
+    p1s,
+    p1s06,
+    p1s08,
+    p1p,
+    x1c,
+    x1c06,
+    x1c08,
+    x1e,
+    ender,
+    voron24_300,
+    voron24_300_06,
+    voron24_350,
+    voron24_350_06,
+    voronTrident300,
+    voronTrident300_06,
+  ],
   setups: [
+    { id: "prusa.mk4s.025", label: "Prusa MK4S · 0.25 mm", model: "prusa.mk4s", machine: mk4s025.id },
     { id: "prusa.mk4s.04", label: "Prusa MK4S · 0.4 mm", model: "prusa.mk4s", machine: mk4s.id },
+    { id: "prusa.mk4s.06", label: "Prusa MK4S · 0.6 mm", model: "prusa.mk4s", machine: mk4s06.id },
+    { id: "prusa.mk4s.08", label: "Prusa MK4S · 0.8 mm", model: "prusa.mk4s", machine: mk4s08.id },
+    { id: "prusa.core-one.04", label: "Prusa CORE One · 0.4 mm", model: "prusa.core-one", machine: coreOne.id },
+    { id: "prusa.core-one.06", label: "Prusa CORE One · 0.6 mm", model: "prusa.core-one", machine: coreOne06.id },
     { id: "bambulab.a1.04", label: "Bambu Lab A1 · 0.4 mm", model: "bambulab.a1", machine: a1.id },
+    { id: "bambulab.a1.06", label: "Bambu Lab A1 · 0.6 mm", model: "bambulab.a1", machine: a106.id },
+    { id: "bambulab.a1.08", label: "Bambu Lab A1 · 0.8 mm", model: "bambulab.a1", machine: a108.id },
     {
       id: "bambulab.a1-mini.04",
       label: "Bambu Lab A1 mini · 0.4 mm",
@@ -335,10 +467,28 @@ export default {
       machine: a1Mini.id,
     },
     {
+      id: "bambulab.a1-mini.06",
+      label: "Bambu Lab A1 mini · 0.6 mm",
+      model: "bambulab.a1-mini",
+      machine: a1Mini06.id,
+    },
+    {
       id: "bambulab.p1s.04",
       label: "Bambu Lab P1S · 0.4 mm",
       model: "bambulab.p1s",
       machine: p1s.id,
+    },
+    {
+      id: "bambulab.p1s.06",
+      label: "Bambu Lab P1S · 0.6 mm",
+      model: "bambulab.p1s",
+      machine: p1s06.id,
+    },
+    {
+      id: "bambulab.p1s.08",
+      label: "Bambu Lab P1S · 0.8 mm",
+      model: "bambulab.p1s",
+      machine: p1s08.id,
     },
     {
       id: "bambulab.p1p.04",
@@ -353,6 +503,18 @@ export default {
       machine: x1c.id,
     },
     {
+      id: "bambulab.x1c.06",
+      label: "Bambu Lab X1 Carbon · 0.6 mm",
+      model: "bambulab.x1c",
+      machine: x1c06.id,
+    },
+    {
+      id: "bambulab.x1c.08",
+      label: "Bambu Lab X1 Carbon · 0.8 mm",
+      model: "bambulab.x1c",
+      machine: x1c08.id,
+    },
+    {
       id: "bambulab.x1e.04",
       label: "Bambu Lab X1E · 0.4 mm",
       model: "bambulab.x1e",
@@ -363,6 +525,42 @@ export default {
       label: "Creality Ender-3 V3 SE · 0.4 mm",
       model: "creality.ender-3-v3-se",
       machine: ender.id,
+    },
+    {
+      id: "voron.24-300.04",
+      label: "Voron 2.4 300 · 0.4 mm",
+      model: "voron.24-300",
+      machine: voron24_300.id,
+    },
+    {
+      id: "voron.24-300.06",
+      label: "Voron 2.4 300 · 0.6 mm",
+      model: "voron.24-300",
+      machine: voron24_300_06.id,
+    },
+    {
+      id: "voron.24-350.04",
+      label: "Voron 2.4 350 · 0.4 mm",
+      model: "voron.24-350",
+      machine: voron24_350.id,
+    },
+    {
+      id: "voron.24-350.06",
+      label: "Voron 2.4 350 · 0.6 mm",
+      model: "voron.24-350",
+      machine: voron24_350_06.id,
+    },
+    {
+      id: "voron.trident-300.04",
+      label: "Voron Trident 300 · 0.4 mm",
+      model: "voron.trident-300",
+      machine: voronTrident300.id,
+    },
+    {
+      id: "voron.trident-300.06",
+      label: "Voron Trident 300 · 0.6 mm",
+      model: "voron.trident-300",
+      machine: voronTrident300_06.id,
     },
     {
       id: "generic.klipper-cartesian.04",

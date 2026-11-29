@@ -716,7 +716,7 @@ export type JobWorkflow = { "kind": "diagnostic_body_only" } | { "kind": "comple
 
 export type KernelIdentity = { name: string, version: string, revision: string, };
 
-export type LanDeliveryProtocol = "bambu_lan_ftps_mqtt" | "klipper_moonraker_http";
+export type LanDeliveryProtocol = "bambu_lan_ftps_mqtt" | "klipper_moonraker_http" | "prusa_link_http";
 
 export type LayerCycle = { slots: Array<OpticalSlot>, phase_slot: number, origin_z_mm: number, };
 
@@ -1492,6 +1492,28 @@ export type ProjectStorageLimits = { chunk_bytes: bigint, object_bytes: bigint, 
 export type ProjectStorageStats = { current_raw_bytes: bigint, previous_only_raw_bytes: bigint, reachable_payload_bytes: bigint, unreachable_payload_bytes: bigint, database_bytes: bigint, free_page_bytes: bigint, journal_bytes: bigint, snapshots: bigint, objects: bigint, chunks: bigint, previous_only_payload_bytes: bigint, scratch_bytes: bigint, scratch_entries: bigint, membership_rows: bigint, mapping_rows: bigint, retained_roots: bigint, limits: ProjectStorageLimits, };
 
 export type ProjectUnits = "mm";
+
+export type PrusaLinkTarget = {
+/**
+ * Printer LAN IP address (RFC 1918 / ULA / link-local / loopback) or `.local` hostname.
+ */
+host: string,
+/**
+ * PrusaLink HTTP(S) port (typically 80 or 443).
+ */
+port: number,
+/**
+ * PrusaLink storage root (`usb` on MK4/MK4S/CORE One/MINI+/XL or `local`).
+ */
+storage: string,
+/**
+ * Start printing immediately after upload (`Print-After-Upload: ?1`).
+ */
+start_print: boolean,
+/**
+ * Connect over HTTPS (TLS) instead of plain HTTP.
+ */
+use_tls: boolean, };
 
 export type QualifiedInteriorWork = { interior_segments_per_tool: [number, number], program_hash: SourceHash, model_volume_mm3: number, waste_volume_mm3: number,
 /**

@@ -858,6 +858,8 @@ impl LibraryHardware {
     }
 }
 
+pub const MAX_HARDWARE_CATALOG_BYTES: u32 = 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct HardwareCatalog {

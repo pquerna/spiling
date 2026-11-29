@@ -109,6 +109,7 @@ pub struct Snapshot {
     pub phase: Phase,
     pub hello: Option<Arc<Hello>>,
     pub project: Option<Arc<ProjectInfo>>,
+    pub project_path: Option<NativePath>,
     pub scene: Option<SceneSummary>,
     pub layout_overview: Option<Arc<spiling_contracts::geometry::PrintLayoutOverview>>,
     pub display: Option<Arc<Scene>>,
@@ -161,6 +162,7 @@ impl Default for Snapshot {
             phase: Phase::Starting,
             hello: None,
             project: None,
+            project_path: None,
             scene: None,
             layout_overview: None,
             display: None,
@@ -885,6 +887,7 @@ impl Actor {
             || self.deferred.is_some()
             || self.export_task.is_some();
         self.state.picker_open = self.dialog.is_some();
+        self.state.project_path = self.route.as_ref().map(|r| r.path.clone());
         self.updates.send_replace(self.state.clone());
         (self.wake)();
     }
@@ -1742,6 +1745,10 @@ impl Actor {
                                 access_code,
                                 ..
                             } => access_code.trim().is_empty(),
+                            spiling_contracts::native::PrinterDeliveryTarget::PrusaLink {
+                                api_key,
+                                ..
+                            } => api_key.trim().is_empty(),
                         };
                         if needs_secret {
                             let secret = tokio::task::spawn_blocking(move || {
@@ -1773,6 +1780,10 @@ impl Actor {
                                     access_code,
                                     ..
                                 } => *access_code = secret.to_string(),
+                                spiling_contracts::native::PrinterDeliveryTarget::PrusaLink {
+                                    api_key,
+                                    ..
+                                } => *api_key = secret.to_string(),
                             }
                         }
                     }

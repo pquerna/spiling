@@ -380,6 +380,56 @@ fn degree_plane_angle_units_scale_angles_without_changing_geometry() {
 }
 
 #[test]
+fn step_centimetre_micrometre_and_foot_units_convert_to_millimetres() {
+    let base = String::from_utf8(fixture("box-mm.step")).unwrap();
+    let cm = base.replace("SI_UNIT(.MILLI.,.METRE.)", "SI_UNIT(.CENTI.,.METRE.)");
+    assert_ne!(cm, base, "box-mm.step must contain MILLI METRE");
+    let imported_cm = from_step_bytes_with_cancel(cm.as_bytes(), &cancelled()).unwrap();
+    assert_eq!(
+        imported_cm.provenance().source_unit,
+        spiling_contracts::geometry::SourceUnit::Centimetre
+    );
+    let base_box = from_step_bytes_with_cancel(base.as_bytes(), &cancelled()).unwrap();
+    let base_dx = base_box.bounds_mm().max[0] - base_box.bounds_mm().min[0];
+    let cm_dx = imported_cm.bounds_mm().max[0] - imported_cm.bounds_mm().min[0];
+    assert!(
+        (cm_dx - base_dx * 10.0).abs() < 1e-6,
+        "cm_dx={cm_dx} base_dx={base_dx}"
+    );
+
+    let um = base.replace("SI_UNIT(.MILLI.,.METRE.)", "SI_UNIT(.MICRO.,.METRE.)");
+    let imported_um = from_step_bytes_with_cancel(um.as_bytes(), &cancelled()).unwrap();
+    assert_eq!(
+        imported_um.provenance().source_unit,
+        spiling_contracts::geometry::SourceUnit::Micrometre
+    );
+    let um_dx = imported_um.bounds_mm().max[0] - imported_um.bounds_mm().min[0];
+    assert!(
+        (um_dx - base_dx * 0.001).abs() < 1e-6,
+        "um_dx={um_dx} base_dx={base_dx}"
+    );
+
+    let inch = String::from_utf8(fixture("box-inch.step")).unwrap();
+    let foot = inch
+        .replace("'INCH'", "'FOOT'")
+        .replace("'inch'", "'FOOT'")
+        .replace("2.53999999999999990E-2", "0.3048");
+    assert_ne!(foot, inch, "box-inch.step must contain inch conversion");
+    let imported_ft = from_step_bytes_with_cancel(foot.as_bytes(), &cancelled()).unwrap();
+    assert_eq!(
+        imported_ft.provenance().source_unit,
+        spiling_contracts::geometry::SourceUnit::Foot
+    );
+    let inch_box = from_step_bytes_with_cancel(inch.as_bytes(), &cancelled()).unwrap();
+    let inch_dx = inch_box.bounds_mm().max[0] - inch_box.bounds_mm().min[0];
+    let ft_dx = imported_ft.bounds_mm().max[0] - imported_ft.bounds_mm().min[0];
+    assert!(
+        (ft_dx - inch_dx * 12.0).abs() < 1e-4,
+        "ft_dx={ft_dx} inch_dx={inch_dx}"
+    );
+}
+
+#[test]
 fn deep_acyclic_conversion_units_resolve_without_consuming_the_call_stack() {
     let mut exchange =
         step_p21::parser::parse(std::str::from_utf8(&fixture("box-inch.step")).unwrap()).unwrap();

@@ -103,8 +103,12 @@ fn unit(
             break if length && enumeration(name, "METRE") {
                 if matches!(prefix, Parameter::NotProvided) {
                     (true, 1000.0, Some(SourceUnit::Metre))
+                } else if enumeration(prefix, "CENTI") {
+                    (true, 10.0, Some(SourceUnit::Centimetre))
                 } else if enumeration(prefix, "MILLI") {
                     (true, 1.0, Some(SourceUnit::Millimetre))
+                } else if enumeration(prefix, "MICRO") {
+                    (true, 0.001, Some(SourceUnit::Micrometre))
                 } else {
                     return Err(units_error());
                 }
@@ -126,11 +130,19 @@ fn unit(
         if length && matches!(at(named, 0).map_err(|_| units_error())?, Parameter::Omitted) {
             return Err(units_error());
         }
-        let expected = if length { "inch" } else { "degree" };
-        if !matches!(at(conversion, 0).map_err(|_| units_error())?, Parameter::String(name) if name.eq_ignore_ascii_case(expected))
-        {
-            return Err(units_error());
-        }
+        let expected_unit = match at(conversion, 0).map_err(|_| units_error())? {
+            Parameter::String(name) if length && name.eq_ignore_ascii_case("inch") => {
+                Some(SourceUnit::Inch)
+            }
+            Parameter::String(name)
+                if length
+                    && (name.eq_ignore_ascii_case("foot") || name.eq_ignore_ascii_case("ft")) =>
+            {
+                Some(SourceUnit::Foot)
+            }
+            Parameter::String(name) if !length && name.eq_ignore_ascii_case("degree") => None,
+            _ => return Err(units_error()),
+        };
         let factor_id =
             reference(at(conversion, 1).map_err(|_| units_error())?).map_err(|_| units_error())?;
         let (factor_entity, factor_measure) = if length {
@@ -141,25 +153,36 @@ fn unit(
         let factor = entities
             .record(factor_id, factor_entity)
             .map_err(|_| units_error())?;
-        factors.push(measure(
-            at(factor, 0).map_err(|_| units_error())?,
-            factor_measure,
-        )?);
+        factors.push((
+            expected_unit,
+            measure(at(factor, 0).map_err(|_| units_error())?, factor_measure)?,
+        ));
         current =
             reference(at(factor, 1).map_err(|_| units_error())?).map_err(|_| units_error())?;
     };
     // Unwind values, not recursive calls: the source cap bounds this heap storage.
-    for value in factors.into_iter().rev() {
+    for (expected_unit, value) in factors.into_iter().rev() {
         check_cancel(cancel)?;
         scale *= value;
         if !scale.is_finite() {
             return Err(units_error());
         }
         if length {
-            if (scale - 25.4).abs() > 1e-12 {
-                return Err(units_error());
+            match expected_unit {
+                Some(SourceUnit::Inch) => {
+                    if (scale - 25.4).abs() > 1e-12 {
+                        return Err(units_error());
+                    }
+                    source = Some(SourceUnit::Inch);
+                }
+                Some(SourceUnit::Foot) => {
+                    if (scale - 304.8).abs() > 1e-11 {
+                        return Err(units_error());
+                    }
+                    source = Some(SourceUnit::Foot);
+                }
+                _ => return Err(units_error()),
             }
-            source = Some(SourceUnit::Inch);
         } else {
             // Exporters write pi/180 to as few as ten significant digits; the
             // unit is still exactly one degree.
