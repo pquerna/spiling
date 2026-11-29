@@ -206,6 +206,14 @@ impl std::ops::Deref for DatabaseGuard<'_> {
     }
 }
 
+/// One verified PTAC-profile chunk yielded by [`Capture::stream_object_verified_chunks`].
+pub struct VerifiedChunk {
+    pub digest: [u8; 32],
+    pub raw_length: usize,
+    pub compressed: bool,
+    pub data: Vec<u8>,
+}
+
 impl Capture<'_> {
     pub fn object_length(&self, object: ObjectId) -> Result<usize> {
         object_length(&self.database.connection, object)
@@ -238,6 +246,28 @@ impl Capture<'_> {
         stream_object(&self.database.connection, object, budget, cancel, |raw| {
             consume(raw).map_err(Error::Io)
         })
+    }
+    /// Stream one selected member's verified encoded chunks in order without
+    /// discarding their stored encoding. Every chunk is still decompressed and
+    /// verified against its own digest, and the whole-object digest/coverage
+    /// are verified before returning `Ok(())`.
+    pub fn stream_object_verified_chunks(
+        &self,
+        object: ObjectId,
+        budget: usize,
+        cancel: &AtomicBool,
+        mut consume: impl FnMut(VerifiedChunk) -> std::io::Result<()>,
+    ) -> Result<()> {
+        if !self.members.iter().any(|member| member.object == object) {
+            return Err(invalid("object is not a selected snapshot member"));
+        }
+        stream_object_with_encoded(
+            &self.database.connection,
+            object,
+            budget,
+            cancel,
+            |_, chunk| consume(chunk).map_err(Error::Io),
+        )
     }
     pub fn verify_all(&self, cancel: &AtomicBool) -> Result<()> {
         for object in self
@@ -1135,6 +1165,16 @@ fn stream_object(
     cancel: &AtomicBool,
     mut consume: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
+    stream_object_with_encoded(connection, id, budget, cancel, |raw, _| consume(raw))
+}
+
+fn stream_object_with_encoded(
+    connection: &Connection,
+    id: ObjectId,
+    budget: usize,
+    cancel: &AtomicBool,
+    mut consume: impl FnMut(&[u8], VerifiedChunk) -> Result<()>,
+) -> Result<()> {
     let length = object_length(connection, id)?;
     if length > budget {
         return Err(limit("incoming object byte budget"));
@@ -1191,10 +1231,18 @@ fn stream_object(
                 })
                 .collect::<Vec<_>>()
         };
-        for raw in decoded {
+        for ((codec, raw_length, expected, data), raw) in batch.drain(..).zip(decoded) {
             let raw = raw?;
             digest.update(&raw);
-            consume(&raw)?;
+            consume(
+                &raw,
+                VerifiedChunk {
+                    digest: expected,
+                    raw_length,
+                    compressed: codec == 1,
+                    data,
+                },
+            )?;
             total += raw.len();
             ordinal += 1;
         }

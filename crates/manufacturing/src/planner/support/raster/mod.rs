@@ -56,6 +56,7 @@ pub(super) struct RetainedSupport {
 pub(super) fn paths(
     raster: &Raster<'_>,
     support: &Bits,
+    pre_eroded: Option<&Bits>,
     interface: &Bits,
     exclusions: Option<&Exclusions<'_>>,
     density: f64,
@@ -71,24 +72,31 @@ pub(super) fn paths(
     // The erosion radius carries the XYZ6 projection error, so a bead
     // centred on E's edge (walls) or a projected endpoint never reaches a
     // cell outside S, even by touching.
-    let centers = raster.erode(
-        support,
-        layer.width_mm * 0.5 + 2.0 * program_coordinates::XYZ6_QUANTUM_MM,
-    )?;
+    let owned_centers;
+    let centers = match pre_eroded {
+        Some(centers) => centers,
+        None => {
+            owned_centers = raster.erode(
+                support,
+                layer.width_mm * 0.5 + 2.0 * program_coordinates::XYZ6_QUANTUM_MM,
+            )?;
+            &owned_centers
+        }
+    };
     let all_interface = !interface.is_empty() && interface == support;
     let split = if interface.is_empty() || all_interface {
         None
     } else {
         Some((
-            raster.difference(&centers, interface)?,
-            raster.intersection(&centers, interface)?,
+            raster.difference(centers, interface)?,
+            raster.intersection(centers, interface)?,
         ))
     };
     let empty = Bits::default();
     let (ordinary, interface_centers) = match &split {
         Some((ordinary, interface)) => (ordinary, interface),
-        None if all_interface => (&empty, &centers),
-        None => (&centers, &empty),
+        None if all_interface => (&empty, centers),
+        None => (centers, &empty),
     };
     // Support walls simplify within the support road budget (interface walls
     // within the structure budget); every chord still stays inside kept
@@ -98,7 +106,7 @@ pub(super) fn paths(
     if !interface.is_empty() {
         budget = budget.min(tolerances.structure_mm - PROFILE_TOLERANCE_MM);
     }
-    let mut contour = raster.boundary(&centers, budget)?;
+    let mut contour = raster.boundary(centers, budget)?;
     region::canonicalize(&mut contour);
     region::check_size(&contour)?;
     let exact = exact::Exact::new(
@@ -148,7 +156,7 @@ pub(super) fn paths(
             raster,
             &contour,
             interface,
-            &centers,
+            centers,
             layer,
             &mut paths,
             &mut segments,
@@ -182,7 +190,7 @@ pub(super) fn paths(
                 field,
                 exact: &exact,
                 support,
-                centers: &centers,
+                centers,
             }),
             &mut paths,
             &mut segments,
@@ -193,12 +201,12 @@ pub(super) fn paths(
         Some(field) => {
             split_row_ends(
                 raster,
-                &centers,
+                centers,
                 &mut paths[wall_paths..],
                 2.0 * exact.reach + 2.0 * exact.cell,
                 &mut segments,
             )?;
-            certify(raster, &centers, field, &paths)?
+            certify(raster, centers, field, &paths)?
         }
         None => Vec::new(),
     };

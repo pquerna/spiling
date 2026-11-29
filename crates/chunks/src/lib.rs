@@ -14,10 +14,24 @@
 
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use std::sync::Mutex;
+
+thread_local! {
+    static DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { RefCell::new(None) };
+}
+
+/// One already-verified PTAC-profile frame ready to assemble into a
+/// [`ChunkSource`] without re-compressing.
+pub struct EncodedFrame {
+    pub digest: [u8; 32],
+    pub raw_len: u32,
+    pub compressed: bool,
+    pub data: Box<[u8]>,
+}
 
 /// Raw bytes per frame; the last frame may be shorter.
 pub const FRAME_BYTES: usize = 256 * 1024;
@@ -134,6 +148,66 @@ impl ChunkSource {
             )?;
         }
         Ok(())
+    }
+
+    /// Assemble a [`ChunkSource`] from already-verified PTAC-profile encoded
+    /// frames in stream order, avoiding redundant re-compression on load.
+    /// The caller must have verified each frame's raw payload against `digest`,
+    /// its `raw_len`, and the whole stream against `len` and `digest`.
+    pub fn from_verified_frames(
+        encoded: Vec<EncodedFrame>,
+        len: u64,
+        digest: [u8; 32],
+    ) -> io::Result<Self> {
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(encoded.len())
+            .map_err(io::Error::other)?;
+        let mut total = 0u64;
+        let mut stored = 0usize;
+        let count = encoded.len();
+        for (index, item) in encoded.into_iter().enumerate() {
+            let raw_len = item.raw_len as usize;
+            let expected_full = index + 1 < count;
+            if raw_len == 0 || raw_len > FRAME_BYTES || (expected_full && raw_len != FRAME_BYTES) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "chunk frame length violates fixed-frame invariant",
+                ));
+            }
+            if !item.compressed && item.data.len() != raw_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "uncompressed chunk frame length differs from raw length",
+                ));
+            }
+            total = total
+                .checked_add(u64::from(item.raw_len))
+                .ok_or_else(too_large)?;
+            let stored_len = item.data.len();
+            stored = stored.checked_add(stored_len).ok_or_else(too_large)?;
+            frames.push(Frame {
+                digest: item.digest,
+                raw_len: item.raw_len,
+                compressed: item.compressed,
+                data: item.data,
+                offset: 0,
+                stored_len,
+            });
+        }
+        if total != len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunk frame lengths do not sum to stream length",
+            ));
+        }
+        Ok(Self(Arc::new(Content {
+            frames: frames.into_boxed_slice(),
+            len,
+            digest,
+            stored,
+            spool: None,
+        })))
     }
 
     /// Copy raw content, refusing anything longer than `limit`.
@@ -411,7 +485,14 @@ impl ChunkReader {
             &frame.data
         };
         if frame.compressed {
-            let decoded = zstd::bulk::decompress(data, raw_len)?;
+            let decoded = DECOMPRESSOR.with(|cell| -> io::Result<Vec<u8>> {
+                let mut slot = cell.borrow_mut();
+                let decoder = match slot.as_mut() {
+                    Some(decoder) => decoder,
+                    None => slot.insert(zstd::bulk::Decompressor::new()?),
+                };
+                decoder.decompress(data, raw_len)
+            })?;
             if decoded.len() != raw_len {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -683,5 +764,28 @@ mod shared_spool_tests {
         let mut buffer = [0; 13];
         reader.read_exact(&mut buffer).unwrap();
         assert_eq!(buffer, a[FRAME_BYTES - 2..FRAME_BYTES + 11]);
+    }
+
+    #[test]
+    fn from_verified_frames_round_trips_encoded_frames_without_recompression() {
+        let raw = super::tests::text(2 * FRAME_BYTES + 513);
+        let original = ChunkSource::from_slice(&raw, u64::MAX).unwrap();
+        let mut encoded = Vec::new();
+        original
+            .visit_encoded_frames(|digest, raw_len, compressed, data| -> io::Result<()> {
+                encoded.push(EncodedFrame {
+                    digest: *digest,
+                    raw_len: raw_len as u32,
+                    compressed,
+                    data: data.to_vec().into_boxed_slice(),
+                });
+                Ok(())
+            })
+            .unwrap();
+        let rebuilt =
+            ChunkSource::from_verified_frames(encoded, original.len(), *original.digest()).unwrap();
+        assert_eq!(rebuilt, original);
+        assert_eq!(rebuilt.retained_bytes(), original.retained_bytes());
+        assert_eq!(rebuilt.to_vec().unwrap(), raw);
     }
 }

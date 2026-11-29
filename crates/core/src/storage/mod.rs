@@ -765,8 +765,10 @@ impl StoredBytes {
     }
 }
 
-/// Stream a stored program into compressed frames without a raw buffer.
-/// Each chunk is verified as it arrives; a failed object digest discards the frames.
+/// Stream a stored program into compressed frames without a raw buffer or
+/// redundant re-compression. Each chunk is decompressed and verified against
+/// its own digest; the whole-object digest and coverage are verified last, so a
+/// failed digest discards the frames.
 fn read_chunked(
     capture: &Capture<'_>,
     id: ObjectId,
@@ -775,28 +777,38 @@ fn read_chunked(
     cancel: &AtomicBool,
 ) -> Result<spiling_chunks::ChunkSource, ProjectError> {
     cancelled(cancel)?;
-    if exact.is_some_and(|size| {
-        capture
-            .object_length(id)
-            .is_ok_and(|actual| actual as u64 != size)
-    }) {
+    let length = capture.object_length(id).map_err(ptac_error)?;
+    if exact.is_some_and(|size| length as u64 != size) {
         return Err(error(
             ProjectErrorCode::CorruptAsset,
             "asset length differs from project metadata",
         ));
     }
-    let mut writer = spiling_chunks::ChunkWriter::new(limit as u64);
-    capture
-        .stream_object(id, limit, cancel, |raw| {
-            std::io::Write::write_all(&mut writer, raw)
-        })
-        .map_err(ptac_error)?;
-    writer.finish().map_err(|_| {
-        error(
+    if length > limit {
+        return Err(error(
             ProjectErrorCode::ResourceLimit,
             "manufacturing object exceeds byte budget",
-        )
-    })
+        ));
+    }
+    let mut frames = Vec::new();
+    capture
+        .stream_object_verified_chunks(id, limit, cancel, |chunk| {
+            frames.push(spiling_chunks::EncodedFrame {
+                digest: chunk.digest,
+                raw_len: chunk.raw_length as u32,
+                compressed: chunk.compressed,
+                data: chunk.data.into_boxed_slice(),
+            });
+            Ok(())
+        })
+        .map_err(ptac_error)?;
+    spiling_chunks::ChunkSource::from_verified_frames(frames, length as u64, *id.as_bytes())
+        .map_err(|_| {
+            error(
+                ProjectErrorCode::CorruptAsset,
+                "stored chunk frames disagree with object length",
+            )
+        })
 }
 
 fn snapshot_objects(snapshot: &Snapshot) -> Result<BTreeMap<Member, StoredBytes>, ProjectError> {

@@ -1563,74 +1563,114 @@ fn open(
         });
         let native_result = (|| -> Result<_, JobError> {
             let mut pending = BTreeMap::new();
-            let mut imports = Vec::with_capacity(loaded.sources.len());
-            let mut prepared_step: Option<spiling_geometry::PreparedStepSource<'_>> = None;
-            for (id, source) in &loaded.sources {
-                check_cancel(cancel)?;
-                if prepared_step
-                    .as_ref()
-                    .is_some_and(|prepared| !prepared.matches_bytes(&source.bytes))
+            let mut imports: Vec<Option<Imported>> =
+                (0..loaded.sources.len()).map(|_| None).collect();
+            // Group sources by source_hash in order of first appearance so all
+            // solids belonging to the same STEP file share one PreparedStepSource
+            // and StepImportSession instead of re-parsing the STEP file per solid.
+            let mut group_hashes: Vec<&spiling_contracts::geometry::SourceHash> = Vec::new();
+            let mut groups: Vec<Vec<(usize, &DefinitionId, &Arc<SourceAsset>)>> = Vec::new();
+            for (idx, (id, source)) in loaded.sources.iter().enumerate() {
+                if let Some(pos) = group_hashes
+                    .iter()
+                    .position(|hash| *hash == &source.record.provenance.source_hash)
                 {
-                    drop(prepared_step.take());
-                }
-                if allowed_reuse.contains(id)
-                    && let Some(resident) = definitions.get(id)
-                {
-                    validate_provenance(&resident.definition, source)?;
-                    validate_surface_targets(
-                        &resident.definition,
-                        &loaded.manifest.surface_overlays,
-                    )?;
-                    validate_analysis_targets(&resident.definition, &loaded, cancel)?;
-                    let (display, replacement) =
-                        capacity.reuse_display(resident, source, cancel, work, progress)?;
-                    if let Some(replacement) = replacement {
-                        pending.insert(id.clone(), replacement);
-                    }
-                    imports.push(imported(&resident.definition, source.clone(), display));
+                    groups[pos].push((idx, id, source));
                 } else {
-                    progress("preparing_native_geometry".into());
-                    let native = crate::performance::span("open_native");
-                    let definition = match &source.normalized {
-                        Some(bytes) => capacity.retain_definition(
-                            Definition::restore(source.record.provenance.clone(), bytes, cancel)?,
-                            cancel,
-                        )?,
-                        None => {
-                            if prepared_step
-                                .as_ref()
-                                .is_none_or(|prepared| !prepared.matches_bytes(&source.bytes))
-                            {
-                                drop(prepared_step.take());
-                                prepared_step = Some(spiling_geometry::PreparedStepSource::new(
-                                    &source.bytes,
-                                    capacity.source_bytes,
-                                    cancel,
-                                )?);
-                            }
-                            capacity.admit(
-                                prepared_step.as_ref().expect("source prepared above"),
-                                source.record.provenance.source_solid.as_ref(),
-                                cancel,
-                                None,
-                                false,
-                            )?
-                        }
-                    };
-                    validate_provenance(&definition, source)?;
-                    validate_surface_targets(&definition, &loaded.manifest.surface_overlays)?;
-                    validate_analysis_targets(&definition, &loaded, cancel)?;
-                    drop(native);
-                    let tessellation = (display == SourceDisplayDemand::Preview)
-                        .then(|| crate::performance::span("open_tessellate"));
-                    let display = capacity.display(&definition, cancel, work, progress)?;
-                    drop(tessellation);
-                    let resident = resident(definition, source, &display);
-                    imports.push(imported(&resident.definition, source.clone(), display));
-                    pending.insert(id.clone(), resident);
+                    group_hashes.push(&source.record.provenance.source_hash);
+                    groups.push(vec![(idx, id, source)]);
                 }
             }
-            drop(prepared_step);
+            for group in groups {
+                let mut remaining_step = group
+                    .iter()
+                    .filter(|(_, id, source)| {
+                        !(allowed_reuse.contains(*id) && definitions.contains_key(*id))
+                            && source.normalized.is_none()
+                    })
+                    .count();
+                let mut prepared_step: Option<spiling_geometry::PreparedStepSource<'_>> = None;
+                let mut step_session: Option<spiling_geometry::StepImportSession<'_, '_>> = None;
+                for (idx, id, source) in group {
+                    check_cancel(cancel)?;
+                    if allowed_reuse.contains(id)
+                        && let Some(resident) = definitions.get(id)
+                    {
+                        validate_provenance(&resident.definition, source)?;
+                        validate_surface_targets(
+                            &resident.definition,
+                            &loaded.manifest.surface_overlays,
+                        )?;
+                        validate_analysis_targets(&resident.definition, &loaded, cancel)?;
+                        let (display, replacement) =
+                            capacity.reuse_display(resident, source, cancel, work, progress)?;
+                        if let Some(replacement) = replacement {
+                            pending.insert(id.clone(), replacement);
+                        }
+                        imports[idx] =
+                            Some(imported(&resident.definition, source.clone(), display));
+                    } else {
+                        progress("preparing_native_geometry".into());
+                        let native = crate::performance::span("open_native");
+                        let definition = match &source.normalized {
+                            Some(bytes) => capacity.retain_definition(
+                                Definition::restore(
+                                    source.record.provenance.clone(),
+                                    bytes,
+                                    cancel,
+                                )?,
+                                cancel,
+                            )?,
+                            None => {
+                                remaining_step = remaining_step.saturating_sub(1);
+                                let needs_prepare = prepared_step
+                                    .as_ref()
+                                    .is_none_or(|prepared| !prepared.matches_bytes(&source.bytes));
+                                if needs_prepare {
+                                    drop(step_session.take());
+                                    drop(prepared_step.take());
+                                    let (prepared, measurements) =
+                                        spiling_geometry::PreparedStepSource::new_metered(
+                                            &source.bytes,
+                                            capacity.source_bytes,
+                                            cancel,
+                                        )?;
+                                    prepared_step = Some(prepared);
+                                    step_session = prepared_step
+                                        .as_ref()
+                                        .expect("source prepared above")
+                                        .try_session(capacity.source_bytes, measurements);
+                                }
+                                capacity.admit(
+                                    prepared_step.as_ref().expect("source prepared above"),
+                                    source.record.provenance.source_solid.as_ref(),
+                                    cancel,
+                                    step_session.as_mut(),
+                                    remaining_step > 0,
+                                )?
+                            }
+                        };
+                        validate_provenance(&definition, source)?;
+                        validate_surface_targets(&definition, &loaded.manifest.surface_overlays)?;
+                        validate_analysis_targets(&definition, &loaded, cancel)?;
+                        drop(native);
+                        let tessellation = (display == SourceDisplayDemand::Preview)
+                            .then(|| crate::performance::span("open_tessellate"));
+                        let display = capacity.display(&definition, cancel, work, progress)?;
+                        drop(tessellation);
+                        let resident = resident(definition, source, &display);
+                        imports[idx] =
+                            Some(imported(&resident.definition, source.clone(), display));
+                        pending.insert(id.clone(), resident);
+                    }
+                }
+                drop(step_session);
+                drop(prepared_step);
+            }
+            let imports = imports
+                .into_iter()
+                .map(|item| item.expect("every loaded source produces an import"))
+                .collect();
             Ok((imports, pending))
         })();
         let replay_results = match replay_handle {

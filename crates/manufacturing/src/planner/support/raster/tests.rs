@@ -63,6 +63,7 @@ fn stage(
     paths(
         raster,
         support,
+        None,
         interface,
         None,
         density,
@@ -446,6 +447,7 @@ fn support_domain_retention_is_not_a_command_count() {
         paths(
             &raster,
             &support,
+            None,
             &Bits::default(),
             None,
             0.3,
@@ -639,6 +641,7 @@ fn support_raster_staging_preserves_segment_and_cancellation_admission() {
         paths(
             &raster,
             &support,
+            None,
             &Bits::default(),
             None,
             1.0,
@@ -707,6 +710,7 @@ fn stage_around(
     let (paths, receipt) = paths(
         raster,
         &support,
+        None,
         &roles,
         exact.then_some(&feed as &Exclusions<'_>),
         1.0,

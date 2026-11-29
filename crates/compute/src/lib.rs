@@ -5,8 +5,11 @@
 
 #[doc(hidden)]
 pub mod capsule_cases;
+mod edt;
 mod kernels;
 mod runtime;
+
+pub use edt::MAX_EDT_DIM;
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -347,6 +350,165 @@ pub fn capsule_masks(
         first = end;
     }
     runtime::execute_capsule_masks(capsules, rows, group_ends, &windows, cell, columns, cancel)
+}
+
+/// Dense packed 2D binary grid (`rows` × `cols`, row-major `u64` words with
+/// `cols.div_ceil(64)` words per row) for exact integer 2D EDT.
+#[derive(Clone, Copy)]
+pub struct BinaryGrid<'a> {
+    pub cols: usize,
+    pub rows: usize,
+    pub words: &'a [u64],
+}
+
+/// Dense packed 2D binary grid plus exact squared closed-cell radius threshold
+/// `r2_max = floor(radius_cells^2)` for closed-cell disk dilation or erosion.
+#[derive(Clone, Copy)]
+pub struct MorphGrid<'a> {
+    pub cols: usize,
+    pub rows: usize,
+    pub words: &'a [u64],
+    pub r2_max: u32,
+}
+
+/// Inputs for one device-resident support down-pass chunk (`layers` layers ×
+/// `channels` channels on one shared `rows × cols` packed grid).
+/// Slot tables use `u32::MAX` to indicate an empty mask.
+pub struct DownSweepChunk<'a> {
+    pub cols: usize,
+    pub rows: usize,
+    pub layers: usize,
+    pub channels: usize,
+    pub dilate_r2_max: u32,
+    pub raw_occ_count: usize,
+    pub raw_occ_words: &'a [u64],
+    pub material_words: &'a [u64],
+    pub seed_words: &'a [u64],
+    pub void_words: &'a [u64],
+    pub carry_in_words: &'a [u64],
+    pub fresh_slots: &'a [u32],
+    pub near_slots: &'a [u32],
+    pub mat_slots: &'a [u32],
+    pub seed_slots: &'a [u32],
+    pub void_slots: &'a [u32],
+}
+
+/// Exact integer squared Euclidean distance (`dc^2 + dr^2`, or `u32::MAX` when
+/// no foreground cell is set) for every cell of every grid in `grids`.
+/// Uses separable exact integer Meijster 2D EDT; bit-identical across CPU and GPU.
+pub fn edt_2d_squared_groups(
+    grids: &[BinaryGrid<'_>],
+    cancel: &AtomicBool,
+) -> Result<Vec<Vec<u32>>, ComputeError> {
+    check_cancel(cancel)?;
+    for g in grids {
+        if g.cols > MAX_EDT_DIM || g.rows > MAX_EDT_DIM {
+            return Err(ComputeError::InvalidInput(
+                "EDT grid dimension exceeds limit",
+            ));
+        }
+        let expected = g
+            .rows
+            .checked_mul(g.cols.div_ceil(64))
+            .ok_or(ComputeError::InvalidInput("EDT grid size overflows"))?;
+        if g.words.len() != expected {
+            return Err(ComputeError::InvalidInput(
+                "EDT word length differs from grid shape",
+            ));
+        }
+    }
+    runtime::execute_edt_2d_squared(grids, cancel)
+}
+
+/// Closed-cell disk dilation (`erode = false`) or erosion (`erode = true`) of
+/// each packed binary grid using exact integer 2D EDT. Matches
+/// `max(0, |dc| - 1)^2 + max(0, |dr| - 1)^2 <= r2_max` bit-identically across
+/// CPU and GPU backends.
+pub fn morph_closed_disk_groups(
+    grids: &[MorphGrid<'_>],
+    erode: bool,
+    cancel: &AtomicBool,
+) -> Result<Vec<Vec<u64>>, ComputeError> {
+    check_cancel(cancel)?;
+    for g in grids {
+        if g.cols > MAX_EDT_DIM || g.rows > MAX_EDT_DIM {
+            return Err(ComputeError::InvalidInput(
+                "morphology grid dimension exceeds limit",
+            ));
+        }
+        let expected = g
+            .rows
+            .checked_mul(g.cols.div_ceil(64))
+            .ok_or(ComputeError::InvalidInput("morphology grid size overflows"))?;
+        if g.words.len() != expected {
+            return Err(ComputeError::InvalidInput(
+                "morphology word length differs from grid shape",
+            ));
+        }
+    }
+    runtime::execute_morph_closed_disk(grids, erode, cancel)
+}
+
+/// Device-resident support down-pass chunk: dilates `raw_occ_words` on the
+/// compute device via exact 2D integer EDT and immediately carries every
+/// channel top-down across `layers` layers, returning `active_out` packed as
+/// `[channel][layer][row * words_per_row + word]` (`u64` words). The outgoing
+/// carry for channel `c` is layer `0` (`active_out[c * layers + 0]`).
+pub fn support_down_sweep_chunk(
+    chunk: &DownSweepChunk<'_>,
+    cancel: &AtomicBool,
+) -> Result<Vec<u64>, ComputeError> {
+    check_cancel(cancel)?;
+    if chunk.cols == 0
+        || chunk.rows == 0
+        || chunk.cols > MAX_EDT_DIM
+        || chunk.rows > MAX_EDT_DIM
+        || chunk.layers == 0
+        || chunk.channels == 0
+    {
+        return Err(ComputeError::InvalidInput("invalid down-sweep chunk shape"));
+    }
+    let wpl = chunk
+        .rows
+        .checked_mul(chunk.cols.div_ceil(64))
+        .ok_or(ComputeError::InvalidInput(
+            "down-sweep layer size overflows",
+        ))?;
+    let expected_occ = chunk
+        .raw_occ_count
+        .checked_mul(wpl)
+        .ok_or(ComputeError::InvalidInput("down-sweep occupancy overflows"))?;
+    if chunk.raw_occ_words.len() != expected_occ
+        || !chunk.material_words.len().is_multiple_of(wpl)
+        || !chunk.seed_words.len().is_multiple_of(wpl)
+        || !chunk.void_words.len().is_multiple_of(wpl)
+        || chunk.carry_in_words.len() != chunk.channels.saturating_mul(wpl)
+        || chunk.fresh_slots.len() != chunk.layers
+        || chunk.near_slots.len() != chunk.layers
+        || chunk.mat_slots.len() != chunk.layers
+        || chunk.seed_slots.len() != chunk.channels.saturating_mul(chunk.layers)
+        || chunk.void_slots.len() != chunk.channels.saturating_mul(chunk.layers)
+    {
+        return Err(ComputeError::InvalidInput(
+            "down-sweep chunk buffer length mismatch",
+        ));
+    }
+    let mat_count = (chunk.material_words.len() / wpl) as u32;
+    let seed_count = (chunk.seed_words.len() / wpl) as u32;
+    let void_count = (chunk.void_words.len() / wpl) as u32;
+    let occ_count = chunk.raw_occ_count as u32;
+    let valid = |slots: &[u32], limit: u32| slots.iter().all(|&s| s == u32::MAX || s < limit);
+    if !valid(chunk.fresh_slots, occ_count)
+        || !valid(chunk.near_slots, occ_count)
+        || !valid(chunk.mat_slots, mat_count)
+        || !valid(chunk.seed_slots, seed_count)
+        || !valid(chunk.void_slots, void_count)
+    {
+        return Err(ComputeError::InvalidInput(
+            "down-sweep slot index out of bounds",
+        ));
+    }
+    runtime::execute_down_sweep_chunk(chunk, cancel)
 }
 
 /// The exact capsule-row answer computed on the host, for reference checks.

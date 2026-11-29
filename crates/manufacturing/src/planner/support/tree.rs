@@ -130,15 +130,6 @@ impl Guide {
                 _ => runs.push((key, polygons, l + 1)),
             }
         }
-        let build_field = |occupied: Option<Bits>| -> Result<Field, ManufacturingError> {
-            let occupied = occupied.unwrap_or_default();
-            let mut bits = vec![0u64; words];
-            occupied.for_each_cell(|c, r| {
-                let i = r * cols + c;
-                bits[i / 64] |= 1 << (i % 64);
-            });
-            Ok((free_field(&bits, cols, rows, xy), bits))
-        };
         const CHUNK: usize = 16;
         let mut fields: std::collections::VecDeque<Field> = std::collections::VecDeque::new();
         let mut next_run = 0usize;
@@ -149,6 +140,8 @@ impl Guide {
         let mut travel = 0.0;
         let mut held = 0usize;
         let mut current: Option<Field> = None;
+        let wpr = cols.div_ceil(64);
+        let slack = xy + GUIDE_CELL_MM * std::f64::consts::FRAC_1_SQRT_2;
         for (l, &lean) in moves.iter().enumerate() {
             check_cancel(cancel)?;
             if current.is_none() || l >= runs[run].2 {
@@ -160,20 +153,69 @@ impl Guide {
                     let upto = (next_run + CHUNK).min(runs.len());
                     admit(held.saturating_add((upto - next_run) * (cells + words * 8)))?;
                     let working_set = crate::working_set::current();
-                    // The chunk's occupancy rasters are one kernel batch.
                     let groups: Vec<&[&'p Polygon<f64>]> = runs[next_run..upto]
                         .iter()
                         .map(|(_, polygons, _)| polygons.as_slice())
                         .collect();
-                    let occupied = raster.outward_groups(&groups, 0.0)?;
-                    let built: Vec<Result<Field, ManufacturingError>> = occupied
+                    let occupied = raster.outward_zero_groups(&groups)?;
+                    let packed: Vec<(Vec<u64>, Vec<u64>)> = occupied
                         .into_par_iter()
                         .map(|occupied| {
-                            crate::working_set::scope(working_set, || build_field(occupied))
+                            crate::working_set::scope(working_set, || {
+                                let occupied = occupied.unwrap_or_default();
+                                let mut flat_bits = vec![0u64; words];
+                                let mut row_bits = vec![0u64; rows * wpr];
+                                occupied.for_each_cell(|c, r| {
+                                    let i = r * cols + c;
+                                    flat_bits[i / 64] |= 1 << (i % 64);
+                                    row_bits[r * wpr + c / 64] |= 1 << (c % 64);
+                                });
+                                (flat_bits, row_bits)
+                            })
+                        })
+                        .collect();
+                    let binary_grids: Vec<spiling_compute::BinaryGrid<'_>> = packed
+                        .iter()
+                        .map(|(_, row_bits)| spiling_compute::BinaryGrid {
+                            cols,
+                            rows,
+                            words: row_bits,
+                        })
+                        .collect();
+                    let dist2_all = spiling_compute::edt_2d_squared_groups(&binary_grids, cancel)
+                        .map_err(|failure| match failure {
+                            spiling_compute::ComputeError::Cancelled => crate::error(
+                                spiling_contracts::manufacturing::ManufacturingErrorCode::Cancelled,
+                                "tree guide EDT cancelled",
+                            ),
+                            other => crate::error(
+                                spiling_contracts::manufacturing::ManufacturingErrorCode::NativeConditioningFailure,
+                                format!("tree guide EDT: {other}"),
+                            ),
+                        })?;
+                    let built: Vec<Field> = packed
+                        .into_par_iter()
+                        .zip(dist2_all)
+                        .map(|((flat_bits, _), dist2)| {
+                            crate::working_set::scope(working_set, || {
+                                let free = dist2
+                                    .iter()
+                                    .map(|&d2| {
+                                        if d2 == u32::MAX {
+                                            255u8
+                                        } else {
+                                            let radius =
+                                                f64::from(d2).sqrt() * GUIDE_CELL_MM - slack;
+                                            (radius / QUANTUM_MM).floor().clamp(0.0, 255.0) as u8
+                                        }
+                                    })
+                                    .collect();
+                                (free, flat_bits)
+                            })
                         })
                         .collect();
                     for field in built {
-                        fields.push_back(field?);
+                        fields.push_back(field);
                     }
                     *work = work.saturating_add((upto - next_run) * cells);
                     next_run = upto;
@@ -269,85 +311,6 @@ impl Guide {
             .map(|b| b.free.len() + b.reach.len() + b.below.len() * 8)
             .sum::<usize>()
             .saturating_add(self.block_of.len() * 8)
-    }
-}
-
-/// Exact Euclidean distance to the nearest occupied cell centre, less the
-/// XY clearance and a half-diagonal (occupied cells touch the material
-/// anywhere inside), quantized down.
-fn free_field(occupied: &[u64], cols: usize, rows: usize, xy: f64) -> Vec<u8> {
-    const FAR: f64 = 1.0e12;
-    let cell = GUIDE_CELL_MM;
-    let set = |i: usize| occupied[i / 64] >> (i % 64) & 1 == 1;
-    let mut squared = vec![0.0f64; cols * rows];
-    let mut line = Vec::new();
-    let mut out = Vec::new();
-    for c in 0..cols {
-        line.clear();
-        line.extend((0..rows).map(|r| if set(r * cols + c) { 0.0 } else { FAR }));
-        edt(&line, &mut out);
-        for r in 0..rows {
-            squared[r * cols + c] = out[r];
-        }
-    }
-    for r in 0..rows {
-        line.clear();
-        line.extend_from_slice(&squared[r * cols..(r + 1) * cols]);
-        edt(&line, &mut out);
-        squared[r * cols..(r + 1) * cols].copy_from_slice(&out);
-    }
-    let slack = xy + cell * std::f64::consts::FRAC_1_SQRT_2;
-    squared
-        .iter()
-        .map(|d| {
-            let radius = d.sqrt() * cell - slack;
-            (radius / QUANTUM_MM).floor().clamp(0.0, 255.0) as u8
-        })
-        .collect()
-}
-
-/// One-dimensional squared distance transform (Felzenszwalb–Huttenlocher).
-fn edt(f: &[f64], out: &mut Vec<f64>) {
-    let n = f.len();
-    out.clear();
-    out.resize(n, 0.0);
-    if n == 0 {
-        return;
-    }
-    let mut v = vec![0usize; n];
-    let mut z = vec![0.0f64; n + 1];
-    let mut k = 0usize;
-    z[0] = f64::NEG_INFINITY;
-    z[1] = f64::INFINITY;
-    let at = |q: usize| f[q] + (q * q) as f64;
-    for q in 1..n {
-        loop {
-            let p = v[k];
-            let s = (at(q) - at(p)) / (2.0 * (q as f64 - p as f64));
-            if s <= z[k] && k > 0 {
-                k -= 1;
-                continue;
-            }
-            if s <= z[k] {
-                // k == 0 and the new parabola dominates from the start.
-                v[0] = q;
-                z[1] = f64::INFINITY;
-                break;
-            }
-            k += 1;
-            v[k] = q;
-            z[k] = s;
-            z[k + 1] = f64::INFINITY;
-            break;
-        }
-    }
-    k = 0;
-    for (q, slot) in out.iter_mut().enumerate() {
-        while z[k + 1] < q as f64 {
-            k += 1;
-        }
-        let d = q as f64 - v[k] as f64;
-        *slot = d * d + f[v[k]];
     }
 }
 
@@ -744,21 +707,47 @@ mod tests {
 
     #[test]
     fn distance_transform_is_exact_on_a_line() {
-        let f = [1.0e12, 1.0e12, 0.0, 1.0e12, 1.0e12, 1.0e12, 0.0];
-        let mut out = Vec::new();
-        edt(&f, &mut out);
-        assert_eq!(out, vec![4.0, 1.0, 0.0, 1.0, 4.0, 1.0, 0.0]);
+        let cancel = AtomicBool::new(false);
+        let words = [(1u64 << 2) | (1u64 << 6)];
+        let out = spiling_compute::edt_2d_squared_groups(
+            &[spiling_compute::BinaryGrid {
+                cols: 7,
+                rows: 1,
+                words: &words,
+            }],
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(out[0], vec![4, 1, 0, 1, 4, 1, 0]);
     }
 
     #[test]
     fn free_field_measures_distance_to_the_nearest_occupied_cell() {
+        let cancel = AtomicBool::new(false);
         let (cols, rows): (usize, usize) = (9, 9);
-        let mut bits = vec![0u64; (cols * rows).div_ceil(64)];
-        let i = 4 * cols + 4;
-        bits[i / 64] |= 1 << (i % 64);
-        let free = free_field(&bits, cols, rows, 0.0);
-        let at = |c: usize, r: usize| f64::from(free[r * cols + c]) * QUANTUM_MM;
+        let wpr = cols.div_ceil(64);
+        let mut row_bits = vec![0u64; rows * wpr];
+        row_bits[4 * wpr] |= 1 << 4;
+        let dist2 = spiling_compute::edt_2d_squared_groups(
+            &[spiling_compute::BinaryGrid {
+                cols,
+                rows,
+                words: &row_bits,
+            }],
+            &cancel,
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
         let slack = GUIDE_CELL_MM * std::f64::consts::FRAC_1_SQRT_2;
+        let free: Vec<u8> = dist2
+            .iter()
+            .map(|&d2| {
+                let radius = f64::from(d2).sqrt() * GUIDE_CELL_MM - slack;
+                (radius / QUANTUM_MM).floor().clamp(0.0, 255.0) as u8
+            })
+            .collect();
+        let at = |c: usize, r: usize| f64::from(free[r * cols + c]) * QUANTUM_MM;
         assert_eq!(at(4, 4), 0.0);
         assert!((at(8, 4) - (4.0 * GUIDE_CELL_MM - slack)).abs() <= QUANTUM_MM);
         assert!((at(7, 7) - (18f64.sqrt() * GUIDE_CELL_MM - slack)).abs() <= QUANTUM_MM);

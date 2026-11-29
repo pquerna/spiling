@@ -667,13 +667,19 @@ impl Project {
         self.retained_growth = observer;
     }
     pub fn from_loaded(loaded: LoadedProject) -> Result<Self, ProjectError> {
-        Self::from_loaded_with_manufacturing_check(loaded, |_, _| Ok(()))
+        Self::from_loaded_inner(loaded, None::<NoCheck>)
     }
     /// Check each admitted manufacturing bundle before publishing the project.
     /// The callback borrows the decoded bundle bound to the exact asset bytes.
     pub fn from_loaded_with_manufacturing_check<Failure: From<ProjectError>>(
         loaded: LoadedProject,
         check: impl FnMut(&ManufacturingAsset, &ManufacturingBundle) -> Result<(), Failure>,
+    ) -> Result<Self, Failure> {
+        Self::from_loaded_inner(loaded, Some(check))
+    }
+    fn from_loaded_inner<Failure: From<ProjectError>>(
+        loaded: LoadedProject,
+        check: Option<impl FnMut(&ManufacturingAsset, &ManufacturingBundle) -> Result<(), Failure>>,
     ) -> Result<Self, Failure> {
         loaded.manifest.validate()?;
         let mut snapshot = Snapshot {
@@ -689,7 +695,7 @@ impl Project {
             appearance_palettes: loaded.appearance_palettes,
             materials: loaded.materials,
         };
-        validate_snapshot_with_manufacturing_check(&snapshot, &loaded.manifest, Some(check))?;
+        validate_snapshot_with_manufacturing_check(&snapshot, &loaded.manifest, check)?;
         hardware::share_capture(&mut snapshot);
         let mut project = Self::new();
         project.project_id = loaded.manifest.project_id.clone();

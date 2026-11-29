@@ -298,6 +298,26 @@ impl Bits {
         }
     }
 
+    /// Whether any set cell `(col, row)` satisfies `predicate`.
+    pub(super) fn any_cell(&self, mut predicate: impl FnMut(usize, usize) -> bool) -> bool {
+        for r in 0..self.rows() {
+            for (w, &word) in self.data[r * self.width..(r + 1) * self.width]
+                .iter()
+                .enumerate()
+            {
+                let mut bits = word;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if predicate((self.word0 + w) * 64 + bit, self.row0 + r) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Restore the tight window after cells were removed.
     fn shrink(&mut self) {
         let rows = self.rows();
@@ -456,12 +476,10 @@ struct Span {
     to: u32,
 }
 
-/// The host half of an outward raster stage, ready for its kernel batch:
-/// each group's interior spans and capsules, and which groups are empty.
-pub(super) struct OutwardStage {
-    empty: Vec<bool>,
-    groups: Vec<(Vec<Span>, KernelPieces)>,
-}
+/// Result of one GPU down-sweep chunk: per-channel per-layer active cells and
+/// per-channel outgoing carry.
+pub(super) type DownSweepResult = (Vec<Vec<Option<Bits>>>, Vec<Bits>);
+
 /// One group's capsules in kernel ticks and the rows `[first, count]` each
 /// can reach.
 type KernelPieces = (Vec<[i64; 5]>, Vec<[u32; 2]>);
@@ -622,123 +640,302 @@ impl Raster<'_> {
         Ok(bits)
     }
 
+    /// Every cell touching any polygon at zero radius (`interior` plus exact
+    /// cell-segment intersections), writing directly into one pre-sized bitmap
+    /// without capsule splitting or intermediate span buffering.
+    pub(super) fn outward_zero(
+        &self,
+        polygons: &[&Polygon<f64>],
+    ) -> Result<Bits, ManufacturingError> {
+        if polygons.is_empty() {
+            return Ok(Bits::default());
+        }
+        let frame = &self.frame;
+        let mut r_min = frame.rows;
+        let mut r_max = 0usize;
+        let mut c_min = frame.cols;
+        let mut c_max = 0usize;
+        let mut any = false;
+        for polygon in polygons {
+            let (mut x0, mut y0, mut x1, mut y1) = (
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            );
+            for coord in std::iter::once(polygon.exterior())
+                .chain(polygon.interiors())
+                .flat_map(|ring| ring.0.iter())
+            {
+                if !(coord.x.is_finite() && coord.y.is_finite()) {
+                    return Err(error(
+                        ManufacturingErrorCode::NativeConditioningFailure,
+                        "support grid polygon has non-finite coordinates",
+                    ));
+                }
+                x0 = x0.min(coord.x);
+                y0 = y0.min(coord.y);
+                x1 = x1.max(coord.x);
+                y1 = y1.max(coord.y);
+            }
+            if x0 <= x1
+                && let (Some((cr0, cr1)), Some((cc0, cc1))) =
+                    (frame.touching(1, y0, y1), frame.touching(0, x0, x1))
+            {
+                r_min = r_min.min(cr0);
+                r_max = r_max.max(cr1);
+                c_min = c_min.min(cc0);
+                c_max = c_max.max(cc1);
+                any = true;
+            }
+        }
+        if !any {
+            return Ok(Bits::default());
+        }
+        let row0 = r_min;
+        let rows = r_max - r_min + 1;
+        let word0 = c_min / 64;
+        let width = c_max / 64 + 1 - word0;
+        let col_origin = word0 * 64;
+        let col_limit = col_origin + width * 64;
+        let mut data = self.zeroed(rows * width)?;
+        let mut crossings: Vec<(u32, f64)> = Vec::new();
+        let mut total_work = 0usize;
+        let centre = |x: f64| ((x - frame.origin[0]) / frame.cell - 0.5).ceil();
+        for polygon in polygons {
+            check_cancel(self.cancel)?;
+            crossings.clear();
+            for [a, b] in edges(polygon) {
+                if a[1] != b[1] {
+                    let (lo, hi) = (a[1].min(b[1]), a[1].max(b[1]));
+                    let first = ((lo - frame.origin[1]) / frame.cell - 1.5).ceil().max(0.0);
+                    let last = ((hi - frame.origin[1]) / frame.cell + 0.5)
+                        .ceil()
+                        .min(frame.rows as f64);
+                    if !(first.is_finite() && last.is_finite()) {
+                        return Err(error(
+                            ManufacturingErrorCode::NativeConditioningFailure,
+                            "support grid polygon has non-finite coordinates",
+                        ));
+                    }
+                    let (first, last) = (first as usize, last.max(0.0) as usize);
+                    if first < last {
+                        self.reserve(&mut crossings, last - first)?;
+                        total_work = total_work.saturating_add(last - first);
+                        let dx_over_dy = (b[0] - a[0]) / (b[1] - a[1]);
+                        for row in first..last {
+                            let y = frame.y(row as f64 + 0.5);
+                            if (a[1] <= y) == (b[1] <= y) {
+                                continue;
+                            }
+                            let x = a[0] + (y - a[1]) * dx_over_dy;
+                            crossings.push((row as u32, x));
+                        }
+                    }
+                }
+                let Some((er0, er1)) = frame.touching(1, a[1].min(b[1]), a[1].max(b[1])) else {
+                    continue;
+                };
+                let er0 = er0.max(row0);
+                let er1 = er1.min(row0 + rows - 1);
+                if er0 > er1 {
+                    continue;
+                }
+                total_work = total_work.saturating_add(er1 - er0 + 1);
+                if a[1] == b[1] {
+                    if let Some((ec0, ec1)) = frame.touching(0, a[0].min(b[0]), a[0].max(b[0])) {
+                        let from = ec0.max(col_origin);
+                        let to = (ec1 + 1).min(col_limit);
+                        if from < to {
+                            for row in er0..=er1 {
+                                let slice = &mut data[(row - row0) * width..][..width];
+                                set_range(slice, from - col_origin, to - col_origin);
+                            }
+                        }
+                    }
+                } else {
+                    let (p, q) = if a[1] < b[1] { (a, b) } else { (b, a) };
+                    let inv_dy = 1.0 / (q[1] - p[1]);
+                    let dx = q[0] - p[0];
+                    for row in er0..=er1 {
+                        let sy0 = frame.y(row as f64) - GUARD_MM;
+                        let sy1 = frame.y((row + 1) as f64) + GUARD_MM;
+                        let t0 = ((sy0 - p[1]) * inv_dy).clamp(0.0, 1.0);
+                        let t1 = ((sy1 - p[1]) * inv_dy).clamp(0.0, 1.0);
+                        let x0 = p[0] + dx * t0;
+                        let x1 = p[0] + dx * t1;
+                        if let Some((ec0, ec1)) = frame.touching(0, x0.min(x1), x0.max(x1)) {
+                            let from = ec0.max(col_origin);
+                            let to = (ec1 + 1).min(col_limit);
+                            if from < to {
+                                let slice = &mut data[(row - row0) * width..][..width];
+                                set_range(slice, from - col_origin, to - col_origin);
+                            }
+                        }
+                    }
+                }
+            }
+            crossings.sort_unstable_by(|p, q| p.0.cmp(&q.0).then(p.1.total_cmp(&q.1)));
+            let (pairs, odd) = crossings.as_chunks::<2>();
+            for &[(row, from), (other, to)] in pairs {
+                if row != other || !odd.is_empty() {
+                    return Err(error(
+                        ManufacturingErrorCode::NativeConditioningFailure,
+                        "support grid polygon ring is not closed",
+                    ));
+                }
+                let row = row as usize;
+                if row < row0 || row >= row0 + rows {
+                    continue;
+                }
+                let from = (centre(from).clamp(0.0, frame.cols as f64) as usize).max(col_origin);
+                let to = (centre(to).clamp(0.0, frame.cols as f64) as usize).min(col_limit);
+                if from < to {
+                    let slice = &mut data[(row - row0) * width..][..width];
+                    set_range(slice, from - col_origin, to - col_origin);
+                }
+            }
+        }
+        self.charge(total_work);
+        let mut bits = Bits {
+            row0,
+            word0,
+            width,
+            data,
+        };
+        bits.shrink();
+        Ok(bits)
+    }
+
+    fn union_many(&self, parts: &[Bits]) -> Result<Bits, ManufacturingError> {
+        let mut iter = parts.iter().filter(|b| !b.is_empty());
+        let Some(first) = iter.next() else {
+            return Ok(Bits::default());
+        };
+        let mut row0 = first.row0;
+        let mut row1 = first.row0 + first.rows();
+        let mut word0 = first.word0;
+        let mut word1 = first.word0 + first.width;
+        let mut count = 1usize;
+        for part in iter {
+            row0 = row0.min(part.row0);
+            row1 = row1.max(part.row0 + part.rows());
+            word0 = word0.min(part.word0);
+            word1 = word1.max(part.word0 + part.width);
+            count += 1;
+        }
+        if count == 1 {
+            return Ok(first.clone());
+        }
+        let width = word1 - word0;
+        let mut data = self.zeroed((row1 - row0) * width)?;
+        for part in parts.iter().filter(|b| !b.is_empty()) {
+            for r in 0..part.rows() {
+                let to = (part.row0 + r - row0) * width + part.word0 - word0;
+                for (dst, src) in data[to..to + part.width]
+                    .iter_mut()
+                    .zip(&part.data[r * part.width..(r + 1) * part.width])
+                {
+                    *dst |= src;
+                }
+            }
+        }
+        Ok(Bits {
+            row0,
+            word0,
+            width,
+            data,
+        })
+    }
+
+    /// [`Self::outward_zero`] over many polygon groups in parallel, splitting
+    /// large groups across polygon chunks so assemblies with few active groups
+    /// still saturate every worker thread.
+    pub(super) fn outward_zero_groups<'p, G: AsRef<[&'p Polygon<f64>]> + Sync>(
+        &self,
+        groups: &[G],
+    ) -> Result<Vec<Option<Bits>>, ManufacturingError> {
+        use rayon::prelude::*;
+        const POLY_CHUNK: usize = 4;
+        let working_set = crate::working_set::current();
+        let mut tasks: Vec<(usize, &[&'p Polygon<f64>])> = Vec::new();
+        let mut group_task_counts = vec![0usize; groups.len()];
+        for (group_idx, group) in groups.iter().enumerate() {
+            let slice = group.as_ref();
+            if slice.is_empty() {
+                continue;
+            }
+            for chunk in slice.chunks(POLY_CHUNK) {
+                tasks.push((group_idx, chunk));
+                group_task_counts[group_idx] += 1;
+            }
+        }
+        if tasks.is_empty() {
+            return Ok(vec![None; groups.len()]);
+        }
+        let built: Vec<Result<(usize, Bits), ManufacturingError>> = tasks
+            .into_par_iter()
+            .map(|(group_idx, slice)| {
+                crate::working_set::scope(working_set, || {
+                    Ok((group_idx, self.outward_zero(slice)?))
+                })
+            })
+            .collect();
+        let mut out: Vec<Option<Bits>> = vec![None; groups.len()];
+        let mut multi: Vec<Vec<Bits>> = group_task_counts
+            .iter()
+            .map(|&n| {
+                if n > 1 {
+                    Vec::with_capacity(n)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        for item in built {
+            let (group_idx, bits) = item?;
+            if bits.is_empty() {
+                continue;
+            }
+            if group_task_counts[group_idx] == 1 {
+                out[group_idx] = Some(bits);
+            } else {
+                multi[group_idx].push(bits);
+            }
+        }
+        let merged: Vec<Result<(usize, Bits), ManufacturingError>> = multi
+            .into_par_iter()
+            .enumerate()
+            .filter(|(_, parts)| !parts.is_empty())
+            .map(|(group_idx, mut parts)| {
+                crate::working_set::scope(working_set, || {
+                    let bits = if parts.len() == 1 {
+                        parts.pop().unwrap_or_default()
+                    } else {
+                        self.union_many(&parts)?
+                    };
+                    Ok((group_idx, bits))
+                })
+            })
+            .collect();
+        for item in merged {
+            let (group_idx, bits) = item?;
+            out[group_idx] = (!bits.is_empty()).then_some(bits);
+        }
+        Ok(out)
+    }
+
     /// Every cell touching any polygon or within `distance` of it.
     pub(super) fn outward<'p>(
         &self,
         polygons: impl IntoIterator<Item = &'p Polygon<f64>>,
         distance: f64,
     ) -> Result<Bits, ManufacturingError> {
+        if distance == 0.0 {
+            let polys: Vec<&Polygon<f64>> = polygons.into_iter().collect();
+            return self.outward_zero(&polys);
+        }
         self.dilated(polygons.into_iter().map(|polygon| (polygon, distance)))
-    }
-
-    /// [`Self::outward`] over many polygons in one kernel batch.
-    pub(super) fn outward_parallel(
-        &self,
-        polygons: &[&Polygon<f64>],
-        distance: f64,
-    ) -> Result<Bits, ManufacturingError> {
-        let mut groups = self.outward_groups(std::slice::from_ref(&polygons), distance)?;
-        Ok(groups.pop().flatten().unwrap_or_default())
-    }
-
-    /// [`Self::outward`] of each group of polygons, `None` for an empty
-    /// group, in one raster stage.
-    pub(super) fn outward_groups<'p, G: AsRef<[&'p Polygon<f64>]> + Sync>(
-        &self,
-        groups: &[G],
-        distance: f64,
-    ) -> Result<Vec<Option<Bits>>, ManufacturingError> {
-        let stage = self.outward_stage(groups, distance)?;
-        self.finish_outward(stage)
-    }
-
-    /// Like [`Self::outward_stage`], allowing each group to specify its own
-    /// dilation distance so mixed-distance work (clearance + zero-radius
-    /// section masks + per-void clearances) shares a single kernel batch.
-    pub(super) fn outward_stage_weighted<'p, G: AsRef<[&'p Polygon<f64>]> + Sync>(
-        &self,
-        groups: &[(G, f64)],
-    ) -> Result<OutwardStage, ManufacturingError> {
-        use rayon::prelude::*;
-        let working_set = crate::working_set::current();
-        let prepared: Vec<Result<(Vec<Span>, KernelPieces), ManufacturingError>> = groups
-            .par_iter()
-            .map(|(group, radius)| {
-                crate::working_set::scope(working_set, || {
-                    let mut spans = Vec::new();
-                    let mut crossings = Vec::new();
-                    let mut batch = Vec::new();
-                    for polygon in group.as_ref() {
-                        check_cancel(self.cancel)?;
-                        self.interior(polygon, &mut crossings, &mut spans)?;
-                        self.reserve(&mut batch, polygon.exterior().0.len())?;
-                        for [a, b] in edges(polygon) {
-                            self.reserve(&mut batch, 1)?;
-                            batch.push(CapsuleInput {
-                                a,
-                                b,
-                                radius: *radius,
-                            });
-                        }
-                    }
-                    let pieces = self.capsule_pieces(&batch)?;
-                    Ok((spans, pieces))
-                })
-            })
-            .collect();
-        Ok(OutwardStage {
-            empty: groups.iter().map(|(g, _)| g.as_ref().is_empty()).collect(),
-            groups: prepared.into_iter().collect::<Result<Vec<_>, _>>()?,
-        })
-    }
-
-    /// Like [`Self::outward_groups`], with a dilation distance per group in one
-    /// raster stage.
-    pub(super) fn outward_groups_weighted<'p, G: AsRef<[&'p Polygon<f64>]> + Sync>(
-        &self,
-        groups: &[(G, f64)],
-    ) -> Result<Vec<Option<Bits>>, ManufacturingError> {
-        let stage = self.outward_stage_weighted(groups)?;
-        self.finish_outward(stage)
-    }
-
-    /// The host half of [`Self::outward_groups`]: each group's interior
-    /// spans and kernel-ready capsules. It reads only its inputs, so a
-    /// caller may build the next stage while this one's kernel runs.
-    pub(super) fn outward_stage<'p, G: AsRef<[&'p Polygon<f64>]> + Sync>(
-        &self,
-        groups: &[G],
-        distance: f64,
-    ) -> Result<OutwardStage, ManufacturingError> {
-        Ok(OutwardStage {
-            empty: groups.iter().map(|g| g.as_ref().is_empty()).collect(),
-            groups: self.group_inputs(groups, distance)?,
-        })
-    }
-
-    /// The kernel half of [`Self::outward_groups`]: one batch for every
-    /// group's capsules, then each group's interior added.
-    pub(super) fn finish_outward(
-        &self,
-        stage: OutwardStage,
-    ) -> Result<Vec<Option<Bits>>, ManufacturingError> {
-        use rayon::prelude::*;
-        let working_set = crate::working_set::current();
-        let OutwardStage { empty, groups } = stage;
-        let built: Vec<Result<Option<Bits>, ManufacturingError>> = self
-            .dispatch(groups)?
-            .into_par_iter()
-            .zip(empty)
-            .map(|((inside, boundary), empty)| {
-                crate::working_set::scope(working_set, || {
-                    if empty {
-                        return Ok(None);
-                    }
-                    self.with_spans(boundary, &inside).map(Some)
-                })
-            })
-            .collect();
-        built.into_iter().collect()
     }
 
     /// Each group's interior spans (cells whose centre is inside one of its
@@ -1412,6 +1609,7 @@ impl Raster<'_> {
     ) -> Result<(), ManufacturingError> {
         let frame = &self.frame;
         crossings.clear();
+        let mut work = 0usize;
         for [a, b] in edges(polygon) {
             if a[1] == b[1] {
                 continue;
@@ -1434,7 +1632,7 @@ impl Raster<'_> {
                 continue;
             }
             self.reserve(crossings, last - first)?;
-            self.charge(last - first);
+            work = work.saturating_add(last - first);
             for row in first..last {
                 let y = frame.y(row as f64 + 0.5);
                 if (a[1] <= y) == (b[1] <= y) {
@@ -1444,6 +1642,7 @@ impl Raster<'_> {
                 crossings.push((row as u32, x));
             }
         }
+        self.charge(work);
         crossings.sort_unstable_by(|p, q| p.0.cmp(&q.0).then(p.1.total_cmp(&q.1)));
         let centre = |x: f64| ((x - frame.origin[0]) / frame.cell - 0.5).ceil();
         let (pairs, odd) = crossings.as_chunks::<2>();
@@ -1877,16 +2076,131 @@ impl Raster<'_> {
     }
 
     /// Cells whose closed distance to every cell outside the set exceeds
-    /// `radius`: the complement of the complement's dilation. The closed
-    /// distance disk is a union of horizontal runs per row offset, so the
-    /// erosion is the intersection of row-shifted horizontal erosions.
+    /// `radius`, computed by exact integer 2D EDT on CubeCL (bit-identical on
+    /// CPU and GPU).
     pub(super) fn erode(&self, bits: &Bits, radius: f64) -> Result<Bits, ManufacturingError> {
         if bits.is_empty() {
             return Ok(Bits::default());
         }
+        let r_cells = (radius / self.frame.cell).max(0.0);
+        let r2_max = (r_cells * r_cells).floor().min(f64::from(u32::MAX)) as u32;
+        let rows = bits.rows();
+        let cols = (bits.width * 64).min(self.frame.cols.saturating_sub(bits.word0 * 64));
+        if rows == 0 || cols == 0 {
+            return Ok(Bits::default());
+        }
+        if cols <= spiling_compute::MAX_EDT_DIM && rows <= spiling_compute::MAX_EDT_DIM {
+            self.charge(bits.data.len());
+            let mut out = spiling_compute::morph_closed_disk_groups(
+                &[spiling_compute::MorphGrid {
+                    cols,
+                    rows,
+                    words: &bits.data,
+                    r2_max,
+                }],
+                true,
+                self.cancel,
+            )
+            .map_err(map_compute_error)?;
+            let data = out.pop().unwrap_or_default();
+            (self.admit)(data.len().saturating_mul(8))?;
+            let mut result = Bits {
+                row0: bits.row0,
+                word0: bits.word0,
+                width: bits.width,
+                data,
+            };
+            result.shrink();
+            return Ok(result);
+        }
+        self.erode_host(bits, radius)
+    }
+
+    /// Batched closed-cell disk erosion of multiple optional grids by `radius`
+    /// in one CubeCL exact integer 2D EDT stage batch.
+    pub(super) fn erode_groups(
+        &self,
+        groups: &[Option<&Bits>],
+        radius: f64,
+    ) -> Result<Vec<Option<Bits>>, ManufacturingError> {
+        use rayon::prelude::*;
+        let working_set = crate::working_set::current();
+        let r_cells = (radius / self.frame.cell).max(0.0);
+        let r2_max = (r_cells * r_cells).floor().min(f64::from(u32::MAX)) as u32;
+        struct Job<'a> {
+            index: usize,
+            bits: &'a Bits,
+            rows: usize,
+            cols: usize,
+        }
+        let mut out: Vec<Option<Bits>> = vec![None; groups.len()];
+        let mut jobs: Vec<Job<'_>> = Vec::new();
+        for (index, &maybe_bits) in groups.iter().enumerate() {
+            let Some(bits) = maybe_bits else {
+                continue;
+            };
+            if bits.is_empty() {
+                continue;
+            }
+            let rows = bits.rows();
+            let cols = (bits.width * 64).min(self.frame.cols.saturating_sub(bits.word0 * 64));
+            if rows == 0 || cols == 0 {
+                continue;
+            }
+            if cols > spiling_compute::MAX_EDT_DIM || rows > spiling_compute::MAX_EDT_DIM {
+                let eroded = self.erode_host(bits, radius)?;
+                out[index] = (!eroded.is_empty()).then_some(eroded);
+                continue;
+            }
+            self.charge(bits.data.len());
+            jobs.push(Job {
+                index,
+                bits,
+                rows,
+                cols,
+            });
+        }
+        if jobs.is_empty() {
+            return Ok(out);
+        }
+        let morphs: Vec<spiling_compute::MorphGrid<'_>> = jobs
+            .iter()
+            .map(|job| spiling_compute::MorphGrid {
+                cols: job.cols,
+                rows: job.rows,
+                words: &job.bits.data,
+                r2_max,
+            })
+            .collect();
+        let eroded = spiling_compute::morph_closed_disk_groups(&morphs, true, self.cancel)
+            .map_err(map_compute_error)?;
+        let built: Vec<Result<(usize, Bits), ManufacturingError>> = jobs
+            .into_par_iter()
+            .zip(eroded)
+            .map(|(job, data)| {
+                crate::working_set::scope(working_set, || {
+                    (self.admit)(data.len().saturating_mul(8))?;
+                    let mut result = Bits {
+                        row0: job.bits.row0,
+                        word0: job.bits.word0,
+                        width: job.bits.width,
+                        data,
+                    };
+                    result.shrink();
+                    Ok((job.index, result))
+                })
+            })
+            .collect();
+        for item in built {
+            let (index, bits) = item?;
+            out[index] = (!bits.is_empty()).then_some(bits);
+        }
+        Ok(out)
+    }
+
+    fn erode_host(&self, bits: &Bits, radius: f64) -> Result<Bits, ManufacturingError> {
         let reach = structuring(radius / self.frame.cell);
         let (width, rows) = (bits.width, bits.rows());
-        // Horizontal erosion of every row at each distinct extent.
         let mut extents: Vec<usize> = reach.clone();
         extents.dedup();
         let mut horizontal: Vec<Vec<u64>> = Vec::new();
@@ -1944,6 +2258,115 @@ impl Raster<'_> {
         if bits.is_empty() || radius <= 0.0 {
             return Ok(bits.clone());
         }
+        Ok(self
+            .dilate_groups_weighted(&[(Some(bits), radius)])?
+            .pop()
+            .flatten()
+            .unwrap_or_default())
+    }
+
+    /// Batched closed-cell disk dilation of multiple optional grids in one
+    /// CubeCL exact integer 2D EDT launch.
+    pub(super) fn dilate_groups_weighted(
+        &self,
+        groups: &[(Option<&Bits>, f64)],
+    ) -> Result<Vec<Option<Bits>>, ManufacturingError> {
+        use rayon::prelude::*;
+        let working_set = crate::working_set::current();
+        let frame_words = self.frame.cols.div_ceil(64);
+        struct Padded {
+            index: usize,
+            row0: usize,
+            word0: usize,
+            width: usize,
+            rows: usize,
+            cols: usize,
+            r2_max: u32,
+            source: Vec<u64>,
+        }
+        let mut out: Vec<Option<Bits>> = vec![None; groups.len()];
+        let mut jobs: Vec<Padded> = Vec::new();
+        for (index, &(bits, radius)) in groups.iter().enumerate() {
+            let Some(bits) = bits else {
+                continue;
+            };
+            if bits.is_empty() {
+                continue;
+            }
+            if radius <= 0.0 {
+                out[index] = Some(bits.clone());
+                continue;
+            }
+            let r_cells = radius / self.frame.cell;
+            let r2_max = (r_cells * r_cells).floor().min(f64::from(u32::MAX)) as u32;
+            let pad = (r_cells.floor() as usize).saturating_add(1);
+            let pad_words = pad.div_ceil(64);
+            let row0 = bits.row0.saturating_sub(pad);
+            let row1 = (bits.row0 + bits.rows() + pad).min(self.frame.rows);
+            let word0 = bits.word0.saturating_sub(pad_words);
+            let word1 = (bits.word0 + bits.width + pad_words).min(frame_words);
+            let (rows, width) = (row1 - row0, word1 - word0);
+            let cols = (word1 * 64).min(self.frame.cols) - word0 * 64;
+            if cols > spiling_compute::MAX_EDT_DIM || rows > spiling_compute::MAX_EDT_DIM {
+                out[index] = Some(self.dilate_host(bits, radius)?);
+                continue;
+            }
+            let mut source = self.zeroed(rows * width)?;
+            for r in 0..bits.rows() {
+                let to = (bits.row0 + r - row0) * width + bits.word0 - word0;
+                source[to..to + bits.width]
+                    .copy_from_slice(&bits.data[r * bits.width..(r + 1) * bits.width]);
+            }
+            jobs.push(Padded {
+                index,
+                row0,
+                word0,
+                width,
+                rows,
+                cols,
+                r2_max,
+                source,
+            });
+        }
+        if jobs.is_empty() {
+            return Ok(out);
+        }
+        let morphs: Vec<spiling_compute::MorphGrid<'_>> = jobs
+            .iter()
+            .map(|job| spiling_compute::MorphGrid {
+                cols: job.cols,
+                rows: job.rows,
+                words: &job.source,
+                r2_max: job.r2_max,
+            })
+            .collect();
+        let dilated = spiling_compute::morph_closed_disk_groups(&morphs, false, self.cancel)
+            .map_err(map_compute_error)?;
+        let built: Vec<Result<(usize, Bits), ManufacturingError>> = jobs
+            .into_par_iter()
+            .zip(dilated)
+            .map(|(job, data)| {
+                crate::working_set::scope(working_set, || {
+                    (self.admit)(data.len().saturating_mul(8))?;
+                    let mut result = Bits {
+                        row0: job.row0,
+                        word0: job.word0,
+                        width: job.width,
+                        data,
+                    };
+                    result.shrink();
+                    Ok((job.index, result))
+                })
+            })
+            .collect();
+        for item in built {
+            let (index, bits) = item?;
+            out[index] = (!bits.is_empty()).then_some(bits);
+        }
+        Ok(out)
+    }
+
+    fn dilate_host(&self, bits: &Bits, radius: f64) -> Result<Bits, ManufacturingError> {
         let reach = structuring(radius / self.frame.cell);
         let extent = reach.iter().copied().max().unwrap_or(0);
         let frame_words = self.frame.cols.div_ceil(64);
@@ -2012,6 +2435,252 @@ impl Raster<'_> {
         };
         result.shrink();
         Ok(result)
+    }
+
+    /// Execute a non-tree support down-pass chunk completely on the compute
+    /// device: dilates raw occupancy masks in VRAM via exact 2D integer EDT
+    /// and carries every channel top-down across `layers` layers with one
+    /// readback.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn down_sweep_chunk_gpu(
+        &self,
+        layers: usize,
+        distance: f64,
+        carried: &[Bits],
+        fresh_raw: &[Option<Bits>],
+        near_raw: &[Option<Bits>],
+        near_for_layer: &[Option<usize>],
+        materials: &[Bits],
+        mat_slots: &[u32],
+        seeds_by_ch_layer: &[Option<&Bits>],
+        voids_unique: &[Bits],
+        void_slots: &[u32],
+    ) -> Result<Option<DownSweepResult>, ManufacturingError> {
+        use rayon::prelude::*;
+        let working_set = crate::working_set::current();
+        let channels = carried.len();
+        if layers == 0 || channels == 0 {
+            return Ok(Some((vec![vec![None; layers]; channels], carried.to_vec())));
+        }
+        // Bounding window of cells that can possibly be active in this chunk:
+        // carry_in union every entering seed.
+        let mut win: Option<(usize, usize, usize, usize)> = None;
+        let mut include = |bits: &Bits| {
+            if bits.is_empty() {
+                return;
+            }
+            let r0 = bits.row0;
+            let r1 = bits.row0 + bits.rows();
+            let w0 = bits.word0;
+            let w1 = bits.word0 + bits.width;
+            win = Some(match win {
+                None => (r0, r1, w0, w1),
+                Some((ar0, ar1, aw0, aw1)) => (ar0.min(r0), ar1.max(r1), aw0.min(w0), aw1.max(w1)),
+            });
+        };
+        for c in carried {
+            include(c);
+        }
+        for s in seeds_by_ch_layer.iter().flatten() {
+            include(s);
+        }
+        let Some((r0, r1, w0, w1)) = win else {
+            return Ok(Some((
+                vec![vec![None; layers]; channels],
+                vec![Bits::default(); channels],
+            )));
+        };
+        let r_cells = (distance / self.frame.cell).max(0.0);
+        let r2_max = (r_cells * r_cells).floor().min(f64::from(u32::MAX)) as u32;
+        let pad = (r_cells.floor() as usize).saturating_add(1);
+        let pad_words = pad.div_ceil(64);
+        let frame_words = self.frame.cols.div_ceil(64);
+        let row0 = r0.saturating_sub(pad);
+        let row1 = (r1 + pad).min(self.frame.rows);
+        let word0 = w0.saturating_sub(pad_words);
+        let word1 = (w1 + pad_words).min(frame_words);
+        let rows = row1 - row0;
+        let width = word1 - word0;
+        let cols = (word1 * 64).min(self.frame.cols) - word0 * 64;
+        if cols > spiling_compute::MAX_EDT_DIM || rows > spiling_compute::MAX_EDT_DIM {
+            return Ok(None);
+        }
+        let wpl = rows * width;
+
+        let copy_into = |dst: &mut [u64], src: &Bits| {
+            if src.is_empty() {
+                return;
+            }
+            let sr0 = src.row0.max(row0);
+            let sr1 = (src.row0 + src.rows()).min(row1);
+            let sw0 = src.word0.max(word0);
+            let sw1 = (src.word0 + src.width).min(word1);
+            if sr0 >= sr1 || sw0 >= sw1 {
+                return;
+            }
+            let span = sw1 - sw0;
+            for r in sr0..sr1 {
+                let d_off = (r - row0) * width + (sw0 - word0);
+                let s_off = (r - src.row0) * src.width + (sw0 - src.word0);
+                dst[d_off..d_off + span].copy_from_slice(&src.data[s_off..s_off + span]);
+            }
+        };
+
+        // Pack unique non-empty raw occupancy slots (fresh + deduplicated near).
+        let mut raw_occ_refs: Vec<&Bits> = Vec::new();
+        let mut fresh_slots = vec![u32::MAX; layers];
+        let mut near_slots = vec![u32::MAX; layers];
+        for (l, bits) in fresh_raw.iter().enumerate() {
+            if let Some(bits) = bits
+                && !bits.is_empty()
+            {
+                fresh_slots[l] = raw_occ_refs.len() as u32;
+                raw_occ_refs.push(bits);
+            }
+        }
+        let mut near_occ_slot: Vec<u32> = vec![u32::MAX; near_raw.len()];
+        for (idx, bits) in near_raw.iter().enumerate() {
+            if let Some(bits) = bits
+                && !bits.is_empty()
+            {
+                near_occ_slot[idx] = raw_occ_refs.len() as u32;
+                raw_occ_refs.push(bits);
+            }
+        }
+        for (l, &maybe_idx) in near_for_layer.iter().enumerate() {
+            if let Some(idx) = maybe_idx {
+                near_slots[l] = near_occ_slot[idx];
+            }
+        }
+        let mut seed_refs: Vec<&Bits> = Vec::new();
+        let mut seed_slots = vec![u32::MAX; channels * layers];
+        for (idx, bits) in seeds_by_ch_layer.iter().enumerate() {
+            if let Some(bits) = bits
+                && !bits.is_empty()
+            {
+                seed_slots[idx] = seed_refs.len() as u32;
+                seed_refs.push(bits);
+            }
+        }
+
+        let total_stage_words = (raw_occ_refs.len()
+            + materials.len()
+            + seed_refs.len()
+            + voids_unique.len()
+            + channels
+            + channels * layers)
+            .saturating_mul(wpl);
+        (self.admit)(total_stage_words.saturating_mul(8))?;
+        self.charge(total_stage_words);
+
+        let mut raw_occ_words = self.zeroed(raw_occ_refs.len() * wpl)?;
+        for (slot, bits) in raw_occ_refs.iter().enumerate() {
+            copy_into(&mut raw_occ_words[slot * wpl..(slot + 1) * wpl], bits);
+        }
+        let mut material_words = self.zeroed(materials.len() * wpl)?;
+        for (slot, bits) in materials.iter().enumerate() {
+            copy_into(&mut material_words[slot * wpl..(slot + 1) * wpl], bits);
+        }
+        let mut seed_words = self.zeroed(seed_refs.len() * wpl)?;
+        for (slot, bits) in seed_refs.iter().enumerate() {
+            copy_into(&mut seed_words[slot * wpl..(slot + 1) * wpl], bits);
+        }
+        let mut void_words = self.zeroed(voids_unique.len() * wpl)?;
+        for (slot, bits) in voids_unique.iter().enumerate() {
+            copy_into(&mut void_words[slot * wpl..(slot + 1) * wpl], bits);
+        }
+        let mut carry_in_words = self.zeroed(channels * wpl)?;
+        for (c, bits) in carried.iter().enumerate() {
+            copy_into(&mut carry_in_words[c * wpl..(c + 1) * wpl], bits);
+        }
+
+        let active_flat = spiling_compute::support_down_sweep_chunk(
+            &spiling_compute::DownSweepChunk {
+                cols,
+                rows,
+                layers,
+                channels,
+                dilate_r2_max: r2_max,
+                raw_occ_count: raw_occ_refs.len(),
+                raw_occ_words: &raw_occ_words,
+                material_words: &material_words,
+                seed_words: &seed_words,
+                void_words: &void_words,
+                carry_in_words: &carry_in_words,
+                fresh_slots: &fresh_slots,
+                near_slots: &near_slots,
+                mat_slots,
+                seed_slots: &seed_slots,
+                void_slots,
+            },
+            self.cancel,
+        )
+        .map_err(map_compute_error)?;
+        drop((
+            raw_occ_words,
+            material_words,
+            seed_words,
+            void_words,
+            carry_in_words,
+        ));
+
+        let total_out = channels * layers;
+        let unpacked: Vec<Result<Option<Bits>, ManufacturingError>> = (0..total_out)
+            .into_par_iter()
+            .map(|idx| {
+                crate::working_set::scope(working_set, || {
+                    let slice = &active_flat[idx * wpl..(idx + 1) * wpl];
+                    if slice.iter().all(|&w| w == 0) {
+                        return Ok(None);
+                    }
+                    // Find tight bounding rows and words before copying so we
+                    // only allocate the live window.
+                    let mut first_r = rows;
+                    let mut last_r = 0usize;
+                    let mut first_w = width;
+                    let mut last_w = 0usize;
+                    for r in 0..rows {
+                        let row_slice = &slice[r * width..(r + 1) * width];
+                        for (w, &val) in row_slice.iter().enumerate() {
+                            if val != 0 {
+                                first_r = first_r.min(r);
+                                last_r = last_r.max(r);
+                                first_w = first_w.min(w);
+                                last_w = last_w.max(w);
+                            }
+                        }
+                    }
+                    let new_rows = last_r - first_r + 1;
+                    let new_width = last_w - first_w + 1;
+                    let len = new_rows * new_width;
+                    let mut data = Vec::new();
+                    self.reserve(&mut data, len)?;
+                    for r in first_r..=last_r {
+                        data.extend_from_slice(&slice[r * width + first_w..=r * width + last_w]);
+                    }
+                    Ok(Some(Bits {
+                        row0: row0 + first_r,
+                        word0: word0 + first_w,
+                        width: new_width,
+                        data,
+                    }))
+                })
+            })
+            .collect();
+
+        let mut per_ch: Vec<Vec<Option<Bits>>> =
+            (0..channels).map(|_| Vec::with_capacity(layers)).collect();
+        let mut iter = unpacked.into_iter();
+        for ch_layers in &mut per_ch {
+            for _ in 0..layers {
+                ch_layers.push(iter.next().expect("exact output count")?);
+            }
+        }
+        let carry_out = per_ch
+            .iter()
+            .map(|ch_layers| ch_layers[0].clone().unwrap_or_default())
+            .collect();
+        Ok(Some((per_ch, carry_out)))
     }
 
     /// The cells of `bits` inside `other`'s window grown by `pad` (whole
@@ -2190,6 +2859,15 @@ impl Raster<'_> {
     pub(super) fn contour(&self, bits: &Bits) -> Result<MultiPolygon<f64>, ManufacturingError> {
         let core = self.erode(bits, self.frame.cell)?;
         self.polygons(&core, false, 1.0)
+    }
+
+    /// [`Self::contour`] from an already one-cell-eroded `core` grid, so
+    /// callers can batch all erosions in one [`Self::erode_groups`] launch.
+    pub(super) fn contour_from_eroded(
+        &self,
+        core: &Bits,
+    ) -> Result<MultiPolygon<f64>, ManufacturingError> {
+        self.polygons(core, false, 1.0)
     }
 
     /// Polygons on the boundary of the cell set itself: trace cell-edge
@@ -2383,6 +3061,19 @@ impl Raster<'_> {
             rings.push(ring);
         }
         Ok(rings)
+    }
+}
+
+fn map_compute_error(failure: spiling_compute::ComputeError) -> ManufacturingError {
+    match failure {
+        spiling_compute::ComputeError::Cancelled => error(
+            ManufacturingErrorCode::Cancelled,
+            "support compute batch cancelled",
+        ),
+        other => error(
+            ManufacturingErrorCode::NativeConditioningFailure,
+            format!("support compute batch: {other}"),
+        ),
     }
 }
 

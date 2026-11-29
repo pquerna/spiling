@@ -535,13 +535,16 @@ struct SpanSource<'a> {
     owned_bytes: usize,
 }
 
-/// One descending chunk's wide part, ready for its ordered carry: its
-/// raster stage holds each layer's fresh occupancy, then the clearance of
-/// the pieces that can trim each layer's entering seeds, built but not yet
-/// dispatched, so the next chunk's stage builds while this one's kernel runs.
+/// One descending chunk's wide part, ready for its ordered carry: zero-radius
+/// occupancy rasters (`fresh_raw`, `near_raw`, and section `materials`) built
+/// in parallel on the host so the consumer dilates and sweeps them directly on
+/// the compute device without capsule splitting or intermediate host readbacks.
 struct Prepared {
     window: Window,
-    stage: super::grid::OutwardStage,
+    fresh_raw: Vec<Option<Bits>>,
+    near_raw: Vec<Option<Bits>>,
+    near_for_layer: Vec<Option<usize>>,
+    chunk_materials: Vec<Option<Bits>>,
     material_spans: Vec<usize>,
     charged: usize,
     load: std::time::Duration,
@@ -934,7 +937,15 @@ impl Sweep<'_> {
                     }
                 }
                 if !void_groups.is_empty() {
-                    let built = raster.outward_groups_weighted(&void_groups)?;
+                    let polys: Vec<[&Polygon<f64>; 1]> =
+                        void_groups.iter().map(|&(p, _)| p).collect();
+                    let raw = raster.outward_zero_groups(&polys)?;
+                    let weighted: Vec<(Option<&Bits>, f64)> = raw
+                        .iter()
+                        .zip(&void_groups)
+                        .map(|(bits, &(_, dist))| (bits.as_ref(), dist))
+                        .collect();
+                    let built = raster.dilate_groups_weighted(&weighted)?;
                     for (ordinal, bits) in void_ordinals.into_iter().zip(built) {
                         if let Some(bits) = &bits {
                             hold(bits)?;
@@ -995,23 +1006,26 @@ impl Sweep<'_> {
                 let t0 = std::time::Instant::now();
                 let count = hi - lo + 1;
                 let mut material_spans = Vec::new();
-                let stage = {
-                    let mut batches: Vec<(Vec<&Polygon<f64>>, f64)> =
-                        (0..2 * count).map(|_| (Vec::new(), distance)).collect();
+                let mut near_for_layer: Vec<Option<usize>> = vec![None; count];
+                let near_count;
+                let mut raw_all = {
+                    let mut batches: Vec<Vec<&Polygon<f64>>> =
+                        (0..count).map(|_| Vec::new()).collect();
                     for piece in window.iter().flat_map(|(_, pieces)| pieces.iter()) {
                         if let Some(first) = piece.first
                             && (lo..=hi).contains(&first)
                             && envelope[first].is_some_and(|reach| rects_meet(piece.reach, reach))
                             && potential[(max_top - hi) / CHUNK].meets_rect(&cells, piece.reach)
                         {
-                            raster.reserve(&mut batches[first - lo].0, 1)?;
-                            batches[first - lo].0.push(&piece.polygon);
+                            raster.reserve(&mut batches[first - lo], 1)?;
+                            batches[first - lo].push(&piece.polygon);
                         }
                     }
                     // An entering seed needs every piece of its slab whose
-                    // clearance reaches it. Seeds are final before the pass, so
-                    // the same raster stage builds that clearance; a piece
-                    // reaching only the seeds' extent trims no seed cell.
+                    // clearance reaches it. Deduplicate identical piece lists
+                    // across layers of the chunk so each distinct mask is
+                    // rasterized and dilated once.
+                    let mut near_keys: Vec<Vec<(usize, usize)>> = Vec::new();
                     for l in lo..=hi {
                         let Some(reach) = seed_reach[l] else {
                             continue;
@@ -1022,42 +1036,67 @@ impl Sweep<'_> {
                         }
                         let slab = slabs[l];
                         let spans = slab_spans(source.sections, l);
-                        for piece in window
-                            .iter()
-                            .filter(|(span, _)| spans.contains(span))
-                            .flat_map(|(_, pieces)| pieces.iter())
+                        let mut key: Vec<(usize, usize)> = Vec::new();
+                        let mut polys: Vec<&Polygon<f64>> = Vec::new();
+                        for (span_idx, pieces) in
+                            window.iter().filter(|(span, _)| spans.contains(span))
                         {
-                            if piece.scope[0] <= slab[1]
-                                && piece.scope[1] >= slab[0]
-                                && rects_meet(piece.reach, reach)
-                            {
-                                raster.reserve(&mut batches[count + l - lo].0, 1)?;
-                                batches[count + l - lo].0.push(&piece.polygon);
+                            for (piece_idx, piece) in pieces.iter().enumerate() {
+                                if piece.scope[0] <= slab[1]
+                                    && piece.scope[1] >= slab[0]
+                                    && rects_meet(piece.reach, reach)
+                                {
+                                    key.push((*span_idx, piece_idx));
+                                    raster.reserve(&mut polys, 1)?;
+                                    polys.push(&piece.polygon);
+                                }
                             }
                         }
+                        if !key.is_empty() {
+                            let idx = if let Some(pos) = near_keys.iter().position(|k| *k == key) {
+                                pos
+                            } else {
+                                let pos = near_keys.len();
+                                near_keys.push(key);
+                                batches.push(polys);
+                                pos
+                            };
+                            near_for_layer[l - lo] = Some(idx);
+                        }
                     }
+                    near_count = near_keys.len();
                     for &span in &material_spans {
-                        batches.push((source.sections[span].material.0.iter().collect(), 0.0));
+                        batches.push(source.sections[span].material.0.iter().collect());
                     }
-                    raster.outward_stage_weighted(&batches)?
+                    raster.outward_zero_groups(&batches)?
                 };
+                let chunk_materials = raw_all.split_off(count + near_count);
+                let near_raw = raw_all.split_off(count);
+                let fresh_raw = raw_all;
                 Ok(Prepared {
                     window: window.clone(),
-                    stage,
+                    fresh_raw,
+                    near_raw,
+                    near_for_layer,
+                    chunk_materials,
                     material_spans,
                     charged,
                     load,
                     rasterize: t0.elapsed(),
                 })
             };
-            // Thin part: the chunk's kernel batch, then the carry in layer
-            // order.
+            // Thin part: device-resident dilation + Z-column carry when no
+            // trees are active in the chunk, otherwise batched EDT dilation +
+            // tree-aware carry in layer order.
             let consume = |(lo, hi): (usize, usize),
                            prepared: Prepared|
              -> Result<(), ManufacturingError> {
                 let Prepared {
                     window,
-                    stage,
+                    fresh_raw,
+                    near_raw,
+                    near_for_layer,
+                    mut chunk_materials,
                     material_spans,
                     charged,
                     load,
@@ -1066,19 +1105,146 @@ impl Sweep<'_> {
                 charge_owned_work(work, self.foreign_work, charged, cancel)?;
                 down_load += load;
                 down_fresh += rasterize;
-                let t0 = std::time::Instant::now();
                 let count = hi - lo + 1;
-                let mut fresh = raster.finish_outward(stage)?;
-                let mut chunk_materials = fresh.split_off(2 * count);
-                let mut near = fresh.split_off(count);
-                for bits in fresh.iter().chain(&near).chain(&chunk_materials).flatten() {
+                let tree_possible = !roofs.is_empty()
+                    || !forest.is_empty()
+                    || (lo..=hi).any(|l| {
+                        layers[l].z_mm > TREE_MIN_HEIGHT_MM
+                            && channels[0].seeds[l].as_ref().is_some_and(|seed| {
+                                seed.any_cell(|c, r| {
+                                    guide.reach(l, cells.centre(c, r)) >= params.tip
+                                })
+                            })
+                    });
+                if !tree_possible {
+                    let t0 = std::time::Instant::now();
+                    let n_channels = tree_at;
+                    let mut owned_seeds: Vec<Option<Bits>> = Vec::with_capacity(n_channels * count);
+                    for channel in &mut channels[..n_channels] {
+                        for slot in &mut channel.seeds[lo..=hi] {
+                            owned_seeds.push(slot.take());
+                        }
+                    }
+                    let seeds_refs: Vec<Option<&Bits>> =
+                        owned_seeds.iter().map(Option::as_ref).collect();
+                    let mut materials_vec: Vec<Bits> = Vec::with_capacity(material_spans.len());
+                    let mut span_to_mat: Vec<(usize, u32)> = Vec::new();
+                    for (&span, maybe_bits) in material_spans.iter().zip(chunk_materials.iter_mut())
+                    {
+                        if let Some(bits) = maybe_bits.take() {
+                            span_to_mat.push((span, materials_vec.len() as u32));
+                            materials_vec.push(bits);
+                        }
+                    }
+                    let mut mat_slots = vec![u32::MAX; count];
+                    for l in lo..=hi {
+                        if seed_reach[l].is_some() {
+                            let span = span_at(self.sections, l as u32);
+                            if let Some(&(_, slot)) = span_to_mat.iter().find(|&&(s, _)| s == span)
+                            {
+                                mat_slots[l - lo] = slot;
+                            }
+                        }
+                    }
+                    // Pre-union active voids per (channel, layer), deduplicated
+                    // by the sorted void-ordinal set so layers sharing voids
+                    // reuse one device slot.
+                    let mut void_keys: Vec<Vec<usize>> = Vec::new();
+                    let mut voids_unique: Vec<Bits> = Vec::new();
+                    let mut void_slots = vec![u32::MAX; n_channels * count];
+                    for (c, channel) in channels[..n_channels].iter().enumerate() {
+                        for l in lo..=hi {
+                            let slab = slabs[l];
+                            let mut active_ords = Vec::new();
+                            for (ordinal, scope) in scopes.iter().enumerate() {
+                                if channel.relieved == Some(ordinal)
+                                    || !void_reaches_corridor(&scope.height, slab[0], slab[1])
+                                {
+                                    continue;
+                                }
+                                if matches!(&voids[ordinal], Some(Some(_))) {
+                                    active_ords.push(ordinal);
+                                }
+                            }
+                            if active_ords.is_empty() {
+                                continue;
+                            }
+                            let slot = if let Some(pos) =
+                                void_keys.iter().position(|k| *k == active_ords)
+                            {
+                                pos as u32
+                            } else {
+                                let mut combined = Bits::default();
+                                for &ord in &active_ords {
+                                    if let Some(Some(bits)) = &voids[ord] {
+                                        combined = raster.union(&combined, bits)?;
+                                    }
+                                }
+                                let pos = voids_unique.len() as u32;
+                                void_keys.push(active_ords);
+                                voids_unique.push(combined);
+                                pos
+                            };
+                            void_slots[c * count + (l - lo)] = slot;
+                        }
+                    }
+                    let gpu_result = raster.down_sweep_chunk_gpu(
+                        count,
+                        distance,
+                        &carried[..n_channels],
+                        &fresh_raw,
+                        &near_raw,
+                        &near_for_layer,
+                        &materials_vec,
+                        &mat_slots,
+                        &seeds_refs,
+                        &voids_unique,
+                        &void_slots,
+                    )?;
+                    down_dispatch += t0.elapsed();
+                    if let Some((per_ch, carry_out)) = gpu_result {
+                        for (c, (ch_layers, carry)) in per_ch.into_iter().zip(carry_out).enumerate()
+                        {
+                            carried[c] = carry;
+                            for (offset, maybe_active) in ch_layers.into_iter().enumerate() {
+                                if let Some(active) = maybe_active {
+                                    hold(&active)?;
+                                    channels[c].active[lo + offset] = Some(active);
+                                }
+                            }
+                        }
+                        charge(work)?;
+                        return Ok(());
+                    }
+                    // Restore seeds if frame exceeded MAX_EDT_DIM and fell back.
+                    let mut restore = owned_seeds.into_iter();
+                    for channel in &mut channels[..n_channels] {
+                        for slot in &mut channel.seeds[lo..=hi] {
+                            *slot = restore.next().flatten();
+                        }
+                    }
+                }
+                let t0 = std::time::Instant::now();
+                let weighted: Vec<(Option<&Bits>, f64)> = fresh_raw
+                    .iter()
+                    .chain(&near_raw)
+                    .map(|bits| (bits.as_ref(), distance))
+                    .collect();
+                let mut fresh = raster.dilate_groups_weighted(&weighted)?;
+                let near_dilated = fresh.split_off(count);
+                for bits in fresh
+                    .iter()
+                    .chain(&near_dilated)
+                    .chain(&chunk_materials)
+                    .flatten()
+                {
                     hold(bits)?;
                 }
                 down_dispatch += t0.elapsed();
                 for l in (lo..=hi).rev() {
                     check_cancel(cancel)?;
                     let fresh = fresh[l - lo].take();
-                    let near = near[l - lo].take();
+                    let near = near_for_layer[l - lo].and_then(|idx| near_dilated[idx].as_ref());
                     let mut seeds: Vec<Option<Bits>> = channels
                         .iter_mut()
                         .map(|channel| channel.seeds[l].take())
@@ -1126,14 +1292,11 @@ impl Sweep<'_> {
                         for seed in seeds.iter_mut().flatten() {
                             seed.subtract(material);
                         }
-                        if let Some(clearance) = &near {
+                        if let Some(clearance) = near {
                             for seed in seeds.iter_mut().flatten() {
                                 seed.subtract(clearance);
                             }
                         }
-                    }
-                    if let Some(bits) = &near {
-                        release(bits);
                     }
                     // A tree overhang leaves the ordinary channel at its contact
                     // top: it carries as a roof through the interface band, then
@@ -1315,7 +1478,8 @@ impl Sweep<'_> {
                                 let bits = if near.is_empty() {
                                     Bits::default()
                                 } else {
-                                    raster.outward_parallel(&near, distance)?
+                                    let raw = raster.outward_zero(&near)?;
+                                    raster.dilate(&raw, distance)?
                                 };
                                 hold(&bits)?;
                                 tree_near = Some((key, bits));
@@ -1343,7 +1507,7 @@ impl Sweep<'_> {
                     }
                     charge(work)?;
                 }
-                for bits in chunk_materials.into_iter().flatten() {
+                for bits in near_dilated.into_iter().chain(chunk_materials).flatten() {
                     release(&bits);
                 }
                 Ok(())
@@ -1619,11 +1783,16 @@ impl Sweep<'_> {
             use rayon::prelude::*;
             let working_set = crate::working_set::current();
             let raster = &raster;
-            relieved
+            let column_refs: Vec<Option<&Bits>> =
+                relieved.iter().map(|(_, _, col)| Some(col)).collect();
+            let eroded = raster.erode_groups(&column_refs, cells.cell())?;
+            let empty = Bits::default();
+            eroded
                 .par_iter()
-                .map(|(_, _, column)| {
+                .map(|core| {
                     crate::working_set::scope(working_set, || {
-                        let mut material = raster.contour(column)?;
+                        let mut material =
+                            raster.contour_from_eroded(core.as_ref().unwrap_or(&empty))?;
                         region::canonicalize(&mut material);
                         region::check_size(&material)?;
                         Ok(OwnedMaterial::new(material))

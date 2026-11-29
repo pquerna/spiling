@@ -13,7 +13,9 @@ mod storage_os;
 mod vfs;
 
 pub use model::*;
-pub use sqlite::{Capture, Container, Publication, PublicationOutcome, StorageStats};
+pub use sqlite::{
+    Capture, Container, Publication, PublicationOutcome, StorageStats, VerifiedChunk,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

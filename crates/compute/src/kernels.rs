@@ -148,7 +148,7 @@ pub(crate) fn cpu_units(client: &Client) -> u32 {
 
 /// Cubes and units for `work` grid-stride items: one cube of every core on
 /// the CPU, 64-unit cubes on a GPU.
-fn launch_shape(client: &Client, cpu: bool, work: usize) -> (CubeCount, CubeDim) {
+pub(crate) fn launch_shape(client: &Client, cpu: bool, work: usize) -> (CubeCount, CubeDim) {
     if cpu {
         (
             CubeCount::Static(1, 1, 1),

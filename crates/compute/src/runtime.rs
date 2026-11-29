@@ -987,6 +987,249 @@ fn capsule_segment(
     Ok(masks)
 }
 
+/// Cells one EDT/morphology segment holds at most, unless one group is larger.
+const EDT_SEGMENT_CELLS: usize = 1 << 23;
+
+fn pack_u64s_to_u32(words: &[u64], out: &mut Vec<u32>) -> Result<(), ComputeError> {
+    out.try_reserve(words.len() * 2)
+        .map_err(|_| ComputeError::Allocation)?;
+    for &w in words {
+        out.push(w as u32);
+        out.push((w >> 32) as u32);
+    }
+    Ok(())
+}
+
+pub(crate) fn execute_edt_2d_squared(
+    grids: &[crate::BinaryGrid<'_>],
+    cancel: &AtomicBool,
+) -> Result<Vec<Vec<u32>>, ComputeError> {
+    if grids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut results: Vec<Vec<u32>> = vec![Vec::new(); grids.len()];
+    let mut non_empty: Vec<usize> = Vec::new();
+    for (i, grid) in grids.iter().enumerate() {
+        if grid.cols > 0 && grid.rows > 0 {
+            non_empty.push(i);
+        }
+    }
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0usize;
+    while at < non_empty.len() {
+        check_cancel(cancel)?;
+        let start = at;
+        let mut cells = 0usize;
+        while at < non_empty.len() {
+            let g = &grids[non_empty[at]];
+            let c = g.cols * g.rows;
+            if at > start && cells + c > EDT_SEGMENT_CELLS {
+                break;
+            }
+            cells += c;
+            at += 1;
+        }
+        segments.push((start, at));
+    }
+    for (start, end) in segments {
+        check_cancel(cancel)?;
+        let indices = &non_empty[start..end];
+        let mut bits = Vec::new();
+        let mut meta = Vec::with_capacity(indices.len() * 6);
+        let mut col_starts = Vec::with_capacity(indices.len() + 1);
+        let mut row_starts = Vec::with_capacity(indices.len() + 1);
+        col_starts.push(0u32);
+        row_starts.push(0u32);
+        let (mut total_cells, mut total_cols, mut total_rows) = (0usize, 0usize, 0usize);
+        for &idx in indices {
+            let g = &grids[idx];
+            let u32_wpr = g.cols.div_ceil(64) * 2;
+            let bits_base = u32::try_from(bits.len())
+                .map_err(|_| ComputeError::InvalidInput("EDT bit buffer exceeds u32"))?;
+            let cell_base = u32::try_from(total_cells)
+                .map_err(|_| ComputeError::InvalidInput("EDT cell count exceeds u32"))?;
+            pack_u64s_to_u32(g.words, &mut bits)?;
+            meta.extend_from_slice(&[
+                bits_base,
+                cell_base,
+                g.cols as u32,
+                g.rows as u32,
+                u32_wpr as u32,
+                0u32,
+            ]);
+            total_cells += g.cols * g.rows;
+            total_cols += g.cols;
+            total_rows += g.rows;
+            col_starts.push(
+                u32::try_from(total_cols)
+                    .map_err(|_| ComputeError::InvalidInput("EDT columns exceed u32"))?,
+            );
+            row_starts.push(
+                u32::try_from(total_rows)
+                    .map_err(|_| ComputeError::InvalidInput("EDT rows exceed u32"))?,
+            );
+        }
+        let flat = execute_exclusive(cancel, |client, cpu| {
+            crate::edt::edt_squared_dispatch(
+                client,
+                cpu,
+                &bits,
+                &meta,
+                &col_starts,
+                &row_starts,
+                total_cells,
+            )
+        })?;
+        let mut offset = 0usize;
+        for &idx in indices {
+            let g = &grids[idx];
+            let len = g.cols * g.rows;
+            results[idx] = flat[offset..offset + len].to_vec();
+            offset += len;
+        }
+    }
+    Ok(results)
+}
+
+pub(crate) fn execute_morph_closed_disk(
+    grids: &[crate::MorphGrid<'_>],
+    erode: bool,
+    cancel: &AtomicBool,
+) -> Result<Vec<Vec<u64>>, ComputeError> {
+    if grids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut results: Vec<Vec<u64>> = vec![Vec::new(); grids.len()];
+    let mut non_empty: Vec<usize> = Vec::new();
+    for (i, grid) in grids.iter().enumerate() {
+        if grid.cols > 0 && grid.rows > 0 {
+            non_empty.push(i);
+        }
+    }
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0usize;
+    while at < non_empty.len() {
+        check_cancel(cancel)?;
+        let start = at;
+        let mut cells = 0usize;
+        while at < non_empty.len() {
+            let g = &grids[non_empty[at]];
+            let c = g.cols * g.rows;
+            if at > start && cells + c > EDT_SEGMENT_CELLS {
+                break;
+            }
+            cells += c;
+            at += 1;
+        }
+        segments.push((start, at));
+    }
+    for (start, end) in segments {
+        check_cancel(cancel)?;
+        let indices = &non_empty[start..end];
+        let mut bits = Vec::new();
+        let mut meta = Vec::with_capacity(indices.len() * 6);
+        let mut out_bases = Vec::with_capacity(indices.len());
+        let mut col_starts = Vec::with_capacity(indices.len() + 1);
+        let mut row_starts = Vec::with_capacity(indices.len() + 1);
+        col_starts.push(0u32);
+        row_starts.push(0u32);
+        let (mut total_cells, mut total_cols, mut total_rows) = (0usize, 0usize, 0usize);
+        for &idx in indices {
+            let g = &grids[idx];
+            let u32_wpr = g.cols.div_ceil(64) * 2;
+            let bits_base = u32::try_from(bits.len())
+                .map_err(|_| ComputeError::InvalidInput("morphology bit buffer exceeds u32"))?;
+            let cell_base = u32::try_from(total_cells)
+                .map_err(|_| ComputeError::InvalidInput("morphology cell count exceeds u32"))?;
+            pack_u64s_to_u32(g.words, &mut bits)?;
+            meta.extend_from_slice(&[
+                bits_base,
+                cell_base,
+                g.cols as u32,
+                g.rows as u32,
+                u32_wpr as u32,
+                g.r2_max,
+            ]);
+            out_bases.push(bits_base);
+            total_cells += g.cols * g.rows;
+            total_cols += g.cols;
+            total_rows += g.rows;
+            col_starts.push(
+                u32::try_from(total_cols)
+                    .map_err(|_| ComputeError::InvalidInput("morphology columns exceed u32"))?,
+            );
+            row_starts.push(
+                u32::try_from(total_rows)
+                    .map_err(|_| ComputeError::InvalidInput("morphology rows exceed u32"))?,
+            );
+        }
+        let total_out_u32 = bits.len();
+        let flat = execute_exclusive(cancel, |client, cpu| {
+            crate::edt::morph_closed_disk_dispatch(
+                client,
+                cpu,
+                erode,
+                &bits,
+                &meta,
+                &out_bases,
+                &col_starts,
+                &row_starts,
+                total_cells,
+                total_out_u32,
+            )
+        })?;
+        let mut offset = 0usize;
+        for &idx in indices {
+            let g = &grids[idx];
+            let len = g.rows * g.cols.div_ceil(64);
+            results[idx] = flat[offset..offset + len].to_vec();
+            offset += len;
+        }
+    }
+    Ok(results)
+}
+
+pub(crate) fn execute_down_sweep_chunk(
+    chunk: &crate::DownSweepChunk<'_>,
+    cancel: &AtomicBool,
+) -> Result<Vec<u64>, ComputeError> {
+    check_cancel(cancel)?;
+    let u32_wpr = chunk.cols.div_ceil(64) * 2;
+    let mut raw_occ = Vec::new();
+    let mut materials = Vec::new();
+    let mut seeds = Vec::new();
+    let mut voids = Vec::new();
+    let mut carry_in = Vec::new();
+    pack_u64s_to_u32(chunk.raw_occ_words, &mut raw_occ)?;
+    pack_u64s_to_u32(chunk.material_words, &mut materials)?;
+    pack_u64s_to_u32(chunk.seed_words, &mut seeds)?;
+    pack_u64s_to_u32(chunk.void_words, &mut voids)?;
+    pack_u64s_to_u32(chunk.carry_in_words, &mut carry_in)?;
+    execute_exclusive(cancel, |client, cpu| {
+        crate::edt::down_sweep_chunk_dispatch(
+            client,
+            cpu,
+            chunk.cols,
+            chunk.rows,
+            u32_wpr,
+            chunk.layers,
+            chunk.channels,
+            chunk.dilate_r2_max,
+            &raw_occ,
+            chunk.raw_occ_count,
+            &materials,
+            &seeds,
+            &voids,
+            &carry_in,
+            chunk.fresh_slots,
+            chunk.near_slots,
+            chunk.mat_slots,
+            chunk.seed_slots,
+            chunk.void_slots,
+        )
+    })
+}
+
 fn encode_values<const FIELDS: usize>(
     values: &[[f64; FIELDS]],
     padded_columns: usize,

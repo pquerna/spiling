@@ -1877,6 +1877,15 @@ pub(super) fn realize(
                         )?),
                         None => None,
                     };
+                    let support_refs: Vec<Option<&grid::Bits>> = grids
+                        .iter()
+                        .map(|grid| grid.as_ref().map(|g| &g.support))
+                        .collect();
+                    let pre_eroded = raster.erode_groups(
+                        &support_refs,
+                        width * 0.5 + 2.0 * program_coordinates::XYZ6_QUANTUM_MM,
+                    )?;
+                    let empty_centers = grid::Bits::default();
                     let built = grids
                         .par_iter()
                         .zip(&hatches)
@@ -1905,9 +1914,11 @@ pub(super) fn realize(
                                 let feed = |builder: &mut field::FieldBuilder<'_, '_>| {
                                     exclusions.feed(l, builder, &loaded, cancel)
                                 };
+                                let centers = pre_eroded[l].as_ref().unwrap_or(&empty_centers);
                                 let staged = raster::paths(
                                     &raster,
                                     &grid.support,
+                                    Some(centers),
                                     &grid.interface,
                                     Some(&feed),
                                     density,
