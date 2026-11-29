@@ -33,6 +33,7 @@ mod infill;
 mod joins;
 mod lifecycle;
 pub(crate) mod package;
+mod parallel;
 mod replay;
 #[cfg(test)]
 mod supports;
@@ -145,6 +146,7 @@ fn xyz_endpoint_error(point: [f64; 3]) -> Result<f64, ManufacturingError> {
 /// Binary parsing uncertainty of an actual decoded E8 endpoint, not the
 /// quantization bin of the producer's intended unrounded accumulator.
 /// G92 E0 and exactly represented stationary recovery remain exact.
+#[inline]
 fn e8_endpoint_error(value: f64) -> f64 {
     if value.abs() <= (1_u64 << 52) as f64 / program_coordinates::PROGRAM_E_SCALE
         && (value * program_coordinates::PROGRAM_E_DYADIC).fract() == 0.0
@@ -954,12 +956,32 @@ fn parse_ahead(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VerifyMode {
+    Auto,
+    #[cfg(test)]
+    ForceSerial,
+    #[cfg(test)]
+    ForceParallel,
+}
+
 fn verify_reader(
     program: impl BufRead + Send,
     plan: &NormalizedPrintPlan,
     intent: &ManufacturingIntent,
     cancel: &AtomicBool,
     replay: Option<ReplayTarget<'_>>,
+) -> Result<VerificationReport, ManufacturingError> {
+    verify_reader_with_mode(program, plan, intent, cancel, replay, VerifyMode::Auto)
+}
+
+fn verify_reader_with_mode(
+    mut program: impl BufRead + Send,
+    plan: &NormalizedPrintPlan,
+    intent: &ManufacturingIntent,
+    cancel: &AtomicBool,
+    replay: Option<ReplayTarget<'_>>,
+    mode: VerifyMode,
 ) -> Result<VerificationReport, ManufacturingError> {
     let ReplayPlanFacts {
         prime_exclusion,
@@ -1099,766 +1121,864 @@ fn verify_reader(
     let mut previous_wall_edge = None;
 
     let mut vclock = crate::timing::Clock::new("verifier");
-    // Wide part: a parser thread reads and decodes every line ahead of the
-    // replay (decoding is a pure function of the line); the replay below
-    // consumes them in order and raises a decode error only on a line it
-    // decodes, exactly as before.
     let routed = route.is_some();
     let with_ticks = support_grid.is_some();
-    let (sender, receiver) = std::sync::mpsc::sync_channel::<LineBatch>(PARSE_AHEAD_BATCHES);
-    std::thread::scope(|scope| -> Result<(), ManufacturingError> {
-        // Owned by this closure, so an early return drops it and the
-        // parser's next send fails instead of blocking the scope's join.
-        let receiver = receiver;
-        scope.spawn(move || parse_ahead(program, routed, with_ticks, sender));
-        let mut current = LineBatch::default();
-        let mut at = 0usize;
-        'lines: loop {
-            while at == current.lines.len() {
-                if let Some(failure) = current.failure.take() {
-                    return Err(failure);
+    let mut overflow_prefix: Option<Vec<u8>> = None;
+    let mut ran_parallel = false;
+    let try_parallel = match mode {
+        VerifyMode::Auto => parallel::eligible(
+            plan,
+            intent,
+            routed,
+            ams_verifier.is_some(),
+            bambu.is_some(),
+            false,
+        ),
+        #[cfg(test)]
+        VerifyMode::ForceSerial => false,
+        #[cfg(test)]
+        VerifyMode::ForceParallel => parallel::eligible(
+            plan,
+            intent,
+            routed,
+            ams_verifier.is_some(),
+            bambu.is_some(),
+            true,
+        ),
+    };
+    if try_parallel {
+        match parallel::read_bounded(&mut program, cancel)? {
+            Ok(raw) => {
+                let outcome = parallel::verify_raw_parallel(
+                    &raw,
+                    plan,
+                    intent,
+                    &alternation,
+                    prime_exclusion,
+                    outer_sheen_cap,
+                    filament_area,
+                    initial_position,
+                    &mut lifecycle,
+                    &mut support_grid,
+                    &mut replay,
+                    cancel,
+                )?;
+                cooling_slowed_layers = outcome.cooling_slowed_layers;
+                minimum_cooling_scale = outcome.minimum_cooling_scale;
+                flow_limited_segments = outcome.flow_limited_segments;
+                deposition_segments = outcome.deposition_segments;
+                travel_segments = outcome.travel_segments;
+                max_position_error_mm = outcome.max_position_error_mm;
+                max_extrusion_error_mm = outcome.max_extrusion_error_mm;
+                priming_filament_length_mm = outcome.priming_filament_length_mm;
+                support_deposition_segments = outcome.support_deposition_segments;
+                object_filament = outcome.object_filament;
+                support_filament = outcome.support_filament;
+                adhesion_deposition_segments = outcome.adhesion_deposition_segments;
+                adhesion_filament = outcome.adhesion_filament;
+                retraction_count = outcome.retraction_count;
+                retracted_filament_mm = outcome.retracted_filament_mm;
+                estimate = outcome.estimate;
+                ran_parallel = true;
+                cancelled(cancel)?;
+                vclock.mark("decode");
+            }
+            Err(prefix) => {
+                overflow_prefix = Some(prefix);
+            }
+        }
+    }
+    if !ran_parallel {
+        // Wide part: a parser thread reads and decodes every line ahead of the
+        // replay (decoding is a pure function of the line); the replay below
+        // consumes them in order and raises a decode error only on a line it
+        // decodes, exactly as before.
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<LineBatch>(PARSE_AHEAD_BATCHES);
+        std::thread::scope(|scope| -> Result<(), ManufacturingError> {
+            // Owned by this closure, so an early return drops it and the
+            // parser's next send fails instead of blocking the scope's join.
+            let receiver = receiver;
+            if let Some(prefix) = overflow_prefix.take() {
+                let chained = std::io::Cursor::new(prefix).chain(program);
+                scope.spawn(move || parse_ahead(chained, routed, with_ticks, sender));
+            } else {
+                scope.spawn(move || parse_ahead(program, routed, with_ticks, sender));
+            }
+            let mut current = LineBatch::default();
+            let mut at = 0usize;
+            'lines: loop {
+                while at == current.lines.len() {
+                    if let Some(failure) = current.failure.take() {
+                        return Err(failure);
+                    }
+                    match receiver.recv() {
+                        Ok(next) => {
+                            current = next;
+                            at = 0;
+                        }
+                        Err(_) => break 'lines,
+                    }
                 }
-                match receiver.recv() {
-                    Ok(next) => {
-                        current = next;
-                        at = 0;
-                    }
-                    Err(_) => break 'lines,
-                }
-            }
-            let parsed = &current.lines[at];
-            at += 1;
-            let line_index = parsed.index;
-            let line = &current.text[parsed.start..parsed.end];
-            cancelled(cancel)?;
-            if max_line.is_some_and(|max| line.len() > max) {
-                return Err(failed(format!(
-                    "program line {} exceeds the firmware command buffer",
-                    line_index + 1
-                )));
-            }
-            if let Some(markers) = bambu.as_mut()
-                && markers.accept(line, line_index + 1)?
-            {
-                continue;
-            }
-            // Declared lifecycle text (dialect commands, opaque block lines) is
-            // matched exactly rather than decoded.
-            if let Some(lc) = lifecycle.as_mut()
-                && setup_index == setup_len
-            {
-                let item = if lc.in_start() {
-                    lc.next_start()
-                } else if expected.peek().is_none() {
-                    lc.next_end()
-                } else {
-                    None
-                };
-                if let Some(lifecycle::Item::Text(text)) = item {
-                    if text == line {
-                        lc.pop();
-                        lc.accepted_text(&mut state);
-                        continue;
-                    }
-                    if line
-                        .split_once(';')
-                        .map_or(line, |(code, _)| code)
-                        .trim()
-                        .is_empty()
-                    {
-                        continue;
-                    }
+                let parsed = &current.lines[at];
+                at += 1;
+                let line_index = parsed.index;
+                let line = &current.text[parsed.start..parsed.end];
+                cancelled(cancel)?;
+                if max_line.is_some_and(|max| line.len() > max) {
                     return Err(failed(format!(
-                        "program line {}: expected declared lifecycle command {text:?}",
+                        "program line {} exceeds the firmware command buffer",
                         line_index + 1
                     )));
                 }
-            }
-            // Single-nozzle Bambu AMS switch and prime-tower sequences are
-            // independently decoded by `ams_verifier` before body motion parsing.
-            if let Some(ams) = ams_verifier.as_mut()
-                && setup_index == setup_len
-                && lifecycle.as_mut().is_none_or(|lc| !lc.in_start())
-            {
-                if !ams.pending() {
-                    let pending_ams = match expected.peek() {
-                        Some(Ok(expected::Action::AmsTowerFrame { layer, slot })) => {
-                            let (layer, slot) = (*layer, *slot);
-                            bambu
-                                .as_ref()
-                                .is_none_or(|m| m.before_layer_motion(layer).is_ok())
-                                .then_some((true, 0u8, slot, layer, 0usize))
-                        }
-                        Some(Ok(expected::Action::AmsSwitch {
-                            from,
-                            to,
-                            layer,
-                            path_index,
-                        })) => {
-                            let (from, to, layer, path_index) = (*from, *to, *layer, *path_index);
-                            bambu
-                                .as_ref()
-                                .is_none_or(|m| m.before_layer_motion(layer).is_ok())
-                                .then_some((false, from, to, layer, path_index))
-                        }
-                        _ => None,
-                    };
-                    if let Some((is_frame, from, to, layer, path_index)) = pending_ams {
-                        let _ = expected.next();
-                        let plan_layer = &plan.layers[layer as usize];
-                        let z_mm = plan_layer.z_mm;
-                        if is_frame {
-                            ams.begin_tower_frame(layer, to, z_mm)?;
-                        } else {
-                            ams.begin_switch(from, to, layer, z_mm, plan_layer, path_index)?;
-                        }
-                    }
-                }
-                if ams.pending() {
-                    ams.consume_line(line, line_index + 1, &mut state, &mut fan_state, &mut max_z)?;
-                    if !ams.pending() {
-                        expected_e = 0.0;
-                        accel_state = None;
-                        first_wall_edge = None;
-                        previous_wall_edge = None;
-                        if let Some(sink) = replay.as_deref_mut() {
-                            sink.set_active_tool(ams.active_slot());
-                        }
-                    }
+                if let Some(markers) = bambu.as_mut()
+                    && markers.accept(line, line_index + 1)?
+                {
                     continue;
                 }
-            }
-            let coordinate_ticks = parsed.ticks;
-            let decoded = parsed.decoded.map_err(|reason| {
-                let shown: String = line.chars().take(96).collect();
-                failed(format!(
-                    "program line {}: {reason}: {shown:?}",
-                    line_index + 1
-                ))
-            })?;
-            let command_ticks = match coordinate_ticks {
-                [Some(x), Some(y), Some(z)] => Some([x, y, z]),
-                _ => None,
-            };
-            let Some(mut decoded) = decoded else { continue };
-            if relative
-                && matches!(
-                    decoded.command,
-                    Command::Deposit | Command::Recovery | Command::Arc(_)
-                )
-                && let Some(delta) = decoded.fields[3]
-            {
-                decoded.fields[3] = Some(relative_e8(state.extrusion, delta)?);
-            }
-            let top_before = max_z;
-            if matches!(
-                decoded.command,
-                Command::Travel | Command::Deposit | Command::Arc(_)
-            ) && let Some(z) = decoded.fields[2]
-            {
-                max_z = max_z.max(z);
-            }
-            if let Some(estimate) = &mut estimate {
-                estimate.observe(&decoded, &state)?;
-            }
-            if let Some(time) = &mut time {
-                time.observe(
-                    &decoded,
-                    line,
-                    &state,
-                    route.as_ref().is_some_and(|r| r.pending()),
-                )?;
-            }
-            if setup_index < setup_len {
-                if decoded.command != setup[setup_index] {
-                    return Err(failed(
-                        "program must establish G21, G90, the extrusion mode and G92 E0 in order",
-                    ));
-                }
-                setup_index += 1;
-                continue;
-            }
-            if let Some(routed) = &mut route {
-                if !routed.pending() && !routed.done() {
-                    if let Some(Ok(expected::Action::BeginTool { layer, tool })) = expected.peek() {
-                        let (layer, tool) = (*layer, *tool);
-                        expected.next();
-                        routed.begin_group(layer, tool, &state, expected_e)?;
+                // Declared lifecycle text (dialect commands, opaque block lines) is
+                // matched exactly rather than decoded.
+                if let Some(lc) = lifecycle.as_mut()
+                    && setup_index == setup_len
+                {
+                    let item = if lc.in_start() {
+                        lc.next_start()
                     } else if expected.peek().is_none() {
-                        routed.begin_finish(&state, expected_e)?;
-                    }
-                }
-                if routed.pending() {
-                    routed.consume(
-                        &decoded,
-                        &mut state,
-                        intent,
-                        (line_index + 1) as u32,
-                        replay.as_deref_mut(),
-                    )?;
-                    expected_e = routed.expected_e;
-                    continue;
-                }
-            }
-            let filament_area = route.as_ref().map_or_else(
-                || {
-                    ams_verifier
-                        .as_ref()
-                        .map_or(filament_area, ams::AmsVerifier::active_filament_area)
-                },
-                routing::RouteState::filament_area,
-            );
-            if let (Some(job), Some(lc)) = (job, lifecycle.as_mut()) {
-                let item = if lc.in_start() {
-                    lc.next_start()
-                } else if expected.peek().is_none() {
-                    Some(
                         lc.next_end()
-                            .ok_or_else(|| failed("extra command after shutdown"))?,
+                    } else {
+                        None
+                    };
+                    if let Some(lifecycle::Item::Text(text)) = item {
+                        if text == line {
+                            lc.pop();
+                            lc.accepted_text(&mut state);
+                            continue;
+                        }
+                        if line
+                            .split_once(';')
+                            .map_or(line, |(code, _)| code)
+                            .trim()
+                            .is_empty()
+                        {
+                            continue;
+                        }
+                        return Err(failed(format!(
+                            "program line {}: expected declared lifecycle command {text:?}",
+                            line_index + 1
+                        )));
+                    }
+                }
+                // Single-nozzle Bambu AMS switch and prime-tower sequences are
+                // independently decoded by `ams_verifier` before body motion parsing.
+                if let Some(ams) = ams_verifier.as_mut()
+                    && setup_index == setup_len
+                    && lifecycle.as_mut().is_none_or(|lc| !lc.in_start())
+                {
+                    if !ams.pending() {
+                        let pending_ams = match expected.peek() {
+                            Some(Ok(expected::Action::AmsTowerFrame { layer, slot })) => {
+                                let (layer, slot) = (*layer, *slot);
+                                bambu
+                                    .as_ref()
+                                    .is_none_or(|m| m.before_layer_motion(layer).is_ok())
+                                    .then_some((true, 0u8, slot, layer, 0usize))
+                            }
+                            Some(Ok(expected::Action::AmsSwitch {
+                                from,
+                                to,
+                                layer,
+                                path_index,
+                            })) => {
+                                let (from, to, layer, path_index) =
+                                    (*from, *to, *layer, *path_index);
+                                bambu
+                                    .as_ref()
+                                    .is_none_or(|m| m.before_layer_motion(layer).is_ok())
+                                    .then_some((false, from, to, layer, path_index))
+                            }
+                            _ => None,
+                        };
+                        if let Some((is_frame, from, to, layer, path_index)) = pending_ams {
+                            let _ = expected.next();
+                            let plan_layer = &plan.layers[layer as usize];
+                            let z_mm = plan_layer.z_mm;
+                            if is_frame {
+                                ams.begin_tower_frame(layer, to, z_mm)?;
+                            } else {
+                                ams.begin_switch(from, to, layer, z_mm, plan_layer, path_index)?;
+                            }
+                        }
+                    }
+                    if ams.pending() {
+                        ams.consume_line(
+                            line,
+                            line_index + 1,
+                            &mut state,
+                            &mut fan_state,
+                            &mut max_z,
+                        )?;
+                        if !ams.pending() {
+                            expected_e = 0.0;
+                            accel_state = None;
+                            first_wall_edge = None;
+                            previous_wall_edge = None;
+                            if let Some(sink) = replay.as_deref_mut() {
+                                sink.set_active_tool(ams.active_slot());
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let coordinate_ticks = parsed.ticks;
+                let decoded = parsed.decoded.map_err(|reason| {
+                    let shown: String = line.chars().take(96).collect();
+                    failed(format!(
+                        "program line {}: {reason}: {shown:?}",
+                        line_index + 1
+                    ))
+                })?;
+                let command_ticks = match coordinate_ticks {
+                    [Some(x), Some(y), Some(z)] => Some([x, y, z]),
+                    _ => None,
+                };
+                let Some(mut decoded) = decoded else { continue };
+                if relative
+                    && matches!(
+                        decoded.command,
+                        Command::Deposit | Command::Recovery | Command::Arc(_)
                     )
-                } else {
-                    None
-                };
-                if let Some(item) = item {
-                    let kind = match item {
-                        lifecycle::Item::PrimeTravel => 0,
-                        lifecycle::Item::PrimeLine => 1,
-                        lifecycle::Item::Lift => 2,
-                        lifecycle::Item::ParkXy => 3,
-                        lifecycle::Item::Text(_) | lifecycle::Item::Applied(_) => {
-                            return Err(failed(format!(
-                                "program line {}: command differs from the declared lifecycle step",
-                                line_index + 1
-                            )));
-                        }
-                    };
-                    lc.check_motion(kind, &state)?;
-                    lc.pop();
-                    let operation = match kind {
-                        0 => Lifecycle::Motion(job.prime_start_mm, recipe.travel_speed_mm_s, None),
-                        1 => Lifecycle::Motion(
-                            job.prime_end_mm,
-                            job.prime_speed_mm_s,
-                            Some(job.prime_filament_length_mm),
-                        ),
-                        2 => {
-                            let last = state
-                                .position
-                                .ok_or_else(|| failed("park from an unknown position"))?;
-                            let height = (top_before.max(last[2]) + job.park_clearance_mm)
-                                .min(printer.build_envelope.max[2]);
-                            let lift = project_xyz6_point_mm([last[0], last[1], height])?;
-                            if lift[2] <= last[2]
-                                || lift[2] <= top_before
-                                || decoded.fields[0] != Some(last[0])
-                                || decoded.fields[1] != Some(last[1])
-                            {
-                                return Err(failed(
-                                    "final lift must be vertical and clear the highest emitted Z",
-                                ));
-                            }
-                            lc.lift_z = Some(lift[2]);
-                            Lifecycle::Motion(lift, recipe.travel_speed_mm_s, None)
-                        }
-                        _ => {
-                            let z = lc.lift_z.ok_or_else(|| failed("XY park without a lift"))?;
-                            if decoded.fields[2] != Some(z) {
-                                return Err(failed("final XY park must preserve clearance Z"));
-                            }
-                            Lifecycle::Motion(
-                                [job.park_xy_mm[0], job.park_xy_mm[1], z],
-                                recipe.travel_speed_mm_s,
-                                None,
-                            )
-                        }
-                    };
-                    let (position_error, extrusion_error) = inspect_lifecycle(
+                    && let Some(delta) = decoded.fields[3]
+                {
+                    decoded.fields[3] = Some(relative_e8(state.extrusion, delta)?);
+                }
+                let top_before = max_z;
+                if matches!(
+                    decoded.command,
+                    Command::Travel | Command::Deposit | Command::Arc(_)
+                ) && let Some(z) = decoded.fields[2]
+                {
+                    max_z = max_z.max(z);
+                }
+                if let Some(estimate) = &mut estimate {
+                    estimate.observe(&decoded, &state)?;
+                }
+                if let Some(time) = &mut time {
+                    time.observe(
                         &decoded,
-                        operation,
-                        intent,
-                        &mut state,
-                        (line_index + 1) as u32,
-                        replay.as_deref_mut(),
-                        prime_exclusion,
+                        line,
+                        &state,
+                        route.as_ref().is_some_and(|r| r.pending()),
                     )?;
-                    max_position_error_mm = max_position_error_mm.max(position_error);
-                    max_extrusion_error_mm = max_extrusion_error_mm.max(extrusion_error);
-                    if kind == 1 {
-                        priming_filament_length_mm = state.extrusion;
-                        expected_e = job.prime_filament_length_mm;
-                        if let Some(ams) = ams_verifier.as_mut() {
-                            ams.record_prime(priming_filament_length_mm);
-                        }
-                    }
-                    if command_ticks.is_some() {
-                        prior_grid_position = command_ticks;
-                    }
-                    continue;
                 }
-            }
-            // A G2/G3 replays as the planned run's edges: each a virtual G1 at
-            // the planned point, checked on the decoded arc, with arc-length E.
-            let mut arc_replay = match decoded.command {
-                Command::Arc(clockwise) => {
-                    Some(ArcReplay::new(&decoded, clockwise, &state, intent)?)
-                }
-                _ => None,
-            };
-            loop {
-                let Some(action) = expected.next() else {
-                    return Err(failed("extra command after final normalized motion"));
-                };
-                let (
-                    target,
-                    source,
-                    source_tool,
-                    layer_index,
-                    deposition_kind,
-                    association,
-                    closes_wall,
-                    run_start,
-                ) = match action? {
-                    expected::Action::BeginTool { .. } => {
-                        return Err(failed("unconsumed routed tool boundary"));
-                    }
-                    expected::Action::AmsTowerFrame { .. } | expected::Action::AmsSwitch { .. } => {
+                if setup_index < setup_len {
+                    if decoded.command != setup[setup_index] {
                         return Err(failed(
-                            "unconsumed Bambu AMS switch or prime-tower boundary",
+                            "program must establish G21, G90, the extrusion mode and G92 E0 in order",
                         ));
                     }
-                    expected::Action::Fan(pwm) => {
-                        if decoded.command != Command::Fan
-                            || decoded.fields[5] != Some(f64::from(pwm))
+                    setup_index += 1;
+                    continue;
+                }
+                if let Some(routed) = &mut route {
+                    if !routed.pending() && !routed.done() {
+                        if let Some(Ok(expected::Action::BeginTool { layer, tool })) =
+                            expected.peek()
                         {
-                            return Err(failed("missing or mutated process cooling state"));
+                            let (layer, tool) = (*layer, *tool);
+                            expected.next();
+                            routed.begin_group(layer, tool, &state, expected_e)?;
+                        } else if expected.peek().is_none() {
+                            routed.begin_finish(&state, expected_e)?;
                         }
-                        fan_state = Some(pwm);
-                        continue 'lines;
                     }
-                    expected::Action::Acceleration(accel) => {
-                        let max_accel = job
-                            .and_then(|j| j.timing_model.as_ref())
-                            .map_or(500_000.0, |m| m.acceleration_mm_s2);
-                        if decoded.command != Command::Acceleration
-                            || decoded.fields[5] != Some(f64::from(accel))
-                            || f64::from(accel) > max_accel
-                        {
+                    if routed.pending() {
+                        routed.consume(
+                            &decoded,
+                            &mut state,
+                            intent,
+                            (line_index + 1) as u32,
+                            replay.as_deref_mut(),
+                        )?;
+                        expected_e = routed.expected_e;
+                        continue;
+                    }
+                }
+                let filament_area = route.as_ref().map_or_else(
+                    || {
+                        ams_verifier
+                            .as_ref()
+                            .map_or(filament_area, ams::AmsVerifier::active_filament_area)
+                    },
+                    routing::RouteState::filament_area,
+                );
+                if let (Some(job), Some(lc)) = (job, lifecycle.as_mut()) {
+                    let item = if lc.in_start() {
+                        lc.next_start()
+                    } else if expected.peek().is_none() {
+                        Some(
+                            lc.next_end()
+                                .ok_or_else(|| failed("extra command after shutdown"))?,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(item) = item {
+                        let kind = match item {
+                            lifecycle::Item::PrimeTravel => 0,
+                            lifecycle::Item::PrimeLine => 1,
+                            lifecycle::Item::Lift => 2,
+                            lifecycle::Item::ParkXy => 3,
+                            lifecycle::Item::Text(_) | lifecycle::Item::Applied(_) => {
+                                return Err(failed(format!(
+                                    "program line {}: command differs from the declared lifecycle step",
+                                    line_index + 1
+                                )));
+                            }
+                        };
+                        lc.check_motion(kind, &state)?;
+                        lc.pop();
+                        let operation = match kind {
+                            0 => Lifecycle::Motion(
+                                job.prime_start_mm,
+                                recipe.travel_speed_mm_s,
+                                None,
+                            ),
+                            1 => Lifecycle::Motion(
+                                job.prime_end_mm,
+                                job.prime_speed_mm_s,
+                                Some(job.prime_filament_length_mm),
+                            ),
+                            2 => {
+                                let last = state
+                                    .position
+                                    .ok_or_else(|| failed("park from an unknown position"))?;
+                                let height = (top_before.max(last[2]) + job.park_clearance_mm)
+                                    .min(printer.build_envelope.max[2]);
+                                let lift = project_xyz6_point_mm([last[0], last[1], height])?;
+                                if lift[2] <= last[2]
+                                    || lift[2] <= top_before
+                                    || decoded.fields[0] != Some(last[0])
+                                    || decoded.fields[1] != Some(last[1])
+                                {
+                                    return Err(failed(
+                                        "final lift must be vertical and clear the highest emitted Z",
+                                    ));
+                                }
+                                lc.lift_z = Some(lift[2]);
+                                Lifecycle::Motion(lift, recipe.travel_speed_mm_s, None)
+                            }
+                            _ => {
+                                let z =
+                                    lc.lift_z.ok_or_else(|| failed("XY park without a lift"))?;
+                                if decoded.fields[2] != Some(z) {
+                                    return Err(failed("final XY park must preserve clearance Z"));
+                                }
+                                Lifecycle::Motion(
+                                    [job.park_xy_mm[0], job.park_xy_mm[1], z],
+                                    recipe.travel_speed_mm_s,
+                                    None,
+                                )
+                            }
+                        };
+                        let (position_error, extrusion_error) = inspect_lifecycle(
+                            &decoded,
+                            operation,
+                            intent,
+                            &mut state,
+                            (line_index + 1) as u32,
+                            replay.as_deref_mut(),
+                            prime_exclusion,
+                        )?;
+                        max_position_error_mm = max_position_error_mm.max(position_error);
+                        max_extrusion_error_mm = max_extrusion_error_mm.max(extrusion_error);
+                        if kind == 1 {
+                            priming_filament_length_mm = state.extrusion;
+                            expected_e = job.prime_filament_length_mm;
+                            if let Some(ams) = ams_verifier.as_mut() {
+                                ams.record_prime(priming_filament_length_mm);
+                            }
+                        }
+                        if command_ticks.is_some() {
+                            prior_grid_position = command_ticks;
+                        }
+                        continue;
+                    }
+                }
+                // A G2/G3 replays as the planned run's edges: each a virtual G1 at
+                // the planned point, checked on the decoded arc, with arc-length E.
+                let mut arc_replay = match decoded.command {
+                    Command::Arc(clockwise) => {
+                        Some(ArcReplay::new(&decoded, clockwise, &state, intent)?)
+                    }
+                    _ => None,
+                };
+                loop {
+                    let Some(action) = expected.next() else {
+                        return Err(failed("extra command after final normalized motion"));
+                    };
+                    let (
+                        target,
+                        source,
+                        source_tool,
+                        layer_index,
+                        deposition_kind,
+                        association,
+                        closes_wall,
+                        run_start,
+                    ) = match action? {
+                        expected::Action::BeginTool { .. } => {
+                            return Err(failed("unconsumed routed tool boundary"));
+                        }
+                        expected::Action::AmsTowerFrame { .. }
+                        | expected::Action::AmsSwitch { .. } => {
                             return Err(failed(
-                                "missing, mutated or out-of-bounds role acceleration command",
+                                "unconsumed Bambu AMS switch or prime-tower boundary",
                             ));
                         }
-                        accel_state = Some(accel);
-                        continue 'lines;
-                    }
-                    expected::Action::NozzleTarget(target) => {
-                        if decoded.command != Command::NozzleOff
-                            || decoded.fields[5] != Some(target)
-                        {
-                            return Err(failed("missing or mutated later-layer nozzle target"));
+                        expected::Action::Fan(pwm) => {
+                            if decoded.command != Command::Fan
+                                || decoded.fields[5] != Some(f64::from(pwm))
+                            {
+                                return Err(failed("missing or mutated process cooling state"));
+                            }
+                            fan_state = Some(pwm);
+                            continue 'lines;
                         }
-                        continue 'lines;
-                    }
-                    expected::Action::BedTarget(target) => {
-                        if decoded.command != Command::BedOff || decoded.fields[5] != Some(target) {
-                            return Err(failed("missing or mutated later-layer bed target"));
+                        expected::Action::Acceleration(accel) => {
+                            let max_accel = job
+                                .and_then(|j| j.timing_model.as_ref())
+                                .map_or(500_000.0, |m| m.acceleration_mm_s2);
+                            if decoded.command != Command::Acceleration
+                                || decoded.fields[5] != Some(f64::from(accel))
+                                || f64::from(accel) > max_accel
+                            {
+                                return Err(failed(
+                                    "missing, mutated or out-of-bounds role acceleration command",
+                                ));
+                            }
+                            accel_state = Some(accel);
+                            continue 'lines;
                         }
-                        continue 'lines;
-                    }
-                    expected::Action::Recovery {
-                        retract,
-                        layer,
-                        speed_role: role,
-                        wipe_target,
-                        expected_moves,
-                    } => {
-                        let RetractionPolicy::Enabled {
-                            distance_mm,
-                            speed_mm_s,
-                            ..
-                        } = recipe.process.retraction
-                        else {
-                            return Err(failed("stationary extrusion without enabled retraction"));
-                        };
-                        let command_ok = if let Some(wp) = wipe_target {
-                            if decoded.command != Command::Deposit {
-                                false
+                        expected::Action::NozzleTarget(target) => {
+                            if decoded.command != Command::NozzleOff
+                                || decoded.fields[5] != Some(target)
+                            {
+                                return Err(failed("missing or mutated later-layer nozzle target"));
+                            }
+                            continue 'lines;
+                        }
+                        expected::Action::BedTarget(target) => {
+                            if decoded.command != Command::BedOff
+                                || decoded.fields[5] != Some(target)
+                            {
+                                return Err(failed("missing or mutated later-layer bed target"));
+                            }
+                            continue 'lines;
+                        }
+                        expected::Action::Recovery {
+                            retract,
+                            layer,
+                            speed_role: role,
+                            wipe_target,
+                            expected_moves,
+                        } => {
+                            let RetractionPolicy::Enabled {
+                                distance_mm,
+                                speed_mm_s,
+                                ..
+                            } = recipe.process.retraction
+                            else {
+                                return Err(failed(
+                                    "stationary extrusion without enabled retraction",
+                                ));
+                            };
+                            let command_ok = if let Some(wp) = wipe_target {
+                                if decoded.command != Command::Deposit {
+                                    false
+                                } else {
+                                    let pos = [
+                                        decoded.fields[0].unwrap(),
+                                        decoded.fields[1].unwrap(),
+                                        decoded.fields[2].unwrap(),
+                                    ];
+                                    (0..3).all(|axis| {
+                                        project_xyz6_coordinate_mm(wp[axis])
+                                            .is_ok_and(|p| pos[axis] == p)
+                                            && pos[axis] >= printer.build_envelope.min[axis]
+                                            && pos[axis] <= printer.build_envelope.max[axis]
+                                    })
+                                }
                             } else {
-                                let pos = [
+                                decoded.command == Command::Recovery
+                            };
+                            if !command_ok
+                                || state.position.is_none()
+                                || retract == retracted_endpoint.is_some()
+                            {
+                                return Err(failed(
+                                    "missing, reordered or nonstationary retraction/recovery",
+                                ));
+                            }
+                            let fan_blend = match cooling.filter(|(index, _)| *index == layer) {
+                                Some((_, c)) => c.fan_blend,
+                                None => {
+                                    speeds::layer_cooling(
+                                        intent,
+                                        &plan.layers[layer as usize],
+                                        layer,
+                                    )?
+                                    .fan_blend
+                                }
+                            };
+                            let pwm = speeds::path_fan_pwm(&recipe.process, role, layer, fan_blend);
+                            if fan_state != Some(pwm)
+                                || (!retract && recovery_moves != expected_moves)
+                            {
+                                return Err(failed(
+                                    "recovery without required queued fan or complete travel/hop sequence",
+                                ));
+                            }
+                            let next_e = decoded.fields[3].unwrap();
+                            let feed = decoded.fields[4].unwrap();
+                            let delta = next_e - state.extrusion;
+                            let desired = if retract { -distance_mm } else { distance_mm };
+                            let wanted_e = if retract {
+                                expected_e - distance_mm
+                            } else {
+                                expected_e
+                            };
+                            if (next_e - wanted_e).abs() > E_HALF_STEP + arithmetic_slack(wanted_e)
+                                || (delta - desired).abs()
+                                    > 2.0 * E_HALF_STEP + arithmetic_slack(expected_e)
+                                || (!retract && retracted_endpoint != Some(next_e))
+                                || (retract && delta >= 0.0)
+                                || (!retract && delta <= 0.0)
+                                || (feed - speed_mm_s * 60.0).abs()
+                                    > F_HALF_STEP + arithmetic_slack(feed)
+                                || feed <= 0.0
+                                || feed / 60.0 > printer.max_travel_feed_mm_s + F_HALF_STEP / 60.0
+                            {
+                                return Err(failed(
+                                    "actual retraction distance, recovery or feed differs from policy",
+                                ));
+                            }
+                            max_extrusion_error_mm = max_extrusion_error_mm
+                                .max((next_e - wanted_e).abs())
+                                .max((delta - desired).abs());
+                            if retract {
+                                recovery_moves = 0;
+                                expected_recovery_moves = expected_moves;
+                                retraction_count = count_event(retraction_count)?;
+                                retracted_filament_mm -= delta;
+                            }
+                            retracted_endpoint = if retract { Some(state.extrusion) } else { None };
+                            if wipe_target.is_some() {
+                                state.position = Some([
                                     decoded.fields[0].unwrap(),
                                     decoded.fields[1].unwrap(),
                                     decoded.fields[2].unwrap(),
-                                ];
-                                (0..3).all(|axis| {
-                                    project_xyz6_coordinate_mm(wp[axis])
-                                        .is_ok_and(|p| pos[axis] == p)
-                                        && pos[axis] >= printer.build_envelope.min[axis]
-                                        && pos[axis] <= printer.build_envelope.max[axis]
-                                })
+                                ]);
                             }
-                        } else {
-                            decoded.command == Command::Recovery
-                        };
-                        if !command_ok
-                            || state.position.is_none()
-                            || retract == retracted_endpoint.is_some()
-                        {
-                            return Err(failed(
-                                "missing, reordered or nonstationary retraction/recovery",
-                            ));
-                        }
-                        let fan_blend = match cooling.filter(|(index, _)| *index == layer) {
-                            Some((_, c)) => c.fan_blend,
-                            None => {
-                                speeds::layer_cooling(intent, &plan.layers[layer as usize], layer)?
-                                    .fan_blend
+                            state.extrusion = next_e;
+                            if let Some(sink) = replay.as_deref_mut() {
+                                sink.push(
+                                    state.position.unwrap(),
+                                    next_e,
+                                    feed,
+                                    (line_index + 1) as u32,
+                                    layer,
+                                    if retract { 11 } else { 12 },
+                                )?;
                             }
-                        };
-                        let pwm = speeds::path_fan_pwm(&recipe.process, role, layer, fan_blend);
-                        if fan_state != Some(pwm) || (!retract && recovery_moves != expected_moves)
-                        {
-                            return Err(failed(
-                                "recovery without required queued fan or complete travel/hop sequence",
-                            ));
+                            continue 'lines;
                         }
-                        let next_e = decoded.fields[3].unwrap();
-                        let feed = decoded.fields[4].unwrap();
-                        let delta = next_e - state.extrusion;
-                        let desired = if retract { -distance_mm } else { distance_mm };
-                        let wanted_e = if retract {
-                            expected_e - distance_mm
-                        } else {
-                            expected_e
-                        };
-                        if (next_e - wanted_e).abs() > E_HALF_STEP + arithmetic_slack(wanted_e)
-                            || (delta - desired).abs()
-                                > 2.0 * E_HALF_STEP + arithmetic_slack(expected_e)
-                            || (!retract && retracted_endpoint != Some(next_e))
-                            || (retract && delta >= 0.0)
-                            || (!retract && delta <= 0.0)
-                            || (feed - speed_mm_s * 60.0).abs()
-                                > F_HALF_STEP + arithmetic_slack(feed)
-                            || feed <= 0.0
-                            || feed / 60.0 > printer.max_travel_feed_mm_s + F_HALF_STEP / 60.0
-                        {
-                            return Err(failed(
-                                "actual retraction distance, recovery or feed differs from policy",
-                            ));
+                        expected::Action::Move {
+                            target,
+                            tool,
+                            source,
+                            layer,
+                            role,
+                            speed_role,
+                            association,
+                            closes_wall,
+                            arc,
+                            connector,
+                        } => (
+                            target,
+                            source,
+                            tool,
+                            layer,
+                            (role, speed_role, connector),
+                            association,
+                            closes_wall,
+                            arc,
+                        ),
+                    };
+                    let (deposition_kind, move_speed_role, connector) = deposition_kind;
+                    let (decoded, arc_segment) = match arc_replay.as_mut() {
+                        Some(replay) => {
+                            let (virtual_move, segment) = replay.step(target, source, run_start)?;
+                            (virtual_move, Some(segment))
                         }
-                        max_extrusion_error_mm = max_extrusion_error_mm
-                            .max((next_e - wanted_e).abs())
-                            .max((delta - desired).abs());
-                        if retract {
-                            recovery_moves = 0;
-                            expected_recovery_moves = expected_moves;
-                            retraction_count = count_event(retraction_count)?;
-                            retracted_filament_mm -= delta;
-                        }
-                        retracted_endpoint = if retract { Some(state.extrusion) } else { None };
-                        if wipe_target.is_some() {
-                            state.position = Some([
-                                decoded.fields[0].unwrap(),
-                                decoded.fields[1].unwrap(),
-                                decoded.fields[2].unwrap(),
-                            ]);
-                        }
-                        state.extrusion = next_e;
-                        if let Some(sink) = replay.as_deref_mut() {
-                            sink.push(
-                                state.position.unwrap(),
-                                next_e,
-                                feed,
-                                (line_index + 1) as u32,
-                                layer,
-                                if retract { 11 } else { 12 },
-                            )?;
-                        }
-                        continue 'lines;
-                    }
-                    expected::Action::Move {
-                        target,
-                        tool,
-                        source,
-                        layer,
-                        role,
-                        speed_role,
-                        association,
-                        closes_wall,
-                        arc,
-                        connector,
-                    } => (
-                        target,
-                        source,
-                        tool,
-                        layer,
-                        (role, speed_role, connector),
-                        association,
-                        closes_wall,
-                        arc,
-                    ),
-                };
-                let (deposition_kind, move_speed_role, connector) = deposition_kind;
-                let (decoded, arc_segment) = match arc_replay.as_mut() {
-                    Some(replay) => {
-                        let (virtual_move, segment) = replay.step(target, source, run_start)?;
-                        (virtual_move, Some(segment))
-                    }
-                    None => (decoded, None),
-                };
-                let grid_position = if arc_replay.as_ref().is_some_and(|arc| !arc.done()) {
-                    command_ticks.map(|[_, _, z]| grid::virtual_arc_xyz6(target, z))
-                } else {
-                    command_ticks
-                };
-                if let Some(markers) = &bambu {
-                    markers.before_layer_motion(layer_index)?;
-                }
-                if layer_index != volume_layer {
-                    verify_region_volume(
-                        &plan.layers[volume_layer as usize],
-                        layer_nominal_volume,
-                        layer_support_volume,
-                    )?;
-                    for skipped in volume_layer + 1..layer_index {
-                        verify_region_volume(&plan.layers[skipped as usize], 0.0, 0.0)?;
-                    }
-                    volume_layer = layer_index;
-                    layer_nominal_volume = 0.0;
-                    layer_support_volume = 0.0;
-                }
-                let process = intent.process_for_tool(source_tool)?;
-                if cooling.is_none_or(|(index, _)| index != layer_index) {
-                    let layer = speeds::layer_cooling(
-                        intent,
-                        &plan.layers[layer_index as usize],
-                        layer_index,
-                    )?;
-                    if layer.slowed() {
-                        cooling_slowed_layers = count_event(cooling_slowed_layers)?;
-                        minimum_cooling_scale = minimum_cooling_scale.min(layer.scale);
-                    }
-                    cooling = Some((layer_index, layer));
-                }
-                let layer_cooling = cooling.map_or(speeds::LayerCooling::NONE, |(_, c)| c);
-                let wanted_fan = speeds::edge_fan_pwm(
-                    process.policy,
-                    move_speed_role,
-                    layer_index,
-                    layer_cooling.fan_blend,
-                    association.map_or(0, |a| a.overhang_band),
-                );
-                if fan_state != Some(wanted_fan) {
-                    return Err(failed(
-                        "motion without independently decoded queued process fan state",
-                    ));
-                }
-                if route.is_none()
-                    && let Some(accels) = &recipe.role_accelerations
-                {
-                    let wanted_accel = if source.is_some() {
-                        let exposed = association.is_some_and(|a| a.exposed);
-                        accels
-                            .for_role(move_speed_role, exposed, layer_index)
-                            .round() as u32
+                        None => (decoded, None),
+                    };
+                    let grid_position = if arc_replay.as_ref().is_some_and(|arc| !arc.done()) {
+                        command_ticks.map(|[_, _, z]| grid::virtual_arc_xyz6(target, z))
                     } else {
-                        accels.travel_mm_s2.round() as u32
+                        command_ticks
                     };
-                    if accel_state != Some(wanted_accel) {
-                        return Err(failed(
-                            "motion without independently decoded queued role acceleration",
-                        ));
+                    if let Some(markers) = &bambu {
+                        markers.before_layer_motion(layer_index)?;
                     }
-                }
-                let required_command = if source.is_some() {
-                    Command::Deposit
-                } else {
-                    Command::Travel
-                };
-                if decoded.command != required_command {
-                    return Err(failed(
-                        "command kind or mode does not match normalized motion",
-                    ));
-                }
-                // decode's exact field masks establish these values, not firmware defaults.
-                let position = [
-                    decoded.fields[0].ok_or_else(|| failed("missing X"))?,
-                    decoded.fields[1].ok_or_else(|| failed("missing Y"))?,
-                    decoded.fields[2].ok_or_else(|| failed("missing Z"))?,
-                ];
-                if let Some(routed) = &route {
-                    routed.check_motion(
-                        state
-                            .position
-                            .ok_or_else(|| failed("routed motion before native home"))?,
-                        position,
-                        intent,
-                    )?;
-                }
-                for axis in 0..3 {
-                    // Independent parsing admits at most six decimal places. Compare
-                    // that decoded number with this output contract's projection,
-                    // not raw-plan ±half-step (which admits the wrong tie neighbor).
-                    // Both conversions are correctly rounded f64 values; physical
-                    // decimal enclosure remains the shared proof operand, not extra
-                    // permission to choose another encoded coordinate.
-                    if position[axis] != project_xyz6_coordinate_mm(target[axis])? {
-                        return Err(failed("command position differs from projected XYZ6 path"));
-                    }
-                    if position[axis] < printer.build_envelope.min[axis]
-                        || position[axis] > printer.build_envelope.max[axis]
-                    {
-                        return Err(failed(
-                            "command position lies outside printer build envelope",
-                        ));
-                    }
-                }
-                if retracted_endpoint.is_some() && source.is_none() {
-                    let previous = state
-                        .position
-                        .ok_or_else(|| failed("hop without known actual position"))?;
-                    let RetractionPolicy::Enabled {
-                        z_hop_mm,
-                        z_hop_style,
-                        ..
-                    } = recipe.process.retraction
-                    else {
-                        unreachable!()
-                    };
-                    if z_hop_mm > 0.0 {
-                        let last_move = expected_recovery_moves.saturating_sub(1);
-                        let unsafe_hop = if recovery_moves == 0 {
-                            let xy_ok = z_hop_style == ZHopStyle::Sloped
-                                || position[0..2] == previous[0..2];
-                            !xy_ok
-                                || position[2] <= previous[2]
-                                || position[2] <= plan.layers[layer_index as usize].z_mm
-                        } else if recovery_moves < last_move {
-                            position[2] != previous[2]
-                        } else if recovery_moves == last_move {
-                            position[0..2] != previous[0..2] || position[2] >= previous[2]
-                        } else {
-                            true
-                        };
-                        if unsafe_hop {
-                            return Err(failed(
-                                "actual travel hop lacks vertical clearance, constant elevated Z or stationary-XY landing",
-                            ));
+                    if layer_index != volume_layer {
+                        verify_region_volume(
+                            &plan.layers[volume_layer as usize],
+                            layer_nominal_volume,
+                            layer_support_volume,
+                        )?;
+                        for skipped in volume_layer + 1..layer_index {
+                            verify_region_volume(&plan.layers[skipped as usize], 0.0, 0.0)?;
                         }
+                        volume_layer = layer_index;
+                        layer_nominal_volume = 0.0;
+                        layer_support_volume = 0.0;
                     }
-                    recovery_moves += 1;
-                }
-                max_position_error_mm = max_position_error_mm.max(distance(position, target));
-                let feed = decoded.fields[4].ok_or_else(|| failed("missing feed"))?;
-                let process_flow =
-                    speeds::flow_factor(recipe, &process, deposition_kind, layer_index);
-                let effective_flow =
-                    process_flow * association.and_then(|a| a.scarf_fraction).unwrap_or(1.0);
-                // The declared speed rule: role speed, the volumetric flow
-                // ceiling at this edge's width and the layer's cooling scale.
-                let mut process_speed = 0.0;
-                if let Some(association) = association {
-                    let base = speeds::base_speed_mm_s(
-                        recipe,
-                        &process,
+                    let process = intent.process_for_tool(source_tool)?;
+                    if cooling.is_none_or(|(index, _)| index != layer_index) {
+                        let layer = speeds::layer_cooling(
+                            intent,
+                            &plan.layers[layer_index as usize],
+                            layer_index,
+                        )?;
+                        if layer.slowed() {
+                            cooling_slowed_layers = count_event(cooling_slowed_layers)?;
+                            minimum_cooling_scale = minimum_cooling_scale.min(layer.scale);
+                        }
+                        cooling = Some((layer_index, layer));
+                    }
+                    let layer_cooling = cooling.map_or(speeds::LayerCooling::NONE, |(_, c)| c);
+                    let wanted_fan = speeds::edge_fan_pwm(
+                        process.policy,
                         move_speed_role,
-                        association.exposed,
                         layer_index,
-                    )
-                    .min(printer.max_print_feed_mm_s);
-                    let edge_base = if route.is_some() {
-                        base
-                    } else {
-                        speeds::overhang_edge_speed_mm_s(
-                            base,
-                            recipe.priority,
-                            association.overhang_band,
-                            recipe.process.minimum_print_speed_mm_s,
-                        )
-                    };
-                    let (unslowed, limited) = speeds::flow_limited_speed_mm_s(
-                        edge_base,
-                        association.width,
-                        association.physical_z[1] - association.physical_z[0],
-                        process_flow,
-                        process.max_volumetric_flow_mm3_s,
-                        route.is_some(),
+                        layer_cooling.fan_blend,
+                        association.map_or(0, |a| a.overhang_band),
                     );
-                    if limited {
-                        flow_limited_segments = count_event(flow_limited_segments)?;
+                    if fan_state != Some(wanted_fan) {
+                        return Err(failed(
+                            "motion without independently decoded queued process fan state",
+                        ));
                     }
-                    let cooled =
-                        layer_cooling.speed_mm_s(unslowed, recipe.process.minimum_print_speed_mm_s);
-                    process_speed = speeds::apply_outer_sheen_cap(
-                        cooled,
-                        deposition_kind,
-                        association.exposed,
-                        layer_index,
-                        outer_sheen_cap,
-                    );
-                }
-                let volume_per_mm = association.map_or(0.0, |association| {
-                    let height = association.physical_z[1] - association.physical_z[0];
-                    ((association.width - height) * height
-                        + std::f64::consts::PI * (height * 0.5).powi(2))
-                        * effective_flow
-                });
-                let expected_feed = 60.0
-                    * if source.is_some() {
-                        process_speed
-                    } else {
-                        recipe.travel_speed_mm_s
-                    };
-                let feed_limit = if source.is_some() {
-                    printer.max_print_feed_mm_s
-                } else {
-                    printer.max_travel_feed_mm_s
-                };
-                if feed <= 0.0
-                    || !expected_feed.is_finite()
-                    || (feed - expected_feed).abs() > F_HALF_STEP + arithmetic_slack(expected_feed)
-                    || feed / 60.0 > feed_limit + F_HALF_STEP / 60.0 + arithmetic_slack(feed_limit)
-                {
-                    return Err(failed(
-                        "command feed violates expected speed or printer limit",
-                    ));
-                }
-
-                if source.is_some() {
-                    let from = state
-                        .position
-                        .ok_or_else(|| failed("deposition before positioning"))?;
-                    let half = 0.5 * association.map_or(recipe.bead_width_mm, |a| a.width)
-                        + arc_segment.map_or(0.0, |segment| segment.sagitta);
-                    bed_exclusion::check(&printer.bed_exclusions, from, position, half)?;
-                }
-                if let Some(source) = source {
-                    let from = state
-                        .position
-                        .ok_or_else(|| failed("deposition before positioning"))?;
-                    if matches!(
-                        deposition_kind,
-                        DepositionKind::BottomSkin
-                            | DepositionKind::TopSkin
-                            | DepositionKind::SolidFill
-                            | DepositionKind::SparseFill
-                    ) && !(deposition_kind == DepositionKind::SparseFill
-                        && matches!(
-                            recipe.sparse_infill,
-                            SparseInfillPolicy::Gyroid
-                                | SparseInfillPolicy::CrossHatch
-                                | SparseInfillPolicy::Lightning
-                                | SparseInfillPolicy::WebRoof { .. }
-                        ))
+                    if route.is_none()
+                        && let Some(accels) = &recipe.role_accelerations
                     {
-                        let policy = if deposition_kind == DepositionKind::TopSkin {
-                            recipe.top_skin_axis
+                        let wanted_accel = if source.is_some() {
+                            let exposed = association.is_some_and(|a| a.exposed);
+                            accels
+                                .for_role(move_speed_role, exposed, layer_index)
+                                .round() as u32
                         } else {
-                            recipe.rectilinear_axis
+                            accels.travel_mm_s2.round() as u32
                         };
-                        let course = *alternation
-                            .get(layer_index as usize)
-                            .ok_or_else(|| failed("deposition outside a planned layer"))?;
-                        let mut fixed_axis =
-                            match policy {
+                        if accel_state != Some(wanted_accel) {
+                            return Err(failed(
+                                "motion without independently decoded queued role acceleration",
+                            ));
+                        }
+                    }
+                    let required_command = if source.is_some() {
+                        Command::Deposit
+                    } else {
+                        Command::Travel
+                    };
+                    if decoded.command != required_command {
+                        return Err(failed(
+                            "command kind or mode does not match normalized motion",
+                        ));
+                    }
+                    // decode's exact field masks establish these values, not firmware defaults.
+                    let position = [
+                        decoded.fields[0].ok_or_else(|| failed("missing X"))?,
+                        decoded.fields[1].ok_or_else(|| failed("missing Y"))?,
+                        decoded.fields[2].ok_or_else(|| failed("missing Z"))?,
+                    ];
+                    if let Some(routed) = &route {
+                        routed.check_motion(
+                            state
+                                .position
+                                .ok_or_else(|| failed("routed motion before native home"))?,
+                            position,
+                            intent,
+                        )?;
+                    }
+                    for axis in 0..3 {
+                        // Independent parsing admits at most six decimal places. Compare
+                        // that decoded number with this output contract's projection,
+                        // not raw-plan ±half-step (which admits the wrong tie neighbor).
+                        // Both conversions are correctly rounded f64 values; physical
+                        // decimal enclosure remains the shared proof operand, not extra
+                        // permission to choose another encoded coordinate.
+                        if position[axis] != project_xyz6_coordinate_mm(target[axis])? {
+                            return Err(failed(
+                                "command position differs from projected XYZ6 path",
+                            ));
+                        }
+                        if position[axis] < printer.build_envelope.min[axis]
+                            || position[axis] > printer.build_envelope.max[axis]
+                        {
+                            return Err(failed(
+                                "command position lies outside printer build envelope",
+                            ));
+                        }
+                    }
+                    if retracted_endpoint.is_some() && source.is_none() {
+                        let previous = state
+                            .position
+                            .ok_or_else(|| failed("hop without known actual position"))?;
+                        let RetractionPolicy::Enabled {
+                            z_hop_mm,
+                            z_hop_style,
+                            ..
+                        } = recipe.process.retraction
+                        else {
+                            unreachable!()
+                        };
+                        if z_hop_mm > 0.0 {
+                            let last_move = expected_recovery_moves.saturating_sub(1);
+                            let unsafe_hop = if recovery_moves == 0 {
+                                let xy_ok = z_hop_style == ZHopStyle::Sloped
+                                    || position[0..2] == previous[0..2];
+                                !xy_ok
+                                    || position[2] <= previous[2]
+                                    || position[2] <= plan.layers[layer_index as usize].z_mm
+                            } else if recovery_moves < last_move {
+                                position[2] != previous[2]
+                            } else if recovery_moves == last_move {
+                                position[0..2] != previous[0..2] || position[2] >= previous[2]
+                            } else {
+                                true
+                            };
+                            if unsafe_hop {
+                                return Err(failed(
+                                    "actual travel hop lacks vertical clearance, constant elevated Z or stationary-XY landing",
+                                ));
+                            }
+                        }
+                        recovery_moves += 1;
+                    }
+                    max_position_error_mm = max_position_error_mm.max(distance(position, target));
+                    let feed = decoded.fields[4].ok_or_else(|| failed("missing feed"))?;
+                    let process_flow =
+                        speeds::flow_factor(recipe, &process, deposition_kind, layer_index);
+                    let effective_flow =
+                        process_flow * association.and_then(|a| a.scarf_fraction).unwrap_or(1.0);
+                    // The declared speed rule: role speed, the volumetric flow
+                    // ceiling at this edge's width and the layer's cooling scale.
+                    let mut process_speed = 0.0;
+                    if let Some(association) = association {
+                        let base = speeds::base_speed_mm_s(
+                            recipe,
+                            &process,
+                            move_speed_role,
+                            association.exposed,
+                            layer_index,
+                        )
+                        .min(printer.max_print_feed_mm_s);
+                        let edge_base = if route.is_some() {
+                            base
+                        } else {
+                            speeds::overhang_edge_speed_mm_s(
+                                base,
+                                recipe.priority,
+                                association.overhang_band,
+                                recipe.process.minimum_print_speed_mm_s,
+                            )
+                        };
+                        let (unslowed, limited) = speeds::flow_limited_speed_mm_s(
+                            edge_base,
+                            association.width,
+                            association.physical_z[1] - association.physical_z[0],
+                            process_flow,
+                            process.max_volumetric_flow_mm3_s,
+                            route.is_some(),
+                        );
+                        if limited {
+                            flow_limited_segments = count_event(flow_limited_segments)?;
+                        }
+                        let cooled = layer_cooling
+                            .speed_mm_s(unslowed, recipe.process.minimum_print_speed_mm_s);
+                        process_speed = speeds::apply_outer_sheen_cap(
+                            cooled,
+                            deposition_kind,
+                            association.exposed,
+                            layer_index,
+                            outer_sheen_cap,
+                        );
+                    }
+                    let volume_per_mm = association.map_or(0.0, |association| {
+                        let height = association.physical_z[1] - association.physical_z[0];
+                        ((association.width - height) * height
+                            + std::f64::consts::PI * (height * 0.5).powi(2))
+                            * effective_flow
+                    });
+                    let expected_feed = 60.0
+                        * if source.is_some() {
+                            process_speed
+                        } else {
+                            recipe.travel_speed_mm_s
+                        };
+                    let feed_limit = if source.is_some() {
+                        printer.max_print_feed_mm_s
+                    } else {
+                        printer.max_travel_feed_mm_s
+                    };
+                    if feed <= 0.0
+                        || !expected_feed.is_finite()
+                        || (feed - expected_feed).abs()
+                            > F_HALF_STEP + arithmetic_slack(expected_feed)
+                        || feed / 60.0
+                            > feed_limit + F_HALF_STEP / 60.0 + arithmetic_slack(feed_limit)
+                    {
+                        return Err(failed(
+                            "command feed violates expected speed or printer limit",
+                        ));
+                    }
+
+                    if source.is_some() {
+                        let from = state
+                            .position
+                            .ok_or_else(|| failed("deposition before positioning"))?;
+                        let half = 0.5 * association.map_or(recipe.bead_width_mm, |a| a.width)
+                            + arc_segment.map_or(0.0, |segment| segment.sagitta);
+                        bed_exclusion::check(&printer.bed_exclusions, from, position, half)?;
+                    }
+                    if let Some(source) = source {
+                        let from = state
+                            .position
+                            .ok_or_else(|| failed("deposition before positioning"))?;
+                        if matches!(
+                            deposition_kind,
+                            DepositionKind::BottomSkin
+                                | DepositionKind::TopSkin
+                                | DepositionKind::SolidFill
+                                | DepositionKind::SparseFill
+                        ) && !(deposition_kind == DepositionKind::SparseFill
+                            && matches!(
+                                recipe.sparse_infill,
+                                SparseInfillPolicy::Gyroid
+                                    | SparseInfillPolicy::CrossHatch
+                                    | SparseInfillPolicy::Lightning
+                                    | SparseInfillPolicy::WebRoof { .. }
+                            ))
+                        {
+                            let policy = if deposition_kind == DepositionKind::TopSkin {
+                                recipe.top_skin_axis
+                            } else {
+                                recipe.rectilinear_axis
+                            };
+                            let course = *alternation
+                                .get(layer_index as usize)
+                                .ok_or_else(|| failed("deposition outside a planned layer"))?;
+                            let mut fixed_axis = match policy {
                                 RectilinearAxisPolicy::X => 1,
                                 RectilinearAxisPolicy::Y => 0,
                                 RectilinearAxisPolicy::AlternatingXY => {
@@ -1868,343 +1988,354 @@ fn verify_reader(
                                     if course.is_multiple_of(2) { 0 } else { 1 }
                                 }
                             };
-                        if deposition_kind == DepositionKind::SparseFill
-                            && matches!(recipe.sparse_infill, SparseInfillPolicy::Grid)
-                        {
-                            fixed_axis = if from[0] == position[0] {
-                                0
-                            } else if from[1] == position[1] || connector {
-                                1
-                            } else {
+                            if deposition_kind == DepositionKind::SparseFill
+                                && matches!(recipe.sparse_infill, SparseInfillPolicy::Grid)
+                            {
+                                fixed_axis = if from[0] == position[0] {
+                                    0
+                                } else if from[1] == position[1] || connector {
+                                    1
+                                } else {
+                                    return Err(failed(
+                                        "actual grid deposition must follow build X or Y",
+                                    ));
+                                };
+                            }
+                            if from[fixed_axis] != position[fixed_axis] && !connector {
                                 return Err(failed(
-                                    "actual grid deposition must follow build X or Y",
+                                    "actual ordinary deposition violates its authored axis policy",
                                 ));
-                            };
+                            }
                         }
-                        if from[fixed_axis] != position[fixed_axis] && !connector {
+                        let length =
+                            arc_segment.map_or_else(|| distance(from, position), |arc| arc.length);
+                        if let Some(hardware) = &intent.hardware {
+                            let radius = association.map_or(recipe.bead_width_mm, |a| a.width)
+                                * 0.5
+                                + arc_segment.map_or(0.0, |arc| arc.sagitta);
+                            let actual = spiling_contracts::geometry::AabbMm {
+                                min: [
+                                    from[0].min(position[0]) - radius,
+                                    from[1].min(position[1]) - radius,
+                                    association.map_or_else(
+                                        || from[2].min(position[2]) - recipe.layer_height_mm,
+                                        |a| a.physical_z[0],
+                                    ),
+                                ],
+                                max: [
+                                    from[0].max(position[0]) + radius,
+                                    from[1].max(position[1]) + radius,
+                                    from[2].max(position[2]),
+                                ],
+                            };
+                            hardware.admits_bounds(&actual).map_err(|e| failed(&e))?;
+                        }
+                        let nominal_length = distance(source, target);
+                        let support = deposition_kind.is_support();
+                        let adhesion = deposition_kind.is_adhesion();
+                        if support {
+                            layer_support_volume += nominal_length * volume_per_mm;
+                        } else if deposition_kind.is_model() {
+                            let planar_nominal =
+                                if association.is_some_and(|a| a.scarf_fraction.is_some()) {
+                                    (target[0] - source[0]).hypot(target[1] - source[1])
+                                } else {
+                                    nominal_length
+                                };
+                            layer_nominal_volume += planar_nominal * volume_per_mm;
+                        }
+                        if retracted_endpoint.is_some() {
+                            return Err(failed("deposition before exact stationary recovery"));
+                        }
+                        let next_e =
+                            decoded.fields[3].ok_or_else(|| failed("missing extrusion"))?;
+                        let delta_e = next_e - state.extrusion;
+                        // Independently decoded XYZ6 chord length owns constant-section
+                        // extrusion. Source endpoints separately own positional fidelity.
+                        let nominal_e = match (arc_segment, arc_replay.as_mut()) {
+                            (Some(arc), Some(replay)) => {
+                                let start = *replay.expected_start.get_or_insert(expected_e);
+                                let total = start + arc.swept * volume_per_mm / filament_area;
+                                let nominal = total - expected_e;
+                                expected_e = total;
+                                nominal
+                            }
+                            _ => {
+                                let nominal = length * volume_per_mm / filament_area;
+                                expected_e += nominal;
+                                nominal
+                            }
+                        };
+                        if !expected_e.is_finite()
+                            || length <= 0.0
+                            || nominal_length <= 0.0
+                            || !nominal_e.is_finite()
+                            || nominal_e <= 0.0
+                            || delta_e <= 0.0
+                        {
+                            return Err(failed("zero-length, nonpositive or nonfinite deposition"));
+                        }
+                        let cumulative_error = (next_e - expected_e).abs();
+                        let segment_error = (delta_e - nominal_e).abs();
+                        max_extrusion_error_mm = max_extrusion_error_mm
+                            .max(cumulative_error)
+                            .max(segment_error);
+                        if cumulative_error > E_HALF_STEP + arithmetic_slack(expected_e)
+                            || segment_error > 2.0 * E_HALF_STEP + arithmetic_slack(expected_e)
+                        {
                             return Err(failed(
-                                "actual ordinary deposition violates its authored axis policy",
+                                "absolute or incremental extrusion differs from nominal volume",
                             ));
                         }
-                    }
-                    let length =
-                        arc_segment.map_or_else(|| distance(from, position), |arc| arc.length);
-                    if let Some(hardware) = &intent.hardware {
-                        let radius = association.map_or(recipe.bead_width_mm, |a| a.width) * 0.5
-                            + arc_segment.map_or(0.0, |arc| arc.sagitta);
-                        let actual = spiling_contracts::geometry::AabbMm {
-                            min: [
-                                from[0].min(position[0]) - radius,
-                                from[1].min(position[1]) - radius,
-                                association.map_or_else(
-                                    || from[2].min(position[2]) - recipe.layer_height_mm,
-                                    |a| a.physical_z[0],
-                                ),
-                            ],
-                            max: [
-                                from[0].max(position[0]) + radius,
-                                from[1].max(position[1]) + radius,
-                                from[2].max(position[2]),
-                            ],
-                        };
-                        hardware.admits_bounds(&actual).map_err(|e| failed(&e))?;
-                    }
-                    let nominal_length = distance(source, target);
-                    let support = deposition_kind.is_support();
-                    let adhesion = deposition_kind.is_adhesion();
-                    if support {
-                        layer_support_volume += nominal_length * volume_per_mm;
-                    } else if deposition_kind.is_model() {
-                        let planar_nominal =
-                            if association.is_some_and(|a| a.scarf_fraction.is_some()) {
-                                (target[0] - source[0]).hypot(target[1] - source[1])
-                            } else {
-                                nominal_length
-                            };
-                        layer_nominal_volume += planar_nominal * volume_per_mm;
-                    }
-                    if retracted_endpoint.is_some() {
-                        return Err(failed("deposition before exact stationary recovery"));
-                    }
-                    let next_e = decoded.fields[3].ok_or_else(|| failed("missing extrusion"))?;
-                    let delta_e = next_e - state.extrusion;
-                    // Independently decoded XYZ6 chord length owns constant-section
-                    // extrusion. Source endpoints separately own positional fidelity.
-                    let nominal_e = match (arc_segment, arc_replay.as_mut()) {
-                        (Some(arc), Some(replay)) => {
-                            let start = *replay.expected_start.get_or_insert(expected_e);
-                            let total = start + arc.swept * volume_per_mm / filament_area;
-                            let nominal = total - expected_e;
-                            expected_e = total;
-                            nominal
-                        }
-                        _ => {
-                            let nominal = length * volume_per_mm / filament_area;
-                            expected_e += nominal;
-                            nominal
-                        }
-                    };
-                    if !expected_e.is_finite()
-                        || length <= 0.0
-                        || nominal_length <= 0.0
-                        || !nominal_e.is_finite()
-                        || nominal_e <= 0.0
-                        || delta_e <= 0.0
-                    {
-                        return Err(failed("zero-length, nonpositive or nonfinite deposition"));
-                    }
-                    let cumulative_error = (next_e - expected_e).abs();
-                    let segment_error = (delta_e - nominal_e).abs();
-                    max_extrusion_error_mm = max_extrusion_error_mm
-                        .max(cumulative_error)
-                        .max(segment_error);
-                    if cumulative_error > E_HALF_STEP + arithmetic_slack(expected_e)
-                        || segment_error > 2.0 * E_HALF_STEP + arithmetic_slack(expected_e)
-                    {
-                        return Err(failed(
-                            "absolute or incremental extrusion differs from nominal volume",
-                        ));
-                    }
-                    let association = association.ok_or_else(|| {
-                        failed("deposition lost its local width/interval association")
-                    })?;
-                    // The minimum governs commanded moves: a whole arc, not the
-                    // planned edges replayed along it.
-                    if arc_segment.is_none() && !program_coordinates::meets_minimum_command(length)
-                    {
-                        return Err(failed(
-                            "deposition command is below the declared software minimum length",
-                        ));
-                    }
-                    let length_error = (xyz_endpoint_error(from)?
-                        + xyz_endpoint_error(position)?
-                        + arithmetic_slack(length))
-                    .next_up();
-                    let extrusion_error = (e8_endpoint_error(next_e)
-                        + e8_endpoint_error(state.extrusion)
-                        + 2.0 * f64::EPSILON * delta_e.abs())
-                    .next_up();
-                    let bounds = program_coordinates::commanded_stadium_width_enclosure_mm(
-                        length,
-                        length_error,
-                        delta_e,
-                        extrusion_error,
-                        filament_area,
-                        association.physical_z[1] - association.physical_z[0],
-                        effective_flow,
-                    )?;
-                    // Quantized E can give a width-equivalent value below height even
-                    // for an admitted circular nominal target. Nominal geometry and the
-                    // independent forward E volume check above own that model domain;
-                    // keep the FULL actual algebraic interval for all checks below.
-                    // The planned width must lie in the decoded interval widened by
-                    // the E word's own rounding (half a step at each endpoint); only
-                    // the remainder counts against the lateral command budget.
-                    let represented = program_coordinates::commanded_stadium_width_enclosure_mm(
-                        length,
-                        length_error,
-                        delta_e,
-                        // An E delta below one step can represent any width
-                        // down to nearly zero; keep the interval positive.
-                        (extrusion_error + 2.0 * E_HALF_STEP)
-                            .next_up()
-                            .min(delta_e.abs() * (1.0 - 1e-9)),
-                        filament_area,
-                        association.physical_z[1] - association.physical_z[0],
-                        effective_flow,
-                    )?;
-                    let width_error = (represented[0] - association.width)
-                        .max(association.width - represented[1])
-                        .max(0.0);
-                    // A bead's lateral error is in XY; its Z is enclosed by the
-                    // bead height checks.
-                    let lateral = |a: [f64; 3], b: [f64; 3]| {
-                        let dx = a[0] - b[0];
-                        let dy = a[1] - b[1];
-                        (dx * dx + dy * dy).sqrt()
-                    };
-                    // An arc replays through its rounded I/J centre, which moves
-                    // the decoded curve up to half a step on each axis on its own.
-                    let centre_rounding = std::f64::consts::SQRT_2 * XYZ_HALF_STEP;
-                    let center_error = lateral(source, from).max(lateral(target, position)).max(
-                        arc_segment.map_or(0.0, |arc| (arc.deviation - centre_rounding).max(0.0)),
-                    );
-                    // The E words must be able to represent a width inside the
-                    // printer's limits.
-                    if represented[1] < printer.deposition_limits.min_bead_width_mm
-                        || represented[0] > printer.deposition_limits.max_bead_width_mm
-                        || width_error + center_error
-                            > program_coordinates::MAX_BEAD_COMMAND_LATERAL_ERROR_MM
-                    {
-                        return Err(failed(format!(
-                            "decoded XYZ6/E8 nominal bead width exceeds its process or lateral command enclosure: width {} in [{}, {}], width error {}, centre error {}, length {}",
-                            association.width,
-                            bounds[0],
-                            bounds[1],
-                            width_error,
-                            center_error,
-                            length,
-                        )));
-                    }
-                    if let Some(grid) = &mut support_grid
-                        && !deposition_kind.is_ironing()
-                        && !association.scarf_tail
-                    {
-                        grid.record(grid::RoadInput {
-                            layer: layer_index,
-                            line: line_index + 1,
-                            path: association.path,
-                            role: deposition_kind,
-                            from: prior_grid_position.ok_or_else(|| {
-                                failed("no decoded starting XYZ6 coordinates for deposition")
-                            })?,
-                            to: grid_position.ok_or_else(|| {
-                                failed("no decoded ending XYZ6 coordinates for deposition")
-                            })?,
-                            physical_z: association.physical_z,
-                            maximum_width_mm: bounds[1].max(association.width),
-                            minimum_width_mm: bounds[0].min(association.width),
-                            length_upper_mm: (length + length_error).next_up(),
-                            arc_deviation_mm: arc_segment
-                                .map_or(0.0, |segment| segment.grid_deviation_mm),
+                        let association = association.ok_or_else(|| {
+                            failed("deposition lost its local width/interval association")
                         })?;
-                    }
-                    if association.owner == Some(DepositionOwner::Wall) && !association.scarf_tail {
-                        let edge = CommandedWallEdge {
-                            width: represented,
-                            length_lower: (length - length_error).next_down(),
+                        // The minimum governs commanded moves: a whole arc, not the
+                        // planned edges replayed along it.
+                        if arc_segment.is_none()
+                            && !program_coordinates::meets_minimum_command(length)
+                        {
+                            return Err(failed(
+                                "deposition command is below the declared software minimum length",
+                            ));
+                        }
+                        let length_error = (xyz_endpoint_error(from)?
+                            + xyz_endpoint_error(position)?
+                            + arithmetic_slack(length))
+                        .next_up();
+                        let extrusion_error = (e8_endpoint_error(next_e)
+                            + e8_endpoint_error(state.extrusion)
+                            + 2.0 * f64::EPSILON * delta_e.abs())
+                        .next_up();
+                        let bounds = program_coordinates::commanded_stadium_width_enclosure_mm(
+                            length,
+                            length_error,
+                            delta_e,
+                            extrusion_error,
+                            filament_area,
+                            association.physical_z[1] - association.physical_z[0],
+                            effective_flow,
+                        )?;
+                        // Quantized E can give a width-equivalent value below height even
+                        // for an admitted circular nominal target. Nominal geometry and the
+                        // independent forward E volume check above own that model domain;
+                        // keep the FULL actual algebraic interval for all checks below.
+                        // The planned width must lie in the decoded interval widened by
+                        // the E word's own rounding (half a step at each endpoint); only
+                        // the remainder counts against the lateral command budget.
+                        let represented =
+                            program_coordinates::commanded_stadium_width_enclosure_mm(
+                                length,
+                                length_error,
+                                delta_e,
+                                // An E delta below one step can represent any width
+                                // down to nearly zero; keep the interval positive.
+                                (extrusion_error + 2.0 * E_HALF_STEP)
+                                    .next_up()
+                                    .min(delta_e.abs() * (1.0 - 1e-9)),
+                                filament_area,
+                                association.physical_z[1] - association.physical_z[0],
+                                effective_flow,
+                            )?;
+                        let width_error = (represented[0] - association.width)
+                            .max(association.width - represented[1])
+                            .max(0.0);
+                        // A bead's lateral error is in XY; its Z is enclosed by the
+                        // bead height checks.
+                        let lateral = |a: [f64; 3], b: [f64; 3]| {
+                            let dx = a[0] - b[0];
+                            let dy = a[1] - b[1];
+                            (dx * dx + dy * dy).sqrt()
                         };
-                        if let Some(previous) = previous_wall_edge {
-                            verify_wall_gradient(previous, edge)?;
+                        // An arc replays through its rounded I/J centre, which moves
+                        // the decoded curve up to half a step on each axis on its own.
+                        let centre_rounding = std::f64::consts::SQRT_2 * XYZ_HALF_STEP;
+                        let center_error =
+                            lateral(source, from).max(lateral(target, position)).max(
+                                arc_segment
+                                    .map_or(0.0, |arc| (arc.deviation - centre_rounding).max(0.0)),
+                            );
+                        // The E words must be able to represent a width inside the
+                        // printer's limits.
+                        if represented[1] < printer.deposition_limits.min_bead_width_mm
+                            || represented[0] > printer.deposition_limits.max_bead_width_mm
+                            || width_error + center_error
+                                > program_coordinates::MAX_BEAD_COMMAND_LATERAL_ERROR_MM
+                        {
+                            return Err(failed(format!(
+                                "decoded XYZ6/E8 nominal bead width exceeds its process or lateral command enclosure: width {} in [{}, {}], width error {}, centre error {}, length {}",
+                                association.width,
+                                bounds[0],
+                                bounds[1],
+                                width_error,
+                                center_error,
+                                length,
+                            )));
                         }
-                        let first = *first_wall_edge.get_or_insert(edge);
-                        if closes_wall {
-                            verify_wall_gradient(edge, first)?;
+                        if let Some(grid) = &mut support_grid
+                            && !deposition_kind.is_ironing()
+                            && !association.scarf_tail
+                        {
+                            grid.record(grid::RoadInput {
+                                layer: layer_index,
+                                line: line_index + 1,
+                                path: association.path,
+                                role: deposition_kind,
+                                from: prior_grid_position.ok_or_else(|| {
+                                    failed("no decoded starting XYZ6 coordinates for deposition")
+                                })?,
+                                to: grid_position.ok_or_else(|| {
+                                    failed("no decoded ending XYZ6 coordinates for deposition")
+                                })?,
+                                physical_z: association.physical_z,
+                                maximum_width_mm: bounds[1].max(association.width),
+                                minimum_width_mm: bounds[0].min(association.width),
+                                length_upper_mm: (length + length_error).next_up(),
+                                arc_deviation_mm: arc_segment
+                                    .map_or(0.0, |segment| segment.grid_deviation_mm),
+                            })?;
                         }
-                        previous_wall_edge = Some(edge);
+                        if association.owner == Some(DepositionOwner::Wall)
+                            && !association.scarf_tail
+                        {
+                            let edge = CommandedWallEdge {
+                                width: represented,
+                                length_lower: (length - length_error).next_down(),
+                            };
+                            if let Some(previous) = previous_wall_edge {
+                                verify_wall_gradient(previous, edge)?;
+                            }
+                            let first = *first_wall_edge.get_or_insert(edge);
+                            if closes_wall {
+                                verify_wall_gradient(edge, first)?;
+                            }
+                            previous_wall_edge = Some(edge);
+                        }
+                        let speed = feed / 60.0;
+                        let flow = delta_e * filament_area * speed / length;
+                        // E deltas have two rounded endpoints; a segment's decoded length
+                        // differs from its ideal by at most two XYZ rounding-vector norms.
+                        let position_delta_bound =
+                            2.0 * 3.0_f64.sqrt() * XYZ_HALF_STEP + arithmetic_slack(nominal_length);
+                        let rounding_flow_slack = (process.max_volumetric_flow_mm3_s
+                            * position_delta_bound
+                            + 2.0 * E_HALF_STEP * filament_area * speed)
+                            / length
+                            + volume_per_mm * F_HALF_STEP / 60.0;
+                        if !flow.is_finite()
+                            || !rounding_flow_slack.is_finite()
+                            || flow
+                                > process.max_volumetric_flow_mm3_s
+                                    + rounding_flow_slack
+                                    + arithmetic_slack(flow)
+                        {
+                            return Err(failed("decoded volumetric flow exceeds printer limit"));
+                        }
+                        if let Some(routed) = &mut route {
+                            routed.record_model(
+                                source_tool.ok_or_else(|| {
+                                    failed("model deposition lost its source tool")
+                                })?,
+                                state.extrusion,
+                                next_e,
+                            )?;
+                        }
+                        state.extrusion = next_e;
+                        if let Some(ams) = ams_verifier.as_mut() {
+                            ams.record_deposition(deposition_kind, delta_e);
+                        }
+                        if support {
+                            support_deposition_segments = count_event(support_deposition_segments)?;
+                            support_filament += delta_e;
+                        } else if adhesion {
+                            adhesion_deposition_segments =
+                                count_event(adhesion_deposition_segments)?;
+                            adhesion_filament += delta_e;
+                        } else {
+                            deposition_segments = count_event(deposition_segments)?;
+                            object_filament += delta_e;
+                        }
+                        if deposition_segments
+                            .checked_add(support_deposition_segments)
+                            .and_then(|n| n.checked_add(adhesion_deposition_segments))
+                            .is_none()
+                        {
+                            return Err(failed(
+                                "deposition segment count exceeds its u32 representation",
+                            ));
+                        }
+                    } else {
+                        // Every stored path has an explicit entry travel; wall continuity
+                        // never crosses a travel, even if endpoints happen to coincide.
+                        first_wall_edge = None;
+                        previous_wall_edge = None;
+                        travel_segments = count_event(travel_segments)?;
                     }
-                    let speed = feed / 60.0;
-                    let flow = delta_e * filament_area * speed / length;
-                    // E deltas have two rounded endpoints; a segment's decoded length
-                    // differs from its ideal by at most two XYZ rounding-vector norms.
-                    let position_delta_bound =
-                        2.0 * 3.0_f64.sqrt() * XYZ_HALF_STEP + arithmetic_slack(nominal_length);
-                    let rounding_flow_slack = (process.max_volumetric_flow_mm3_s
-                        * position_delta_bound
-                        + 2.0 * E_HALF_STEP * filament_area * speed)
-                        / length
-                        + volume_per_mm * F_HALF_STEP / 60.0;
-                    if !flow.is_finite()
-                        || !rounding_flow_slack.is_finite()
-                        || flow
-                            > process.max_volumetric_flow_mm3_s
-                                + rounding_flow_slack
-                                + arithmetic_slack(flow)
-                    {
-                        return Err(failed("decoded volumetric flow exceeds printer limit"));
-                    }
-                    if let Some(routed) = &mut route {
-                        routed.record_model(
-                            source_tool
-                                .ok_or_else(|| failed("model deposition lost its source tool"))?,
+                    if let Some(sink) = replay.as_deref_mut() {
+                        let kind = if source.is_none() {
+                            0
+                        } else {
+                            match deposition_kind {
+                                spiling_contracts::manufacturing::DepositionKind::Perimeter => 1,
+                                spiling_contracts::manufacturing::DepositionKind::SolidFill => 2,
+                                DepositionKind::BottomSkin => 3,
+                                DepositionKind::TopSkin => 4,
+                                DepositionKind::SparseFill => 5,
+                                DepositionKind::Bridge => 8,
+                                DepositionKind::Support => 9,
+                                DepositionKind::SupportInterface => 10,
+                                DepositionKind::SeparatorWall => 13,
+                                // Non-model deposition without a model owner.
+                                DepositionKind::Skirt
+                                | DepositionKind::Brim
+                                | DepositionKind::Ironing => 15,
+                            }
+                        };
+                        sink.push_associated(
+                            position,
                             state.extrusion,
-                            next_e,
+                            feed,
+                            (line_index + 1) as u32,
+                            layer_index,
+                            kind,
+                            association,
                         )?;
                     }
-                    state.extrusion = next_e;
-                    if let Some(ams) = ams_verifier.as_mut() {
-                        ams.record_deposition(deposition_kind, delta_e);
+                    state.position = Some(position);
+                    prior_grid_position = grid_position;
+                    if arc_replay.as_ref().is_none_or(ArcReplay::done) {
+                        break;
                     }
-                    if support {
-                        support_deposition_segments = count_event(support_deposition_segments)?;
-                        support_filament += delta_e;
-                    } else if adhesion {
-                        adhesion_deposition_segments = count_event(adhesion_deposition_segments)?;
-                        adhesion_filament += delta_e;
-                    } else {
-                        deposition_segments = count_event(deposition_segments)?;
-                        object_filament += delta_e;
-                    }
-                    if deposition_segments
-                        .checked_add(support_deposition_segments)
-                        .and_then(|n| n.checked_add(adhesion_deposition_segments))
-                        .is_none()
-                    {
-                        return Err(failed(
-                            "deposition segment count exceeds its u32 representation",
-                        ));
-                    }
-                } else {
-                    // Every stored path has an explicit entry travel; wall continuity
-                    // never crosses a travel, even if endpoints happen to coincide.
-                    first_wall_edge = None;
-                    previous_wall_edge = None;
-                    travel_segments = count_event(travel_segments)?;
-                }
-                if let Some(sink) = replay.as_deref_mut() {
-                    let kind = if source.is_none() {
-                        0
-                    } else {
-                        match deposition_kind {
-                            spiling_contracts::manufacturing::DepositionKind::Perimeter => 1,
-                            spiling_contracts::manufacturing::DepositionKind::SolidFill => 2,
-                            DepositionKind::BottomSkin => 3,
-                            DepositionKind::TopSkin => 4,
-                            DepositionKind::SparseFill => 5,
-                            DepositionKind::Bridge => 8,
-                            DepositionKind::Support => 9,
-                            DepositionKind::SupportInterface => 10,
-                            DepositionKind::SeparatorWall => 13,
-                            // Non-model deposition without a model owner.
-                            DepositionKind::Skirt
-                            | DepositionKind::Brim
-                            | DepositionKind::Ironing => 15,
-                        }
-                    };
-                    sink.push_associated(
-                        position,
-                        state.extrusion,
-                        feed,
-                        (line_index + 1) as u32,
-                        layer_index,
-                        kind,
-                        association,
-                    )?;
-                }
-                state.position = Some(position);
-                prior_grid_position = grid_position;
-                if arc_replay.as_ref().is_none_or(ArcReplay::done) {
-                    break;
                 }
             }
+            Ok(())
+        })?;
+        cancelled(cancel)?;
+        vclock.mark("decode");
+        let remaining = expected.next().transpose()?;
+        if setup_index != setup_len
+            || remaining.is_some()
+            || deposition_segments + support_deposition_segments == 0
+            || retracted_endpoint.is_some()
+            || lifecycle.as_mut().is_some_and(|lc| !lc.done())
+            || route.as_ref().is_some_and(|routed| !routed.done())
+        {
+            return Err(failed("program is missing setup or normalized motions"));
         }
-        Ok(())
-    })?;
-    cancelled(cancel)?;
-    vclock.mark("decode");
-    let remaining = expected.next().transpose()?;
-    if setup_index != setup_len
-        || remaining.is_some()
-        || deposition_segments + support_deposition_segments == 0
-        || retracted_endpoint.is_some()
-        || lifecycle.as_mut().is_some_and(|lc| !lc.done())
-        || route.as_ref().is_some_and(|routed| !routed.done())
-    {
-        return Err(failed("program is missing setup or normalized motions"));
-    }
-    if let Some(lc) = &lifecycle {
-        lc.check_shutdown()?;
-    }
-    if let Some(markers) = &bambu {
-        markers.finish(plan.layers.len())?;
-    }
-    verify_region_volume(
-        &plan.layers[volume_layer as usize],
-        layer_nominal_volume,
-        layer_support_volume,
-    )?;
-    for layer in plan.layers.iter().skip(volume_layer as usize + 1) {
-        verify_region_volume(layer, 0.0, 0.0)?;
+        if let Some(lc) = &lifecycle {
+            lc.check_shutdown()?;
+        }
+        if let Some(markers) = &bambu {
+            markers.finish(plan.layers.len())?;
+        }
+        verify_region_volume(
+            &plan.layers[volume_layer as usize],
+            layer_nominal_volume,
+            layer_support_volume,
+        )?;
+        for layer in plan.layers.iter().skip(volume_layer as usize + 1) {
+            verify_region_volume(layer, 0.0, 0.0)?;
+        }
     }
     adhesion::verify(plan, recipe, cancel)?;
     // The support grid's ancestry and clearance replay and the remaining

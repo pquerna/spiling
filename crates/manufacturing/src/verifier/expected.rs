@@ -302,6 +302,16 @@ pub(super) enum Action {
         expected_moves: u8,
     },
 }
+#[derive(Clone, Copy)]
+pub(super) struct LayerEntryState {
+    pub position: Option<[f64; 3]>,
+    pub prev_segment: Option<([f64; 3], [f64; 3])>,
+    pub fan: Option<u8>,
+    pub active_accel: Option<u32>,
+    pub later_nozzle_done: bool,
+    pub later_bed_done: bool,
+}
+
 pub(super) struct Expected<'a> {
     plan: &'a NormalizedPrintPlan,
     intent: &'a ManufacturingIntent,
@@ -316,6 +326,7 @@ pub(super) struct Expected<'a> {
     ams_active_slot: u8,
     ams_frame_checked_layer: Option<usize>,
     layer: usize,
+    end_layer: usize,
     path: usize,
     prefix: [Option<Action>; 16],
     prefix_index: usize,
@@ -358,6 +369,7 @@ impl<'a> Expected<'a> {
             ams_active_slot: 0,
             ams_frame_checked_layer: None,
             layer: 0,
+            end_layer: plan.layers.len(),
             path: 0,
             prefix: [None; 16],
             prefix_index: 0,
@@ -378,6 +390,131 @@ impl<'a> Expected<'a> {
                 plan.layers.last().unwrap().z_mm + job.transition_lift_mm
             }),
         }
+    }
+
+    pub(super) fn for_layers(
+        plan: &'a NormalizedPrintPlan,
+        intent: &'a ManufacturingIntent,
+        range: std::ops::Range<usize>,
+        entry: LayerEntryState,
+        cooling: Option<(usize, speeds::LayerCooling)>,
+    ) -> Self {
+        Self {
+            plan,
+            intent,
+            recipe: &intent.recipe,
+            cooling,
+            later_nozzle_done: entry.later_nozzle_done,
+            later_bed_done: entry.later_bed_done,
+            bambu_ams: None,
+            last_ams_change: None,
+            ams_active_slot: 0,
+            ams_frame_checked_layer: None,
+            layer: range.start,
+            end_layer: range.end.min(plan.layers.len()),
+            path: 0,
+            prefix: [None; 16],
+            prefix_index: 0,
+            edge: 0,
+            edges: None,
+            scarf: None,
+            scarf_tail_edge: 0,
+            position: entry.position,
+            prev_segment: entry.prev_segment,
+            fan: entry.fan,
+            active_accel: entry.active_accel,
+            pending_move: None,
+            loaded: false,
+            routing: None,
+            previous_group: None,
+            groups_started: 0,
+            safe_z: 0.0,
+        }
+    }
+
+    /// Compute exact non-routed, non-AMS cross-layer entry states in O(layers).
+    pub(super) fn compute_layer_entries(
+        plan: &NormalizedPrintPlan,
+        intent: &ManufacturingIntent,
+        initial_position: Option<[f64; 3]>,
+        coolings: &[speeds::LayerCooling],
+    ) -> Result<Vec<LayerEntryState>, ManufacturingError> {
+        let recipe = &intent.recipe;
+        let mut entries = Vec::with_capacity(plan.layers.len());
+        let mut current = LayerEntryState {
+            position: initial_position,
+            prev_segment: None,
+            fan: None,
+            active_accel: None,
+            later_nozzle_done: false,
+            later_bed_done: false,
+        };
+        for (layer_idx, layer) in plan.layers.iter().enumerate() {
+            entries.push(current);
+            let Some(last_path) = layer.paths.last() else {
+                continue;
+            };
+            let edges = last_path.checked_edges()?;
+            let edge_count = edges.len();
+            if edge_count == 0 {
+                continue;
+            }
+            if layer_idx > 0
+                && matches!(intent.printer.workflow, JobWorkflow::CompleteMarlin { .. })
+            {
+                current.later_nozzle_done = true;
+                current.later_bed_done = true;
+            }
+            let speed_role = speeds::speed_role(recipe, layer, last_path.kind, last_path.owner);
+            let last_regular_idx = edge_count - 1;
+            let overhang_band = last_path.overhang_band(last_regular_idx);
+            let fan_blend = coolings[layer_idx].fan_blend;
+            current.fan = Some(speeds::edge_fan_pwm(
+                &recipe.process,
+                speed_role,
+                layer_idx as u32,
+                fan_blend,
+                overhang_band,
+            ));
+            if let Some(accels) = &recipe.role_accelerations {
+                current.active_accel = Some(
+                    accels
+                        .for_role(speed_role, last_path.exposed, layer_idx as u32)
+                        .round() as u32,
+                );
+            }
+            let scarf = scarf_ramp_plan(recipe.scarf_seam, layer_idx as u32, last_path);
+            let (source, target) = if let Some(ref sr) = scarf
+                && sr.prefix_edges > 0
+            {
+                let tail_idx = sr.prefix_edges - 1;
+                let e = edges.edge(tail_idx).unwrap();
+                (e.points_mm[0], e.points_mm[1])
+            } else if let Some(ref sr) = scarf
+                && last_regular_idx < sr.prefix_edges
+            {
+                let e = edges.edge(last_regular_idx).unwrap();
+                let height = last_path.height_mm();
+                let z0 = last_path.physical_z_mm[0]
+                    + sr.vertex_height_fraction(last_regular_idx) * height;
+                let z1 = if last_regular_idx + 1 == sr.prefix_edges {
+                    last_path.physical_z_mm[1]
+                } else {
+                    last_path.physical_z_mm[0]
+                        + sr.vertex_height_fraction(last_regular_idx + 1) * height
+                };
+                (
+                    [e.points_mm[0][0], e.points_mm[0][1], z0],
+                    [e.points_mm[1][0], e.points_mm[1][1], z1],
+                )
+            } else {
+                let e = edges.edge(last_regular_idx).unwrap();
+                (e.points_mm[0], e.points_mm[1])
+            };
+            current.position = Some(target);
+            current.prev_segment = Some((source, target));
+        }
+        Ok(entries)
     }
     fn load(&mut self) -> Result<(), ManufacturingError> {
         let p = &self.plan.layers[self.layer].paths[self.path];
@@ -629,7 +766,7 @@ impl Iterator for Expected<'_> {
             if let Some(pending) = self.pending_move.take() {
                 return Some(Ok(pending));
             }
-            if self.layer == self.plan.layers.len() {
+            if self.layer == self.end_layer {
                 return None;
             }
             if let Some(ams) = self.bambu_ams
@@ -662,7 +799,7 @@ impl Iterator for Expected<'_> {
                 let next = match next {
                     Ok(value) => value,
                     Err(error) => {
-                        self.layer = self.plan.layers.len();
+                        self.layer = self.end_layer;
                         return Some(Err(error));
                     }
                 };
@@ -689,7 +826,7 @@ impl Iterator for Expected<'_> {
             if !self.loaded
                 && let Err(error) = self.load()
             {
-                self.layer = self.plan.layers.len();
+                self.layer = self.end_layer;
                 return Some(Err(error));
             }
             while self.prefix_index < self.prefix.len() {
@@ -798,7 +935,7 @@ impl Iterator for Expected<'_> {
                 let edges = match path.checked_edges() {
                     Ok(e) => e,
                     Err(err) => {
-                        self.layer = self.plan.layers.len();
+                        self.layer = self.end_layer;
                         return Some(Err(err));
                     }
                 };

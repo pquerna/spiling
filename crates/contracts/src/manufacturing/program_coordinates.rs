@@ -114,6 +114,7 @@ pub fn project_xyz6_point_mm(point: [f64; 3]) -> Result<[f64; 3], ManufacturingE
 
 /// Remaining physical-decimal error of an already projected XYZ6 coordinate.
 /// This is an output-representation enclosure, never geometry-policy slack.
+#[inline]
 pub fn xyz6_coordinate_error_mm(rounded: f64) -> Result<f64, ManufacturingError> {
     if !rounded.is_finite() || rounded.abs() > MAX_XYZ6_COORDINATE_MM {
         return Err(conditioning(
@@ -124,15 +125,15 @@ pub fn xyz6_coordinate_error_mm(rounded: f64) -> Result<f64, ManufacturingError>
     // binary representation: 10^3 / 8 is the integer 125. This also covers
     // integer/zero coordinates, without weakening non-dyadic bounds.
     let binary_grid = rounded * PROGRAM_XYZ_DYADIC;
-    if binary_grid.is_finite() && binary_grid.fract() == 0.0 {
+    if binary_grid == binary_grid.trunc() {
         return Ok(0.0);
     }
-    let half_quantum = (0.5 / PROGRAM_XYZ_SCALE).next_up();
+    const HALF_QUANTUM: f64 = (0.5 / PROGRAM_XYZ_SCALE).next_up();
     let ulp = (rounded.next_up() - rounded).max(rounded - rounded.next_down());
-    Ok(if ulp < half_quantum {
+    Ok(if ulp < HALF_QUANTUM {
         ulp.next_up()
     } else {
-        half_quantum
+        HALF_QUANTUM
     })
 }
 

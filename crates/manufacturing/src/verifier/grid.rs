@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 
 mod ancestry;
 mod clearance;
-pub(super) use clearance::{Clearance, RoadInput};
+pub(super) use clearance::{Clearance, Road, RoadInput};
 
 const CELL_TICKS: i64 = SUPPORT_GRID_CELL_XYZ6 as i64;
 const MAX_XYZ6_TICKS: i64 = MAX_NM;

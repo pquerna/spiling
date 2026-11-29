@@ -25,7 +25,7 @@ pub(in crate::verifier) struct RoadInput {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Road {
+pub(in crate::verifier) struct Road {
     pub(super) chord: Chord,
     pub(super) height: [f64; 2],
     radius_mm: f64,
@@ -228,17 +228,59 @@ impl Clearance {
         })
     }
 
-    pub(in crate::verifier) fn record(
-        &mut self,
+    pub(in crate::verifier) fn build_road(
         input: RoadInput,
-    ) -> Result<(), ManufacturingError> {
+    ) -> Result<Option<Road>, ManufacturingError> {
         if input.role.is_model()
             || matches!(
                 input.role,
                 DepositionKind::Support | DepositionKind::SupportInterface
             )
         {
-            self.admission.push(&mut self.roads, Road::new(input)?)?;
+            Ok(Some(Road::new(input)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(in crate::verifier) fn reserve_roads(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), ManufacturingError> {
+        if additional == 0 {
+            return Ok(());
+        }
+        let required = self
+            .roads
+            .len()
+            .checked_add(additional)
+            .ok_or_else(exhausted)?;
+        self.admission.reserve(&mut self.roads, required)
+    }
+
+    pub(in crate::verifier) fn extend_roads(
+        &mut self,
+        roads: &[Road],
+    ) -> Result<(), ManufacturingError> {
+        if roads.is_empty() {
+            return Ok(());
+        }
+        let required = self
+            .roads
+            .len()
+            .checked_add(roads.len())
+            .ok_or_else(exhausted)?;
+        self.admission.reserve(&mut self.roads, required)?;
+        self.roads.extend_from_slice(roads);
+        Ok(())
+    }
+
+    pub(in crate::verifier) fn record(
+        &mut self,
+        input: RoadInput,
+    ) -> Result<(), ManufacturingError> {
+        if let Some(road) = Self::build_road(input)? {
+            self.admission.push(&mut self.roads, road)?;
         }
         Ok(())
     }

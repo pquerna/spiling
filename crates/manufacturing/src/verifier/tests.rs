@@ -1282,7 +1282,7 @@ fn worst_case_hop_estimate_does_not_refuse_a_small_actual_stream() {
     .unwrap();
 }
 
-fn complete_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
+pub(super) fn complete_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
     let (mut intent, mut plan) = fixture();
     intent.printer.capabilities.output_dialect = OutputDialect::Marlin2SingleExtruderGcodeV1;
     intent.printer.workflow = JobWorkflow::CompleteMarlin {

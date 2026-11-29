@@ -263,7 +263,16 @@ impl LocalCapsule {
         {
             include(&mut result, strip);
         }
-        let length = self.change[0].hypot(self.change[1]);
+        let length = {
+            let m = self.change[0].abs().max(self.change[1].abs());
+            if m == 0.0 {
+                0.0
+            } else if (1e-100..=1e100).contains(&m) {
+                (self.change[0] * self.change[0] + self.change[1] * self.change[1]).sqrt()
+            } else {
+                self.change[0].hypot(self.change[1])
+            }
+        };
         let direction = self.change.map(|coordinate| coordinate / length);
         for (end, cap) in self.caps.into_iter().enumerate() {
             if !cap {
@@ -517,15 +526,17 @@ impl<'a> Replay<'a> {
                     }
                     for entry in inventory.rows.intersect(row, column, column) {
                         debit(work, 1, self.cancel)?;
+                        if entry.right < column {
+                            continue;
+                        }
                         let donor = &inventory.donors[entry.road];
-                        if entry.right < column || !window.admits(receiver, donor.road, bond)? {
+                        if !window.admits(receiver, donor.road, bond)? {
                             continue;
                         }
                         let radius = radius_ticks(
                             donor.road.inner_radius_mm,
                             (donor.road.arc_deviation_mm + receiver.arc_deviation_mm).next_up(),
-                        )
-                        .floor();
+                        );
                         if (1.0..=MAX_XYZ6_TICKS as f64).contains(&radius)
                             && donor.road.chord.cell_within_span(
                                 cell,
@@ -554,12 +565,15 @@ impl<'a> Replay<'a> {
                 window.for_each(receiver, |inventory, bond| {
                     for entry in inventory.rows.intersect(row, left, right) {
                         debit(self.work, 1, self.cancel)?;
-                        let donor = &inventory.donors[entry.road];
-                        if entry.right < left || !window.admits(receiver, donor.road, bond)? {
+                        if entry.right < left {
                             continue;
                         }
                         let key = (std::ptr::from_ref(inventory).addr(), entry.road);
                         if !self.seen.insert(key, &mut self.admission)? {
+                            continue;
+                        }
+                        let donor = &inventory.donors[entry.road];
+                        if !window.admits(receiver, donor.road, bond)? {
                             continue;
                         }
                         if let Some(capsule) = LocalCapsule::for_pair(receiver, donor) {

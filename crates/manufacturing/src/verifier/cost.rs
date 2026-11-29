@@ -344,6 +344,20 @@ impl PrintTimeEstimate {
         }
         self.direction = None;
     }
+    pub(super) fn with_acceleration(
+        model: &PrintTimeModel,
+        acceleration: f64,
+    ) -> Result<Self, ManufacturingError> {
+        let mut est = Self::new(model)?;
+        est.acceleration = acceleration;
+        Ok(est)
+    }
+    pub(super) fn flush_stop(&mut self) {
+        self.stop();
+    }
+    pub(super) fn add_seconds(&mut self, seconds: f64) {
+        self.seconds += seconds;
+    }
     pub(super) fn finish(mut self) -> Result<f64, ManufacturingError> {
         self.stop();
         if !self.seconds.is_finite() || self.seconds < 0.0 {
