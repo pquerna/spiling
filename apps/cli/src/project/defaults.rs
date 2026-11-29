@@ -22,6 +22,15 @@ pub(super) fn quality(value: &str) -> Result<QualityPreset, Error> {
         format!("unknown --quality {value:?}; choose draft, standard or fine").into()
     })
 }
+
+pub(super) fn priority(value: &str) -> Result<PrintPriority, Error> {
+    PrintPriority::parse(value).ok_or_else(|| {
+        format!(
+            "unknown --priority {value:?}; choose balanced, fast, surface, precision or strength"
+        )
+        .into()
+    })
+}
 pub(super) fn supports(value: &str) -> Result<SupportChoice, Error> {
     match value {
         "on" => Ok(SupportChoice::Automatic),
@@ -183,6 +192,7 @@ pub(super) async fn create(
     quality: QualityPreset,
     supports: SupportChoice,
     support_interface: Option<&str>,
+    priority: PrintPriority,
 ) -> Result<serde_json::Value, Error> {
     let (choice, material_report) = material_choice(client, material).await?;
     let (interface_choice, interface_report) = match support_interface {
@@ -203,6 +213,7 @@ pub(super) async fn create(
                 quality,
                 supports,
                 support_interface_material: interface_choice,
+                priority,
             },
         })
         .await?;
@@ -218,6 +229,7 @@ pub(super) async fn create(
         "material": material_report,
         "support_interface_material": interface_report,
         "quality": quality,
+        "priority": priority,
         "supports": supports,
         "created": summary(&intent),
     }))
@@ -235,6 +247,8 @@ pub(super) fn summary(intent: &ManufacturingIntent) -> serde_json::Value {
         "printer_label": intent.printer.name,
         "recipe": intent.recipe.id,
         "quality": QualityPreset::from_recipe_id(&intent.recipe.id),
+        "priority": intent.recipe.priority,
+        "wall_order": intent.recipe.wall_order,
         "material_profile": selection.map(|s| &s.profile.id),
         "material": selection.map(|s| format!("{} {}", s.profile.material.manufacturer, s.profile.material.product)),
         "polymer_family": selection.map(|s| &s.profile.material.polymer_family),
@@ -249,6 +263,7 @@ pub(super) fn summary(intent: &ManufacturingIntent) -> serde_json::Value {
         "supports": intent.recipe.supports,
         "bambu_ams": bambu_ams,
         "role_speeds_mm_s": intent.recipe.role_speeds,
+        "role_accelerations_mm_s2": intent.recipe.role_accelerations,
         "max_volumetric_flow_mm3_s": intent.effective_max_volumetric_flow_mm3_s(),
     })
 }

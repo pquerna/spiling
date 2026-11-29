@@ -38,6 +38,7 @@ message ProcessPolicy {
   double minimum_print_speed_mm_s = 11;
   double fan_short_layer_time_s = 12;
   uint32 fan_short_layer_pwm = 13;
+  uint32 fan_ramp_layers = 14;
 }
 
 enum MaterialFillerKind {

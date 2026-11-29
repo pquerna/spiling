@@ -5,7 +5,7 @@
     "schema_version": 11,
     "id": "software-cartesian-reference",
     "revision": "12",
-    "name": "Software Cartesian reference — not machine-ready",
+    "name": "Software Cartesian reference \u2014 not machine-ready",
     "coordinate_frame": "right_handed_millimetres",
     "build_envelope": {
       "min": [
@@ -139,7 +139,8 @@
       "minimum_layer_time_s": 0,
       "minimum_print_speed_mm_s": 10,
       "fan_short_layer_time_s": 0,
-      "fan_short_layer_pwm": 255
+      "fan_short_layer_pwm": 255,
+      "fan_ramp_layers": 0
     },
     "supports": {
       "kind": "disabled"
@@ -158,6 +159,9 @@
       "structure_mm": 0.05,
       "sparse_mm": 0.1,
       "support_mm": 0.2
-    }
+    },
+    "priority": "balanced",
+    "wall_order": "auto",
+    "role_accelerations": null
   }
 }

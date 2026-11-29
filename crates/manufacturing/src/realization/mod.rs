@@ -20,6 +20,8 @@ pub(crate) enum Event {
     /// write them here, others ignore it.
     Layer(u32),
     Fan(u8),
+    /// Per-role or travel acceleration in integer mm/s² (`M204 S<val>`).
+    Acceleration(u32),
     Travel([f64; 3], f64),
     Extrusion(f64, f64), // stationary absolute E, speed
     Deposit([f64; 3], f64, f64),
@@ -321,6 +323,7 @@ pub(crate) fn stream(
     let mut active_tool = 0u8;
     let mut debt = [0.0f64; 2];
     let mut fan = None;
+    let mut active_accel: Option<u32> = None;
     let mut travels = 0u32;
     let mut process_events = 0u32;
     // Later-layer temperature targets are set before the first path above
@@ -347,6 +350,7 @@ pub(crate) fn stream(
             })?;
             position = None;
             extrusion = 0.0;
+            active_accel = None;
         }
         // The declared speed rule's cooling decision for this layer.
         let cooling = speeds::layer_cooling(intent, layer, layer.index)?;
@@ -466,6 +470,7 @@ pub(crate) fn stream(
                         })?;
                         active_tool = needed;
                         fan = Some(0);
+                        active_accel = None;
                         position = None;
                         extrusion = 0.0;
                         if layer.index > 0 {
@@ -503,10 +508,20 @@ pub(crate) fn stream(
                 let process = intent.process_for_path(path)?;
                 let target = path.points_mm[0];
                 let role = speeds::speed_role(recipe, layer, path.kind, path.owner);
-                let pwm = speeds::path_fan_pwm(process.policy, role, layer.index, cooling.short);
+                let pwm =
+                    speeds::path_fan_pwm(process.policy, role, layer.index, cooling.fan_blend);
                 if fan != Some(pwm) {
                     emit(Event::Fan(pwm))?;
                     fan = Some(pwm);
+                }
+                if routed.is_none()
+                    && let Some(accels) = &recipe.role_accelerations
+                {
+                    let travel_accel = accels.travel_mm_s2.round() as u32;
+                    if active_accel != Some(travel_accel) {
+                        emit(Event::Acceleration(travel_accel))?;
+                        active_accel = Some(travel_accel);
+                    }
                 }
                 if let Some(safe) = safe_z {
                     let from = position.unwrap();
@@ -574,6 +589,16 @@ pub(crate) fn stream(
                         emit(Event::Travel(p, recipe.travel_speed_mm_s))?;
                     }
                     emit(Event::Extrusion(extrusion, speed_mm_s))?;
+                }
+                if routed.is_none()
+                    && let Some(accels) = &recipe.role_accelerations
+                {
+                    let role_accel =
+                        accels.for_role(role, path.exposed, layer.index).round() as u32;
+                    if active_accel != Some(role_accel) {
+                        emit(Event::Acceleration(role_accel))?;
+                        active_accel = Some(role_accel);
+                    }
                 }
                 // Role speed, then the flow ceiling per edge width, then the
                 // layer's cooling scale ([`speeds`]).

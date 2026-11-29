@@ -35,7 +35,8 @@ type Family = {
   flow: number;
   multiplier: number;
   printSpeed: number;
-  fan: { first: number; min: number; max: number; bridge: number; shortLayer: number };
+  fan: { first: number; min: number; max: number; bridge: number; shortLayer: number; rampLayers: number };
+  bridgeFlow: number;
   cooling: { minimumLayerTime: number; minimumSpeed: number };
   direct: RetractionPolicy;
   bowden: RetractionPolicy;
@@ -63,7 +64,8 @@ const families: Family[] = [
     flow: 15,
     multiplier: 1,
     printSpeed: 600,
-    fan: { first: 0, min: 100, max: 100, bridge: 100, shortLayer: 17 },
+    fan: { first: 0, min: 100, max: 100, bridge: 100, shortLayer: 17, rampLayers: 3 },
+    bridgeFlow: 0.9,
     cooling: { minimumLayerTime: 6, minimumSpeed: 15 },
     // MK4S printer retract 0.7 mm @ 35, lift 0.2, before travel 1.5;
     // Creality Ender-3 (Bowden) 5 mm, deretract 40.
@@ -86,7 +88,8 @@ const families: Family[] = [
     flow: 10,
     multiplier: 1,
     printSpeed: 600,
-    fan: { first: 0, min: 30, max: 50, bridge: 50, shortLayer: 20 },
+    fan: { first: 0, min: 30, max: 50, bridge: 50, shortLayer: 20, rampLayers: 4 },
+    bridgeFlow: 0.92,
     cooling: { minimumLayerTime: 10, minimumSpeed: 15 },
     direct: retract(0.8, 35, 1.5, 0.2),
     bowden: retract(6, 40, 2, 0),
@@ -106,7 +109,8 @@ const families: Family[] = [
     flow: 12,
     multiplier: 1,
     printSpeed: 600,
-    fan: { first: 0, min: 15, max: 15, bridge: 25, shortLayer: 30 },
+    fan: { first: 0, min: 15, max: 15, bridge: 25, shortLayer: 30, rampLayers: 4 },
+    bridgeFlow: 0.9,
     cooling: { minimumLayerTime: 20, minimumSpeed: 15 },
     direct: retract(0.8, 35, 1.5, 0.2),
     bowden: retract(5, 40, 2, 0),
@@ -126,7 +130,8 @@ const families: Family[] = [
     flow: 11,
     multiplier: 1,
     printSpeed: 600,
-    fan: { first: 0, min: 20, max: 20, bridge: 30, shortLayer: 20 },
+    fan: { first: 0, min: 20, max: 20, bridge: 30, shortLayer: 20, rampLayers: 4 },
+    bridgeFlow: 0.9,
     cooling: { minimumLayerTime: 15, minimumSpeed: 15 },
     direct: retract(0.8, 35, 1.5, 0.2),
     bowden: retract(5, 40, 2, 0),
@@ -148,7 +153,8 @@ const families: Family[] = [
     flow: 3,
     multiplier: 1.08,
     printSpeed: 50,
-    fan: { first: 0, min: 30, max: 50, bridge: 70, shortLayer: 100 },
+    fan: { first: 0, min: 30, max: 50, bridge: 70, shortLayer: 100, rampLayers: 2 },
+    bridgeFlow: 0.95,
     cooling: { minimumLayerTime: 10, minimumSpeed: 10 },
     direct: retract(2.5, 20, 2, 0),
     bowden: { kind: "disabled" },
@@ -161,7 +167,7 @@ const process = (f: Family): ProcessPolicy => ({
   fan_first_layers: pwm(f.fan.first),
   fan_after_first_layers: pwm(f.fan.min),
   bridge_speed_factor: 1,
-  bridge_flow_factor: 1,
+  bridge_flow_factor: f.bridgeFlow,
   bridge_fan_pwm: pwm(f.fan.bridge),
   max_bridge_span_mm: 10,
   retraction: f.direct,
@@ -169,6 +175,7 @@ const process = (f: Family): ProcessPolicy => ({
   minimum_print_speed_mm_s: f.cooling.minimumSpeed,
   fan_short_layer_time_s: f.fan.shortLayer,
   fan_short_layer_pwm: pwm(f.fan.max),
+  fan_ramp_layers: f.fan.rampLayers,
 });
 
 const profiles: MaterialProcessProfile[] = families.flatMap((f) =>

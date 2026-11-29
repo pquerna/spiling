@@ -160,9 +160,15 @@ enum Operation {
     Hardware(Option<Arc<spiling_contracts::hardware::ProjectHardwareCapture>>),
     /// A shipped setup or My hardware machine by name.
     Printer(String),
-    /// Default intent from the project printer; quality/supports/interface are filled after parsing.
+    /// Default intent from the project printer; quality/supports/interface/priority are filled after parsing.
     /// Supports `None` uses the chosen printer's default (shared rule).
-    Defaults(String, QualityPreset, Option<SupportChoice>, Option<String>),
+    Defaults(
+        String,
+        QualityPreset,
+        Option<SupportChoice>,
+        Option<String>,
+        PrintPriority,
+    ),
     ListPrinters,
     ListMaterials,
     LocalHardware(String, String, String),
@@ -317,6 +323,7 @@ pub fn parse(
     let mut optical_report_output = None;
     let mut inspections = Vec::new();
     let mut quality = None;
+    let mut priority = None;
     let mut supports = None;
     let mut support_interface = None;
     while let Some(arg) = args.next() {
@@ -329,11 +336,20 @@ pub fn parse(
                 QualityPreset::Standard,
                 None,
                 None,
+                PrintPriority::Balanced,
             )),
             Some("--quality") => set_once(
                 &mut quality,
                 defaults::quality(&text(&mut args, "--quality draft|standard|fine")?)?,
                 "--quality",
+            )?,
+            Some("--priority") => set_once(
+                &mut priority,
+                defaults::priority(&text(
+                    &mut args,
+                    "--priority balanced|fast|surface|precision|strength",
+                )?)?,
+                "--priority",
             )?,
             Some("--infill") => {
                 let pattern = text(&mut args, "--infill rectilinear|grid|gyroid|cathedral")?;
@@ -998,17 +1014,23 @@ pub fn parse(
     }
     let mut defaults_ops = 0;
     for operation in &mut operations {
-        if let Operation::Defaults(_, q, s, si) = operation {
+        if let Operation::Defaults(_, q, s, si, p) = operation {
             defaults_ops += 1;
             *q = quality.unwrap_or(QualityPreset::Standard);
             *s = supports;
             *si = support_interface.clone();
+            *p = priority.unwrap_or(PrintPriority::Balanced);
         }
     }
-    if defaults_ops == 0 && (quality.is_some() || supports.is_some() || support_interface.is_some())
+    if defaults_ops == 0
+        && (quality.is_some()
+            || priority.is_some()
+            || supports.is_some()
+            || support_interface.is_some())
     {
         return Err(
-            "--quality, --supports and --support-interface-material apply to --material".into(),
+            "--quality, --priority, --supports and --support-interface-material apply to --material"
+                .into(),
         );
     }
     if read_only
@@ -2676,7 +2698,7 @@ async fn execute(
                 defaults::set_printer(client, &current_layout, printer.capture).await?;
                 history.push(serde_json::json!({"step":"printer","resolved":printer.report}));
             }
-            Operation::Defaults(material, quality, supports, support_interface) => {
+            Operation::Defaults(material, quality, supports, support_interface, priority) => {
                 label = "defaults";
                 // Unspecified supports follow the printer, as in the workbench.
                 let supports = match supports {
@@ -2697,6 +2719,7 @@ async fn execute(
                         quality,
                         supports,
                         support_interface.as_deref(),
+                        priority,
                     )
                     .await?,
                 );
@@ -3432,7 +3455,13 @@ mod tests {
             [
                 Operation::Import(..),
                 Operation::Printer(p),
-                Operation::Defaults(m, QualityPreset::Fine, Some(SupportChoice::Off), None),
+                Operation::Defaults(
+                    m,
+                    QualityPreset::Fine,
+                    Some(SupportChoice::Off),
+                    None,
+                    PrintPriority::Balanced,
+                ),
                 Operation::Compile,
                 Operation::Save(_),
             ] if p == "mk4s" && m == "petg"
@@ -3473,7 +3502,13 @@ mod tests {
         };
         assert!(matches!(
             workflow.operations[0],
-            Operation::Defaults(_, QualityPreset::Standard, None, None)
+            Operation::Defaults(
+                _,
+                QualityPreset::Standard,
+                None,
+                None,
+                PrintPriority::Balanced,
+            )
         ));
         let options = parse_args(&[
             "create",
@@ -3494,10 +3529,50 @@ mod tests {
             workflow.operations.as_slice(),
             [
                 Operation::Printer(_),
-                Operation::Defaults(m, QualityPreset::Standard, None, Some(si)),
+                Operation::Defaults(
+                    m,
+                    QualityPreset::Standard,
+                    None,
+                    Some(si),
+                    PrintPriority::Balanced,
+                ),
                 Operation::Save(_),
             ] if m == "pla" && si == "petg"
         ));
+        let options = parse_args(&[
+            "create",
+            "p.spil",
+            "--material",
+            "pla",
+            "--priority",
+            "surface",
+        ])
+        .unwrap()
+        .unwrap();
+        let Command::Project { workflow, .. } = options.command else {
+            panic!("project expected")
+        };
+        assert!(matches!(
+            workflow.operations[0],
+            Operation::Defaults(
+                _,
+                QualityPreset::Standard,
+                None,
+                None,
+                PrintPriority::Surface,
+            )
+        ));
+        assert!(
+            parse_args(&[
+                "create",
+                "p.spil",
+                "--material",
+                "pla",
+                "--priority",
+                "warp"
+            ])
+            .is_err()
+        );
         for bad in [
             &["create", "p.spil", "--quality", "fine"][..],
             &["create", "p.spil", "--support-interface-material", "petg"],

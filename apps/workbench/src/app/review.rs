@@ -109,6 +109,63 @@ pub(super) fn details(ui: &mut egui::Ui, review: &crate::manufacture::Review) {
             ui.weak("No declared timing model");
         });
     }
+    let recipe = &review.bundle.provenance.intent.recipe;
+    ui.collapsing("Print physics", |ui| {
+        crate::ui::resolved_value(ui, "Priority", recipe.priority.label(), "Job intent");
+        let (wall_label, wall_source) = match recipe.wall_order {
+            WallOrderPolicy::Auto => {
+                let resolved = if matches!(
+                    recipe.priority,
+                    PrintPriority::Precision | PrintPriority::Surface
+                ) && recipe.perimeter_count >= 3
+                {
+                    "Inner → Outer → Inner"
+                } else {
+                    "Inner → Outer"
+                };
+                (
+                    resolved,
+                    format!("Derived from {}", recipe.priority.label()),
+                )
+            }
+            WallOrderPolicy::InnerFirst => ("Inner → Outer", "Explicit".into()),
+            WallOrderPolicy::OuterFirst => ("Outer → Inner", "Explicit".into()),
+            WallOrderPolicy::InnerOuterInner => ("Inner → Outer → Inner", "Explicit".into()),
+        };
+        crate::ui::resolved_value(ui, "Wall order", wall_label, &wall_source);
+        if let Some(a) = &recipe.role_accelerations {
+            crate::ui::resolved_value(
+                ui,
+                "Accelerations",
+                &format!(
+                    "Outer {:.0} · Inner {:.0} · Top {:.0} · L0 {:.0} · Travel {:.0} mm/s²",
+                    a.outer_wall_mm_s2,
+                    a.inner_wall_mm_s2,
+                    a.top_skin_mm_s2,
+                    a.first_layer_mm_s2,
+                    a.travel_mm_s2,
+                ),
+                &format!("Derived from {}", recipe.priority.label()),
+            );
+        }
+        crate::ui::resolved_value(
+            ui,
+            "Cooling ramp",
+            &if recipe.process.fan_ramp_layers > 0 {
+                format!(
+                    "{} layers · bridge flow {:.0}%",
+                    recipe.process.fan_ramp_layers,
+                    recipe.process.bridge_flow_factor * 100.0
+                )
+            } else {
+                format!(
+                    "Step on layer 1 · bridge flow {:.0}%",
+                    recipe.process.bridge_flow_factor * 100.0
+                )
+            },
+            "Material profile",
+        );
+    });
     ui.collapsing("Actual accounting",|ui|{
         ui.label(format!("Object: {} strokes · {:.4} mm³ · {:.4} mm filament",report.deposition_segments,report.deposited_volume_mm3,report.filament_length_mm));
         ui.label(format!("Support: {} strokes · {:.4} mm³ · {:.4} mm filament",report.support_deposition_segments,report.support_deposited_volume_mm3,report.support_filament_length_mm));

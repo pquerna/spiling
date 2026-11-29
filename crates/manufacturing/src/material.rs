@@ -182,6 +182,25 @@ pub fn create_default_intent(
     quality: QualityPreset,
     supports: SupportChoice,
 ) -> Result<ManufacturingIntent, ManufacturingError> {
+    create_default_intent_with_priority(
+        hardware,
+        selection,
+        quality,
+        supports,
+        PrintPriority::Balanced,
+    )
+}
+
+/// Priority-aware intent resolver: derives wall count, infill policy/density,
+/// role speeds, per-role accelerations and wall printing order from
+/// `(priority, quality, hardware, material)`.
+pub fn create_default_intent_with_priority(
+    hardware: std::sync::Arc<spiling_contracts::hardware::ProjectHardwareCapture>,
+    selection: MaterialProfileSelection,
+    quality: QualityPreset,
+    supports: SupportChoice,
+    priority: PrintPriority,
+) -> Result<ManufacturingIntent, ManufacturingError> {
     let invalid =
         |e: String| ManufacturingError::new(ManufacturingErrorCode::InvalidSpecification, e);
     hardware.validate().map_err(invalid)?;
@@ -195,6 +214,11 @@ pub fn create_default_intent(
         ));
     };
     apply_thermal(job, &selection);
+    let max_accel_mm_s2 = job.timing_model.as_ref().map(|m| m.acceleration_mm_s2);
+    let corexy =
+        hardware.setup.machine.as_ref().is_some_and(|m| {
+            m.kinematics == spiling_contracts::hardware::MachineKinematics::CoreXy
+        });
     let limits = printer.deposition_limits;
     let profile_limits = selection.profile.deposition_limits;
     let min_width = limits
@@ -226,11 +250,48 @@ pub fn create_default_intent(
     let first = quality
         .first_layer_height_mm(nozzle)
         .clamp(min_height, max_height.min(width));
-    let speeds = match &hardware.setup.machine {
+    let mut speeds = match &hardware.setup.machine {
         Some(machine) => machine.role_speeds(),
         None => spiling_contracts::hardware::generic_role_speeds().map_err(invalid)?,
+    };
+    match priority {
+        PrintPriority::Balanced => {}
+        PrintPriority::Fast => {
+            speeds.outer_wall_mm_s *= 1.15;
+            speeds.inner_wall_mm_s *= 1.15;
+            speeds.sparse_infill_mm_s *= 1.20;
+            speeds.solid_infill_mm_s *= 1.15;
+        }
+        PrintPriority::Surface => {
+            speeds.outer_wall_mm_s *= 0.70;
+            speeds.top_skin_mm_s *= 0.75;
+        }
+        PrintPriority::Precision => {
+            speeds.outer_wall_mm_s *= 0.75;
+            speeds.top_skin_mm_s *= 0.85;
+        }
+        PrintPriority::Strength => {
+            speeds.outer_wall_mm_s *= 0.85;
+            speeds.inner_wall_mm_s *= 0.90;
+        }
     }
-    .capped(printer.max_print_feed_mm_s);
+    let speeds = speeds.capped(printer.max_print_feed_mm_s);
+    let role_accelerations =
+        max_accel_mm_s2.map(|max_a| RoleAccelerations::derive(priority, corexy, max_a));
+    let perimeter_count = match priority {
+        PrintPriority::Balanced | PrintPriority::Fast => 2,
+        PrintPriority::Surface | PrintPriority::Precision => 3,
+        PrintPriority::Strength => 4,
+    };
+    let infill_fraction = match priority {
+        PrintPriority::Fast => 0.10,
+        PrintPriority::Strength => 0.25,
+        PrintPriority::Balanced | PrintPriority::Surface | PrintPriority::Precision => 0.15,
+    };
+    let sparse_infill = match priority {
+        PrintPriority::Strength => SparseInfillPolicy::Gyroid,
+        _ => SparseInfillPolicy::Fine,
+    };
     let material = &selection.profile.material;
     let mut intent = ManufacturingIntent {
         hardware: Some(hardware),
@@ -247,9 +308,9 @@ pub fn create_default_intent(
             layer_height_mm: height,
             layer_height_policy: LayerHeightPolicy::Preferred,
             bead_width_mm: width,
-            sparse_infill: SparseInfillPolicy::Fine,
-            perimeter_count: 2,
-            infill_fraction: 0.15,
+            sparse_infill,
+            perimeter_count,
+            infill_fraction,
             top_skin_thickness_mm: r6(0.7_f64.max(5.0 * height)),
             bottom_skin_thickness_mm: r6(0.5_f64.max(3.0 * height)),
             print_speed_mm_s: selection.print_speed_mm_s(),
@@ -273,6 +334,9 @@ pub fn create_default_intent(
                 placement: default_brim_placement(&material.polymer_family),
             }),
             road_tolerances: quality.road_tolerances(),
+            priority,
+            wall_order: WallOrderPolicy::Auto,
+            role_accelerations,
         },
         printer,
     };
@@ -323,11 +387,12 @@ pub fn create_requested_intent_for_plate(
         DefaultMaterialChoice::Profile { selection } => Ok((**selection).clone()),
     };
     let selection = resolve_choice(&request.material)?;
-    let intent = create_default_intent(
+    let intent = create_default_intent_with_priority(
         hardware.clone(),
         selection,
         request.quality,
         request.supports,
+        request.priority,
     )?;
     if let Some(interface_choice) = &request.support_interface_material {
         let interface_selection = resolve_choice(interface_choice)?;
@@ -805,6 +870,7 @@ mod creation_tests {
                                 polymer_family: family.to_lowercase(),
                             },
                             quality,
+                            priority: PrintPriority::Balanced,
                             supports,
                             support_interface_material: None,
                         };
@@ -907,6 +973,7 @@ mod creation_tests {
                 polymer_family: "pla".into(),
             },
             quality: QualityPreset::Draft,
+            priority: PrintPriority::Balanced,
             supports: SupportChoice::Automatic,
             support_interface_material: Some(DefaultMaterialChoice::Generic {
                 polymer_family: "petg".into(),
@@ -938,5 +1005,52 @@ mod creation_tests {
         let err = create_requested_intent_for_plate(mk4s_hw, &request, &[], |_| unreachable!())
             .unwrap_err();
         assert_eq!(err.code, ManufacturingErrorCode::UnsupportedCapability);
+    }
+
+    #[test]
+    fn priority_shapes_derived_walls_infill_speeds_and_accelerations() {
+        let catalog = builtin_catalog().unwrap();
+        for setup_id in ["bambulab.x1c.04", "prusa.mk4s.04"] {
+            let setup = catalog.find_setup(setup_id).unwrap();
+            let hw = Arc::new(catalog.stock_capture(setup).unwrap());
+            let build = |priority| {
+                let req = DefaultIntentRequest {
+                    material: DefaultMaterialChoice::Generic {
+                        polymer_family: "PLA".into(),
+                    },
+                    quality: QualityPreset::Standard,
+                    priority,
+                    supports: SupportChoice::Off,
+                    support_interface_material: None,
+                };
+                let intent = create_requested_intent(hw.clone(), &req, |_| unreachable!()).unwrap();
+                intent.validate().unwrap();
+                intent
+            };
+            let balanced = build(PrintPriority::Balanced);
+            let fast = build(PrintPriority::Fast);
+            let surface = build(PrintPriority::Surface);
+            let precision = build(PrintPriority::Precision);
+            let strength = build(PrintPriority::Strength);
+
+            assert_eq!(balanced.recipe.perimeter_count, 2);
+            assert_eq!(surface.recipe.perimeter_count, 3);
+            assert_eq!(precision.recipe.perimeter_count, 3);
+            assert_eq!(strength.recipe.perimeter_count, 4);
+            assert_eq!(strength.recipe.sparse_infill, SparseInfillPolicy::Gyroid);
+            assert!(fast.recipe.infill_fraction < balanced.recipe.infill_fraction);
+            assert!(strength.recipe.infill_fraction > balanced.recipe.infill_fraction);
+            assert!(
+                surface.recipe.role_speeds.unwrap().outer_wall_mm_s
+                    < balanced.recipe.role_speeds.unwrap().outer_wall_mm_s
+            );
+            let sa = surface.recipe.role_accelerations.unwrap();
+            let ba = balanced.recipe.role_accelerations.unwrap();
+            let fa = fast.recipe.role_accelerations.unwrap();
+            assert!(sa.outer_wall_mm_s2 < ba.outer_wall_mm_s2);
+            assert!(ba.outer_wall_mm_s2 < fa.outer_wall_mm_s2);
+            assert_eq!(balanced.recipe.process.fan_ramp_layers, 3);
+            assert!((balanced.recipe.process.bridge_flow_factor - 0.90).abs() < 1e-9);
+        }
     }
 }

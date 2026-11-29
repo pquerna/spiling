@@ -234,6 +234,15 @@ impl PrintTimeEstimate {
                 self.seconds += seconds;
                 Ok(())
             }
+            Command::Acceleration => {
+                let accel = fields[5].ok_or_else(|| failed("print time acceleration S absent"))?;
+                if !accel.is_finite() || accel <= 0.0 {
+                    return Err(failed("print time acceleration is not finite/positive"));
+                }
+                self.stop();
+                self.acceleration = accel;
+                Ok(())
+            }
             _ => Ok(()),
         }
     }

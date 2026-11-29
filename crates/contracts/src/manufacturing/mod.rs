@@ -1427,6 +1427,135 @@ pub struct PlanarPrintRecipe {
     pub brim: Option<BrimPolicy>,
     /// Total lateral tolerance of each road class; see [`RoadTolerances`].
     pub road_tolerances: RoadTolerances,
+    /// Job-level intent priority driving derived wall order, accelerations and
+    /// construction defaults.
+    pub priority: PrintPriority,
+    /// Wall printing order within each layer's islands.
+    pub wall_order: WallOrderPolicy,
+    /// Per-role accelerations, mm/s²; null emits no `M204` acceleration updates.
+    #[serde(deserialize_with = "required_option")]
+    pub role_accelerations: Option<RoleAccelerations>,
+}
+
+/// Wall loop printing order within a layer.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WallOrderPolicy {
+    /// Dynamic default: `InnerFirst` on overhangs and <=2 perimeters (and
+    /// `Fast`/`Strength` priorities); `InnerOuterInner` on non-overhanging
+    /// walls with >=3 perimeters under `Precision`/`Surface`/`Balanced`.
+    #[default]
+    Auto,
+    /// Print inner perimeter loops before the exposed outer wall.
+    InnerFirst,
+    /// Print the exposed outer wall before inner perimeter loops (overhangs
+    /// still anchor inner-first when needed).
+    OuterFirst,
+    /// Print an inner wall first, then the exposed outer wall, then remaining
+    /// inner wall(s) for minimal infill telegraphing and tight outer accuracy.
+    InnerOuterInner,
+}
+
+/// Commanded accelerations by deposition role and travel, mm/s².
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RoleAccelerations {
+    pub first_layer_mm_s2: f64,
+    pub outer_wall_mm_s2: f64,
+    pub inner_wall_mm_s2: f64,
+    pub sparse_infill_mm_s2: f64,
+    pub solid_infill_mm_s2: f64,
+    pub top_skin_mm_s2: f64,
+    pub support_mm_s2: f64,
+    pub bridge_mm_s2: f64,
+    pub travel_mm_s2: f64,
+}
+impl RoleAccelerations {
+    /// Derive physically sensible per-role accelerations from intent priority,
+    /// machine kinematics and the printer's maximum acceleration envelope.
+    pub fn derive(priority: PrintPriority, corexy: bool, max_accel_mm_s2: f64) -> Self {
+        let max = max_accel_mm_s2.max(100.0);
+        let floor = 100.0_f64.min(max);
+        let fit = |target: f64| target.min(max).max(floor).round();
+        let first = fit(f64::min(if corexy { 1000.0 } else { 500.0 }, 0.25 * max));
+        let outer = fit(match priority {
+            PrintPriority::Surface => f64::min(if corexy { 3000.0 } else { 1500.0 }, 0.35 * max),
+            PrintPriority::Precision => f64::min(if corexy { 3500.0 } else { 1800.0 }, 0.40 * max),
+            PrintPriority::Balanced => f64::min(if corexy { 5000.0 } else { 2500.0 }, 0.50 * max),
+            PrintPriority::Strength => f64::min(if corexy { 4500.0 } else { 2200.0 }, 0.45 * max),
+            PrintPriority::Fast => 0.75 * max,
+        });
+        let top = fit(match priority {
+            PrintPriority::Surface => f64::min(if corexy { 2000.0 } else { 1200.0 }, 0.25 * max),
+            PrintPriority::Fast => 0.65 * max,
+            _ => f64::min(if corexy { 3000.0 } else { 1800.0 }, 0.35 * max),
+        });
+        let inner = fit(if priority == PrintPriority::Fast {
+            0.85 * max
+        } else {
+            0.65 * max
+        });
+        let solid = fit(if priority == PrintPriority::Fast {
+            0.85 * max
+        } else {
+            0.70 * max
+        });
+        let bridge = fit(f64::min(if corexy { 2500.0 } else { 1500.0 }, 0.35 * max));
+        Self {
+            first_layer_mm_s2: first,
+            outer_wall_mm_s2: outer,
+            inner_wall_mm_s2: inner,
+            sparse_infill_mm_s2: fit(max),
+            solid_infill_mm_s2: solid,
+            top_skin_mm_s2: top,
+            support_mm_s2: fit(0.75 * max),
+            bridge_mm_s2: bridge,
+            travel_mm_s2: fit(max),
+        }
+    }
+    pub fn all(&self) -> [f64; 9] {
+        [
+            self.first_layer_mm_s2,
+            self.outer_wall_mm_s2,
+            self.inner_wall_mm_s2,
+            self.sparse_infill_mm_s2,
+            self.solid_infill_mm_s2,
+            self.top_skin_mm_s2,
+            self.support_mm_s2,
+            self.bridge_mm_s2,
+            self.travel_mm_s2,
+        ]
+    }
+    pub fn for_role(&self, kind: DepositionKind, exposed: bool, layer: u32) -> f64 {
+        let role = match kind {
+            DepositionKind::Perimeter if exposed => self.outer_wall_mm_s2,
+            DepositionKind::Perimeter | DepositionKind::SeparatorWall => self.inner_wall_mm_s2,
+            DepositionKind::SparseFill => self.sparse_infill_mm_s2,
+            DepositionKind::SolidFill | DepositionKind::BottomSkin => self.solid_infill_mm_s2,
+            DepositionKind::TopSkin if exposed => self.top_skin_mm_s2,
+            DepositionKind::TopSkin => self.solid_infill_mm_s2,
+            DepositionKind::Bridge => self.bridge_mm_s2,
+            DepositionKind::Support | DepositionKind::SupportInterface => self.support_mm_s2,
+            DepositionKind::Skirt | DepositionKind::Brim => self.outer_wall_mm_s2,
+        };
+        if layer == 0 {
+            role.min(self.first_layer_mm_s2)
+        } else {
+            role
+        }
+    }
+    pub fn validate(&self, max_acceleration_mm_s2: f64) -> Result<(), ManufacturingError> {
+        positive(&self.all())?;
+        if !max_acceleration_mm_s2.is_finite() || max_acceleration_mm_s2 <= 0.0 {
+            return Err(invalid("printer maximum acceleration must be positive"));
+        }
+        if self.all().iter().any(|a| *a > max_acceleration_mm_s2) {
+            return Err(invalid(
+                "role accelerations must not exceed the printer maximum acceleration",
+            ));
+        }
+        Ok(())
+    }
 }
 /// Closed loops of recipe bead width around the convex outline of all
 /// first-layer deposition (part, brim and support), printed before anything
@@ -1802,6 +1931,16 @@ impl ManufacturingIntent {
         if let Some(speeds) = &r.role_speeds {
             speeds.validate(p.max_print_feed_mm_s)?;
         }
+        if let Some(accels) = &r.role_accelerations {
+            let max_accel = match &p.workflow {
+                JobWorkflow::CompleteMarlin { job } => job
+                    .timing_model
+                    .as_ref()
+                    .map_or(500_000.0, |m| m.acceleration_mm_s2),
+                _ => 500_000.0,
+            };
+            accels.validate(max_accel)?;
+        }
         if let Some(first) = r.first_layer_height_mm
             && !self.admits_deposition(r.bead_width_mm, first)
         {
@@ -1812,13 +1951,14 @@ impl ManufacturingIntent {
         let routed = matches!(p.workflow, JobWorkflow::FixedDualMarlin { .. });
         if routed
             && (r.role_speeds.is_some()
+                || r.role_accelerations.is_some()
                 || r.first_layer_height_mm.is_some()
                 || r.process.minimum_layer_time_s > 0.0
                 || r.skirt.is_some()
                 || r.brim.is_some())
         {
             return Err(invalid(
-                "role speeds, a first-layer height, cooling slowdown, skirt and brim currently require a single-tool workflow",
+                "role speeds, role accelerations, a first-layer height, cooling slowdown, skirt and brim currently require a single-tool workflow",
             ));
         }
         if let JobWorkflow::FixedDualMarlin { job } = &p.workflow {

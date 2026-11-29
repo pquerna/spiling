@@ -28,6 +28,10 @@ pub struct ProcessPolicy {
     /// `fan_after_first_layers` (the minimum). Zero disables.
     pub fan_short_layer_time_s: f64,
     pub fan_short_layer_pwm: u8,
+    /// Number of layers above layer 0 over which ordinary part cooling ramps
+    /// linearly from `fan_first_layers` to target PWM (preventing layer-1
+    /// thermal shock and warping). Zero steps directly on layer 1.
+    pub fan_ramp_layers: u32,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -77,6 +81,9 @@ impl ProcessPolicy {
             return Err(invalid(
                 "minimum print speed cannot be represented at declared precision",
             ));
+        }
+        if self.fan_ramp_layers > 64 {
+            return Err(invalid("fan_ramp_layers must be at most 64"));
         }
         self.retraction.validate()?;
         Ok(())

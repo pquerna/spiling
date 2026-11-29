@@ -203,6 +203,7 @@ pub(super) fn fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
                 first_layer_flow_factor: 1.0,
                 fan_first_layers: 0,
                 fan_after_first_layers: 0,
+                fan_ramp_layers: 0,
                 bridge_speed_factor: 0.5,
                 bridge_flow_factor: 1.0,
                 bridge_fan_pwm: 255,
@@ -214,7 +215,10 @@ pub(super) fn fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
                 fan_short_layer_pwm: 255,
             },
             supports: SupportPolicy::Disabled,
+            priority: PrintPriority::Balanced,
+            wall_order: WallOrderPolicy::Auto,
             role_speeds: None,
+            role_accelerations: None,
             first_layer_height_mm: None,
             skirt: None,
             brim: None,
@@ -1798,6 +1802,7 @@ fn process_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
         first_layer_flow_factor: 1.2,
         fan_first_layers: 0,
         fan_after_first_layers: 120,
+        fan_ramp_layers: 0,
         bridge_speed_factor: 0.4,
         bridge_flow_factor: 0.8,
         bridge_fan_pwm: 220,
@@ -4640,14 +4645,14 @@ fn documented(dialect: OutputDialect, line: &str) -> Result<(), String> {
     // Marlin: https://marlinfw.org/docs/gcode/<code>.html for each code.
     const MARLIN: &[&str] = &[
         "G0", "G1", "G2", "G3", "G21", "G28", "G29", "G90", "G92", "M83", "M84", "M104", "M106",
-        "M107", "M109", "M140", "M190", "M200", "M220", "M221", "M400", "M420",
+        "M107", "M109", "M140", "M190", "M200", "M204", "M220", "M221", "M400", "M420",
     ];
     // Prusa Buddy: Marlin-derived codes, plus M555/M862.x/G29 per
     // https://help.prusa3d.com/article/buddy-firmware-specific-g-code-commands_633112
     // and PrusaSlicer's MK4S start G-code (G29 P1/P3.2/P3.13/A).
     const PRUSA: &[&str] = &[
         "G0", "G1", "G2", "G3", "G21", "G28", "G29", "G90", "G92", "M83", "M84", "M104", "M106",
-        "M107", "M109", "M140", "M190", "M220", "M221", "M400", "M555", "M862.1", "M862.3",
+        "M107", "M109", "M140", "M190", "M204", "M220", "M221", "M400", "M555", "M862.1", "M862.3",
     ];
     // Klipper: https://www.klipper3d.org/G-Codes.html (G21 is a registered
     // no-op in klippy/extras/gcode_move.py); G2/G3 need [gcode_arcs].
@@ -4666,6 +4671,7 @@ fn documented(dialect: OutputDialect, line: &str) -> Result<(), String> {
         "M109",
         "M140",
         "M190",
+        "M204",
         "M220",
         "M221",
         "M400",
@@ -4678,8 +4684,8 @@ fn documented(dialect: OutputDialect, line: &str) -> Result<(), String> {
     // exists).
     const BAMBU: &[&str] = &[
         "G0", "G1", "G2", "G3", "G21", "G28", "G29", "G29.1", "G29.2", "G90", "G92", "M18", "M73",
-        "M83", "M104", "M106", "M109", "M140", "M190", "M220", "M221", "M400", "M412", "M622",
-        "M623", "M975", "M991", "M1002",
+        "M83", "M104", "M106", "M109", "M140", "M190", "M204", "M220", "M221", "M400", "M412",
+        "M622", "M623", "M975", "M991", "M1002",
     ];
     let code = line.split_once(';').map_or(line, |(code, _)| code).trim();
     let Some(word) = code.split_ascii_whitespace().next() else {
@@ -5330,5 +5336,141 @@ fn decimal_fast_path_matches_the_standard_parser() {
         let expected = text.parse::<f64>().unwrap();
         let actual = decimal(&text, 6).unwrap();
         assert_eq!(actual.to_bits(), expected.to_bits(), "{text}");
+    }
+}
+
+#[test]
+fn role_accelerations_emit_m204_verify_independently_reject_tampering_and_shape_time() {
+    let (mut intent, mut plan) = complete_fixture();
+    let cancel = AtomicBool::new(false);
+    // Attach a timing model and explicit per-role accelerations.
+    if let JobWorkflow::CompleteMarlin { job } = &mut intent.printer.workflow {
+        job.timing_model = Some(PrintTimeModel {
+            acceleration_mm_s2: 10_000.0,
+            junction_deviation_mm: 0.05,
+        });
+    }
+    let fast_accels = RoleAccelerations::derive(PrintPriority::Fast, true, 10_000.0);
+    let slow_accels = RoleAccelerations::derive(PrintPriority::Surface, true, 10_000.0);
+    // Make layer 0 and layer 1 have an exposed outer perimeter wall.
+    plan.layers[0].paths[0].kind = DepositionKind::Perimeter;
+    plan.layers[0].paths[0].owner = Some(DepositionOwner::Wall);
+    plan.layers[0].paths[0].exposed = true;
+    plan.layers[1].paths[0].kind = DepositionKind::Perimeter;
+    plan.layers[1].paths[0].owner = Some(DepositionOwner::Wall);
+    plan.layers[1].paths[0].exposed = true;
+
+    intent.recipe.role_accelerations = Some(fast_accels);
+    let fast_program = emit_text(&plan, &intent, &cancel).unwrap();
+    let fast_report = verify(&fast_program, &plan, &intent, &cancel).unwrap();
+    assert!(
+        fast_program.contains(&format!(
+            "M204 S{}\n",
+            fast_accels.first_layer_mm_s2.round() as u32
+        )),
+        "{fast_program}"
+    );
+    assert!(
+        fast_program.contains(&format!(
+            "M204 S{}\n",
+            fast_accels.outer_wall_mm_s2.round() as u32
+        )),
+        "{fast_program}"
+    );
+    assert!(
+        fast_program.contains(&format!(
+            "M204 S{}\n",
+            fast_accels.travel_mm_s2.round() as u32
+        )),
+        "{fast_program}"
+    );
+
+    // Tampering with an emitted M204 or dropping it must be rejected by the independent verifier.
+    let needle = format!("M204 S{}\n", fast_accels.outer_wall_mm_s2.round() as u32);
+    let wrong = fast_program.replacen(&needle, "M204 S1234\n", 1);
+    assert!(verify(&wrong, &plan, &intent, &cancel).is_err());
+    let dropped = fast_program.replacen(&needle, "", 1);
+    assert!(verify(&dropped, &plan, &intent, &cancel).is_err());
+    let over_max = fast_program.replacen(&needle, "M204 S25000\n", 1);
+    assert!(verify(&over_max, &plan, &intent, &cancel).is_err());
+
+    // Lowering accelerations must measurably increase the independent modeled print time.
+    intent.recipe.role_accelerations = Some(slow_accels);
+    let slow_program = emit_text(&plan, &intent, &cancel).unwrap();
+    let slow_report = verify(&slow_program, &plan, &intent, &cancel).unwrap();
+    assert!(
+        slow_report.estimated_seconds.unwrap() > fast_report.estimated_seconds.unwrap(),
+        "expected slower outer-wall accel to increase modeled time"
+    );
+}
+
+#[test]
+fn wall_order_policy_enforces_inner_first_outer_first_and_inner_outer_inner_without_cycles() {
+    let (mut intent, mut plan) = fixture();
+    let cancel = AtomicBool::new(false);
+    intent.recipe.perimeter_count = 3;
+    let rect_loop = |lo: f64, hi: f64, exposed: bool| DepositionPath {
+        material_domain: None,
+        kind: DepositionKind::Perimeter,
+        owner: Some(DepositionOwner::Wall),
+        width: WidthProfile::Constant { width_mm: 1.0 },
+        physical_z_mm: [0.0, 1.0],
+        points_mm: vec![
+            [lo, lo, 1.0],
+            [hi, lo, 1.0],
+            [hi, hi, 1.0],
+            [lo, hi, 1.0],
+            [lo, lo, 1.0],
+        ],
+        arcs: Vec::new(),
+        exposed,
+        connectors: Vec::new(),
+    };
+    // Three concentric wall loops around one island plus a nested hole wall pair.
+    let base_paths = vec![
+        rect_loop(1.0, 19.0, true),  // outer (exposed)
+        rect_loop(2.0, 18.0, false), // inner 1 (outermost inner, largest diag)
+        rect_loop(3.0, 17.0, false), // inner 2 (deeper inner)
+        rect_loop(7.0, 13.0, false), // hole inner
+        rect_loop(8.0, 12.0, true),  // hole outer (exposed)
+    ];
+
+    for (policy, priority) in [
+        (WallOrderPolicy::InnerFirst, PrintPriority::Balanced),
+        (WallOrderPolicy::OuterFirst, PrintPriority::Balanced),
+        (WallOrderPolicy::InnerOuterInner, PrintPriority::Balanced),
+        (WallOrderPolicy::Auto, PrintPriority::Precision),
+        (WallOrderPolicy::Auto, PrintPriority::Fast),
+    ] {
+        intent.recipe.wall_order = policy;
+        intent.recipe.priority = priority;
+        plan.layers[0].paths = base_paths.clone();
+        crate::realization::canonicalize(&mut plan, &intent, &cancel).unwrap();
+        let pos = |lo: f64| {
+            plan.layers[0]
+                .paths
+                .iter()
+                .position(|p| p.points_mm.iter().any(|q| (q[0] - lo).abs() < 1e-6))
+                .unwrap()
+        };
+        let outer = pos(1.0);
+        let inner1 = pos(2.0);
+        let inner2 = pos(3.0);
+        match (policy, priority) {
+            (WallOrderPolicy::InnerFirst, _) | (WallOrderPolicy::Auto, PrintPriority::Fast) => {
+                assert!(inner1 < outer && inner2 < outer, "{policy:?}/{priority:?}");
+            }
+            (WallOrderPolicy::OuterFirst, _) => {
+                assert!(outer < inner1 && outer < inner2, "{policy:?}/{priority:?}");
+            }
+            (WallOrderPolicy::InnerOuterInner, _)
+            | (WallOrderPolicy::Auto, PrintPriority::Precision) => {
+                assert!(
+                    inner1 < outer && outer < inner2,
+                    "expected inner1({inner1}) < outer({outer}) < inner2({inner2})"
+                );
+            }
+            _ => unreachable!(),
+        }
     }
 }

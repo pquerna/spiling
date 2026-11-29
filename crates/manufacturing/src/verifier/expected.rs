@@ -142,6 +142,8 @@ pub(super) enum Action {
         tool: u8,
     },
     Fan(u8),
+    /// Per-role or travel acceleration in integer mm/s² (`M204 S<val>`).
+    Acceleration(u32),
     /// Single-extruder later-layer nozzle/bed targets (no wait).
     NozzleTarget(f64),
     BedTarget(f64),
@@ -193,12 +195,13 @@ pub(super) struct Expected<'a> {
     ams_frame_checked_layer: Option<usize>,
     layer: usize,
     path: usize,
-    prefix: [Option<Action>; 12],
+    prefix: [Option<Action>; 16],
     prefix_index: usize,
     edge: usize,
     edges: Option<DepositionEdges<'a>>,
     position: Option<[f64; 3]>,
     fan: Option<u8>,
+    active_accel: Option<u32>,
     loaded: bool,
     routing: Option<&'a FixedDualRouter<'a>>,
     previous_group: Option<(u32, u8)>,
@@ -230,12 +233,13 @@ impl<'a> Expected<'a> {
             ams_frame_checked_layer: None,
             layer: 0,
             path: 0,
-            prefix: [None; 12],
+            prefix: [None; 16],
             prefix_index: 0,
             edge: 0,
             edges: None,
             position,
             fan: None,
+            active_accel: None,
             loaded: false,
             routing,
             previous_group: None,
@@ -267,7 +271,7 @@ impl<'a> Expected<'a> {
                 connector: false,
             })
         };
-        self.prefix = [None; 12];
+        self.prefix = [None; 16];
         self.prefix_index = 0;
         self.edge = 1;
         self.edges = Some(p.checked_edges()?);
@@ -275,14 +279,14 @@ impl<'a> Expected<'a> {
             let cooling = speeds::layer_cooling(self.intent, &self.plan.layers[self.layer], layer)?;
             self.cooling = Some((self.layer, cooling));
         }
-        let short = self.cooling.is_some_and(|(_, c)| c.short);
+        let fan_blend = self.cooling.map_or(0.0, |(_, c)| c.fan_blend);
         let policy = self
             .routing
             .zip(path_tool)
             .map_or(&self.recipe.process, |(job, tool)| {
                 job.tools[usize::from(tool)].process(self.recipe)
             });
-        let pwm = speeds::path_fan_pwm(policy, speed_role, layer, short);
+        let pwm = speeds::path_fan_pwm(policy, speed_role, layer, fan_blend);
         let mut n = 0;
         if let Some(ams) = self.bambu_ams {
             let needed = ams.slot_for_kind(p.kind);
@@ -295,6 +299,7 @@ impl<'a> Expected<'a> {
                 n += 1;
                 self.ams_active_slot = needed;
                 self.fan = Some(0);
+                self.active_accel = None;
                 self.position = None;
                 if self.layer > 0 {
                     self.later_nozzle_done = true;
@@ -345,6 +350,16 @@ impl<'a> Expected<'a> {
             n += 1;
             self.fan = Some(pwm);
         }
+        if self.routing.is_none()
+            && let Some(accels) = &self.recipe.role_accelerations
+        {
+            let travel_accel = accels.travel_mm_s2.round() as u32;
+            if self.active_accel != Some(travel_accel) {
+                self.prefix[n] = Some(Action::Acceleration(travel_accel));
+                n += 1;
+                self.active_accel = Some(travel_accel);
+            }
+        }
         if self.routing.is_some() {
             let previous = self
                 .position
@@ -391,6 +406,14 @@ impl<'a> Expected<'a> {
                 layer,
                 speed_role,
             });
+            n += 1;
+        }
+        if let Some(accels) = &self.recipe.role_accelerations {
+            let role_accel = accels.for_role(speed_role, p.exposed, layer).round() as u32;
+            if self.active_accel != Some(role_accel) {
+                self.prefix[n] = Some(Action::Acceleration(role_accel));
+                self.active_accel = Some(role_accel);
+            }
         }
         self.loaded = true;
         Ok(())
@@ -413,6 +436,7 @@ impl Iterator for Expected<'_> {
                     && !super::ams::layer_has_switch(layer, ams, self.ams_active_slot)
                 {
                     self.position = None;
+                    self.active_accel = None;
                     return Some(Ok(Action::AmsTowerFrame {
                         layer: layer.index,
                         slot: self.ams_active_slot,

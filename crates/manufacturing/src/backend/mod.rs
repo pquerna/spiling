@@ -361,6 +361,7 @@ fn emit_body(
                     active_tool = tool;
                 }
                 Event::Fan(pwm) => writeln!(program, "M106 S{pwm}").map_err(limit)?,
+                Event::Acceleration(accel) => writeln!(program, "M204 S{accel}").map_err(limit)?,
                 Event::Extrusion(e, speed) => {
                     count_event(&mut process_events)?;
                     let rounded = (e * PROGRAM_E_SCALE).round() / PROGRAM_E_SCALE;

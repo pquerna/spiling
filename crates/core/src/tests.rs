@@ -500,6 +500,7 @@ pub(crate) fn manufacturing_intent() -> ManufacturingIntent {
                 first_layer_flow_factor: 1.0,
                 fan_first_layers: 0,
                 fan_after_first_layers: 0,
+                fan_ramp_layers: 0,
                 bridge_speed_factor: 1.0,
                 bridge_flow_factor: 1.0,
                 bridge_fan_pwm: 0,
@@ -515,7 +516,10 @@ pub(crate) fn manufacturing_intent() -> ManufacturingIntent {
             rectilinear_axis:
                 spiling_contracts::manufacturing::RectilinearAxisPolicy::AlternatingXY,
             top_skin_axis: spiling_contracts::manufacturing::RectilinearAxisPolicy::AlternatingXY,
+            priority: spiling_contracts::manufacturing::PrintPriority::Balanced,
+            wall_order: spiling_contracts::manufacturing::WallOrderPolicy::Auto,
             role_speeds: None,
+            role_accelerations: None,
             first_layer_height_mm: None,
             skirt: None,
             brim: None,

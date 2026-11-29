@@ -40,7 +40,8 @@
       "minimum_layer_time_s": 0,
       "minimum_print_speed_mm_s": 10,
       "fan_short_layer_time_s": 0,
-      "fan_short_layer_pwm": 255
+      "fan_short_layer_pwm": 255,
+      "fan_ramp_layers": 0
     },
     "source": {
       "kind": "synthetic_test",

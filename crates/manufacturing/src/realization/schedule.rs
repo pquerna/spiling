@@ -109,8 +109,9 @@ pub(super) fn apply(
             "deposition schedule exceeds available memory",
         )
     })?;
-    // Export the construction's actual attachment receipts, not a role rank.
-    let dependencies = attachment_dependencies(plan, cancel)?;
+    // Export the construction's actual attachment receipts plus single-extruder
+    // wall printing order precedence per island.
+    let dependencies = attachment_dependencies(plan, intent, routed.is_some(), cancel)?;
     // A layer is one barrier; a first layer with a skirt or brim prints the
     // skirt, then the brim, then everything else, as three barriers.
     let mut estimate = match &intent.printer.workflow {
@@ -286,14 +287,111 @@ pub(super) fn apply(
 }
 
 /// A receipt names the actual stroke, not every path sharing a process role.
+/// On single-extruder jobs, also enforces per-island wall loop order derived
+/// from `intent.recipe.wall_order` and `intent.recipe.priority`.
 /// The independent verifier still qualifies each requested bond from bytes.
 fn attachment_dependencies(
     plan: &NormalizedPrintPlan,
+    intent: &ManufacturingIntent,
+    routed: bool,
     cancel: &AtomicBool,
 ) -> Result<Vec<Vec<u32>>, ManufacturingError> {
     let mut graph = vec![Vec::new(); plan.layers.iter().map(|l| l.paths.len()).sum()];
+    let effective_wall_order = match intent.recipe.wall_order {
+        WallOrderPolicy::Auto => match intent.recipe.priority {
+            PrintPriority::Precision | PrintPriority::Surface
+                if intent.recipe.perimeter_count >= 3 =>
+            {
+                WallOrderPolicy::InnerOuterInner
+            }
+            _ => WallOrderPolicy::InnerFirst,
+        },
+        WallOrderPolicy::InnerOuterInner if intent.recipe.perimeter_count < 3 => {
+            WallOrderPolicy::InnerFirst
+        }
+        explicit => explicit,
+    };
+    let margin = intent.recipe.bead_width_mm * 2.0;
     let mut base = 0;
     for layer in &plan.layers {
+        if !routed {
+            let mut outers: Vec<(usize, [f64; 4])> = Vec::new();
+            let mut inners: Vec<(usize, [f64; 4], f64)> = Vec::new();
+            for (index, path) in layer.paths.iter().enumerate() {
+                if path.owner != Some(DepositionOwner::Wall) || path.points_mm.is_empty() {
+                    continue;
+                }
+                let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                );
+                for p in &path.points_mm {
+                    min_x = min_x.min(p[0]);
+                    min_y = min_y.min(p[1]);
+                    max_x = max_x.max(p[0]);
+                    max_y = max_y.max(p[1]);
+                }
+                let bbox = [min_x, min_y, max_x, max_y];
+                if path.exposed {
+                    outers.push((index, bbox));
+                } else {
+                    let diag = (max_x - min_x).hypot(max_y - min_y);
+                    inners.push((index, bbox, diag));
+                }
+            }
+            if !outers.is_empty() && !inners.is_empty() {
+                // Partition inner walls cleanly when using InnerOuterInner so
+                // precedence edges only flow strictly forward across tiers
+                // (tier 0: outermost inner -> tier 1: outer -> tier 2: deeper inner),
+                // making cycles impossible even with nested hole walls.
+                let mut tier0_inners = vec![false; layer.paths.len()];
+                if effective_wall_order == WallOrderPolicy::InnerOuterInner {
+                    for &(_, ob) in &outers {
+                        if let Some((best_idx, _)) = inners
+                            .iter()
+                            .filter(|&&(_, ib, _)| {
+                                ib[0] <= ob[2] + margin
+                                    && ib[2] >= ob[0] - margin
+                                    && ib[1] <= ob[3] + margin
+                                    && ib[3] >= ob[1] - margin
+                            })
+                            .max_by(|a, b| a.2.total_cmp(&b.2).then_with(|| b.0.cmp(&a.0)))
+                            .map(|&(idx, _, diag)| (idx, diag))
+                        {
+                            tier0_inners[best_idx] = true;
+                        }
+                    }
+                }
+                for &(outer_idx, ob) in &outers {
+                    for &(inner_idx, ib, _) in &inners {
+                        if !(ib[0] <= ob[2] + margin
+                            && ib[2] >= ob[0] - margin
+                            && ib[1] <= ob[3] + margin
+                            && ib[3] >= ob[1] - margin)
+                        {
+                            continue;
+                        }
+                        match effective_wall_order {
+                            WallOrderPolicy::InnerFirst | WallOrderPolicy::Auto => {
+                                graph[base + outer_idx].push((base + inner_idx) as u32);
+                            }
+                            WallOrderPolicy::OuterFirst => {
+                                graph[base + inner_idx].push((base + outer_idx) as u32);
+                            }
+                            WallOrderPolicy::InnerOuterInner => {
+                                if tier0_inners[inner_idx] {
+                                    graph[base + outer_idx].push((base + inner_idx) as u32);
+                                } else {
+                                    graph[base + inner_idx].push((base + outer_idx) as u32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if layer.region_coverage.process_interfaces.is_empty() {
             base += layer.paths.len();
             continue;

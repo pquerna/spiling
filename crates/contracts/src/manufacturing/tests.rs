@@ -1196,6 +1196,7 @@ fn intent() -> ManufacturingIntent {
                 first_layer_flow_factor: 1.0,
                 fan_first_layers: 0,
                 fan_after_first_layers: 0,
+                fan_ramp_layers: 0,
                 bridge_speed_factor: 0.5,
                 bridge_flow_factor: 1.0,
                 bridge_fan_pwm: 255,
@@ -1210,7 +1211,10 @@ fn intent() -> ManufacturingIntent {
             seam_policy: SeamPolicy::Nearest,
             rectilinear_axis: RectilinearAxisPolicy::AlternatingXY,
             top_skin_axis: RectilinearAxisPolicy::AlternatingXY,
+            priority: PrintPriority::Balanced,
+            wall_order: WallOrderPolicy::Auto,
             role_speeds: None,
+            role_accelerations: None,
             first_layer_height_mm: None,
             skirt: None,
             brim: None,
@@ -4623,6 +4627,7 @@ fn default_intent_requests_round_trip_every_material_source_and_refuse_unknowns(
             request: DefaultIntentRequest {
                 material,
                 quality,
+                priority: PrintPriority::Precision,
                 supports,
                 support_interface_material: (supports == SupportChoice::Automatic).then(|| {
                     DefaultMaterialChoice::Generic {
@@ -4653,6 +4658,7 @@ fn default_intent_requests_round_trip_every_material_source_and_refuse_unknowns(
                 polymer_family: "wood".into(),
             },
             quality: QualityPreset::Standard,
+            priority: PrintPriority::Balanced,
             supports: SupportChoice::Off,
             support_interface_material: None,
         },

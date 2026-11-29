@@ -48,6 +48,35 @@ message PlanarPrintRecipe {
   SkirtPolicy skirt = 26;
   BrimPolicy brim = 27;
   RoadTolerances road_tolerances = 28;
+  PrintPriority priority = 29;
+  WallOrderPolicy wall_order = 30;
+  RoleAccelerations role_accelerations = 31;
+}
+enum PrintPriority {
+  PRINT_PRIORITY_UNSPECIFIED = 0;
+  PRINT_PRIORITY_BALANCED = 1;
+  PRINT_PRIORITY_FAST = 2;
+  PRINT_PRIORITY_SURFACE = 3;
+  PRINT_PRIORITY_PRECISION = 4;
+  PRINT_PRIORITY_STRENGTH = 5;
+}
+enum WallOrderPolicy {
+  WALL_ORDER_POLICY_UNSPECIFIED = 0;
+  WALL_ORDER_POLICY_AUTO = 1;
+  WALL_ORDER_POLICY_INNER_FIRST = 2;
+  WALL_ORDER_POLICY_OUTER_FIRST = 3;
+  WALL_ORDER_POLICY_INNER_OUTER_INNER = 4;
+}
+message RoleAccelerations {
+  double first_layer_mm_s2 = 1;
+  double outer_wall_mm_s2 = 2;
+  double inner_wall_mm_s2 = 3;
+  double sparse_infill_mm_s2 = 4;
+  double solid_infill_mm_s2 = 5;
+  double top_skin_mm_s2 = 6;
+  double support_mm_s2 = 7;
+  double bridge_mm_s2 = 8;
+  double travel_mm_s2 = 9;
 }
 // Total lateral road tolerance by class, mm.
 message RoadTolerances {

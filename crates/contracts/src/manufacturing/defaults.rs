@@ -70,6 +70,56 @@ impl QualityPreset {
     }
 }
 
+/// Job-level intent priority: what matters most for this print. The engine
+/// derives wall order, role accelerations, speed shaping, cooling emphasis and
+/// surface finish rules from `(priority, quality, hardware, material, geometry)`
+/// rather than exposing raw folklore checkboxes.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PrintPriority {
+    /// Everyday functional housings, fixtures and brackets.
+    #[default]
+    Balanced,
+    /// Rapid fit checks and prototypes: speed wins over sheen and cosmetics.
+    Fast,
+    /// Visual/cosmetic exteriors: smooth sheen, hidden/scarf seams, clean tops.
+    Surface,
+    /// Mating assemblies, bearings and tight bores: dimensional accuracy first.
+    Precision,
+    /// Structural brackets and mounts: extra walls, structural fill and hotter weld.
+    Strength,
+}
+impl PrintPriority {
+    pub const ALL: [Self; 5] = [
+        Self::Balanced,
+        Self::Fast,
+        Self::Surface,
+        Self::Precision,
+        Self::Strength,
+    ];
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::Fast => "fast",
+            Self::Surface => "surface",
+            Self::Precision => "precision",
+            Self::Strength => "strength",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "Balanced",
+            Self::Fast => "Fast",
+            Self::Surface => "Surface",
+            Self::Precision => "Precision",
+            Self::Strength => "Strength",
+        }
+    }
+    pub fn parse(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.key() == key)
+    }
+}
+
 /// Generated supports: `Automatic` uses the printer's declared support
 /// capability (refused when it declares none); `Off` creates none.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, PartialEq, Eq)]
@@ -122,6 +172,10 @@ pub struct DefaultIntentRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub support_interface_material: Option<DefaultMaterialChoice>,
+    /// Job-level intent priority driving derived wall order, accelerations,
+    /// speed shaping and construction choices.
+    #[serde(default)]
+    pub priority: PrintPriority,
 }
 impl DefaultIntentRequest {
     fn validate_material(choice: &DefaultMaterialChoice) -> Result<(), ManufacturingError> {
@@ -198,6 +252,7 @@ mod tests {
                 polymer_family: "nylon".into(),
             },
             quality: QualityPreset::Standard,
+            priority: PrintPriority::Balanced,
             supports: SupportChoice::Off,
             support_interface_material: None,
         };

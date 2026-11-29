@@ -5,7 +5,7 @@
     "schema_version": 11,
     "id": "software-fixed-dual-marlin-reference",
     "revision": "1",
-    "name": "Fixed-dual Marlin reference — software only, physically unqualified",
+    "name": "Fixed-dual Marlin reference \u2014 software only, physically unqualified",
     "coordinate_frame": "right_handed_millimetres",
     "build_envelope": {
       "min": [
@@ -88,7 +88,7 @@
         "interior_goal": {
           "minimum_modeled_saving_seconds": 1,
           "max_extra_model_fraction": 0.05,
-          "max_extra_waste_mm3": 0.000001
+          "max_extra_waste_mm3": 1e-06
         },
         "timing_model": {
           "id": "software-rest-to-rest",
@@ -165,7 +165,8 @@
                     "minimum_layer_time_s": 0,
                     "minimum_print_speed_mm_s": 10,
                     "fan_short_layer_time_s": 0,
-                    "fan_short_layer_pwm": 255
+                    "fan_short_layer_pwm": 255,
+                    "fan_ramp_layers": 0
                   },
                   "bowden_retraction": {
                     "kind": "disabled"
@@ -286,7 +287,8 @@
                     "minimum_layer_time_s": 0,
                     "minimum_print_speed_mm_s": 10,
                     "fan_short_layer_time_s": 0,
-                    "fan_short_layer_pwm": 255
+                    "fan_short_layer_pwm": 255,
+                    "fan_ramp_layers": 0
                   },
                   "bowden_retraction": {
                     "kind": "disabled"
@@ -470,7 +472,8 @@
       "minimum_layer_time_s": 0,
       "minimum_print_speed_mm_s": 10,
       "fan_short_layer_time_s": 0,
-      "fan_short_layer_pwm": 255
+      "fan_short_layer_pwm": 255,
+      "fan_ramp_layers": 0
     },
     "supports": {
       "kind": "disabled"
@@ -489,6 +492,9 @@
       "structure_mm": 0.05,
       "sparse_mm": 0.1,
       "support_mm": 0.2
-    }
+    },
+    "priority": "balanced",
+    "wall_order": "auto",
+    "role_accelerations": null
   }
 }

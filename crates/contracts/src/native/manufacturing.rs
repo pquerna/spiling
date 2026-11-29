@@ -240,6 +240,44 @@ fn default_material_choice_from_rpc(
         }),
     }
 }
+fn print_priority_to_rpc(priority: PrintPriority) -> i32 {
+    let value = match priority {
+        PrintPriority::Balanced => rpc::PrintPriority::Balanced,
+        PrintPriority::Fast => rpc::PrintPriority::Fast,
+        PrintPriority::Surface => rpc::PrintPriority::Surface,
+        PrintPriority::Precision => rpc::PrintPriority::Precision,
+        PrintPriority::Strength => rpc::PrintPriority::Strength,
+    };
+    value as i32
+}
+fn print_priority_from_rpc(raw: i32) -> Result<PrintPriority, String> {
+    match rpc::PrintPriority::try_from(raw).map_err(|_| "unknown print priority")? {
+        rpc::PrintPriority::Unspecified | rpc::PrintPriority::Balanced => {
+            Ok(PrintPriority::Balanced)
+        }
+        rpc::PrintPriority::Fast => Ok(PrintPriority::Fast),
+        rpc::PrintPriority::Surface => Ok(PrintPriority::Surface),
+        rpc::PrintPriority::Precision => Ok(PrintPriority::Precision),
+        rpc::PrintPriority::Strength => Ok(PrintPriority::Strength),
+    }
+}
+fn wall_order_to_rpc(order: WallOrderPolicy) -> i32 {
+    let value = match order {
+        WallOrderPolicy::Auto => rpc::WallOrderPolicy::Auto,
+        WallOrderPolicy::InnerFirst => rpc::WallOrderPolicy::InnerFirst,
+        WallOrderPolicy::OuterFirst => rpc::WallOrderPolicy::OuterFirst,
+        WallOrderPolicy::InnerOuterInner => rpc::WallOrderPolicy::InnerOuterInner,
+    };
+    value as i32
+}
+fn wall_order_from_rpc(raw: i32) -> Result<WallOrderPolicy, String> {
+    match rpc::WallOrderPolicy::try_from(raw).map_err(|_| "unknown wall order policy")? {
+        rpc::WallOrderPolicy::Unspecified | rpc::WallOrderPolicy::Auto => Ok(WallOrderPolicy::Auto),
+        rpc::WallOrderPolicy::InnerFirst => Ok(WallOrderPolicy::InnerFirst),
+        rpc::WallOrderPolicy::OuterFirst => Ok(WallOrderPolicy::OuterFirst),
+        rpc::WallOrderPolicy::InnerOuterInner => Ok(WallOrderPolicy::InnerOuterInner),
+    }
+}
 fn default_intent_to_rpc(
     base_revision: ProjectRevision,
     request: DefaultIntentRequest,
@@ -276,6 +314,7 @@ fn default_intent_to_rpc(
             .map(default_material_choice_to_rpc)
             .transpose()?
             .map(Box::new),
+        priority: print_priority_to_rpc(request.priority),
     })
 }
 fn default_intent_from_rpc(
@@ -314,6 +353,7 @@ fn default_intent_from_rpc(
             .support_interface_material
             .map(|m| default_material_choice_from_rpc(*m))
             .transpose()?,
+        priority: print_priority_from_rpc(request.priority)?,
     };
     request.validate().map_err(|e| e.message)?;
     Ok(request)
@@ -676,6 +716,7 @@ impl TryFrom<rpc::ProcessPolicy> for ProcessPolicy {
                     .fan_short_layer_pwm
                     .try_into()
                     .map_err(|_| "fan PWM exceeds 255")?,
+                fan_ramp_layers: value.fan_ramp_layers,
             },
             Self::validate,
         )
@@ -699,6 +740,7 @@ impl TryFrom<ProcessPolicy> for rpc::ProcessPolicy {
             minimum_print_speed_mm_s: value.minimum_print_speed_mm_s,
             fan_short_layer_time_s: value.fan_short_layer_time_s,
             fan_short_layer_pwm: value.fan_short_layer_pwm.into(),
+            fan_ramp_layers: value.fan_ramp_layers,
         })
     }
 }
@@ -1696,6 +1738,19 @@ impl TryFrom<rpc::PlanarPrintRecipe> for PlanarPrintRecipe {
                         support_mm: t.support_mm,
                     }
                 },
+                priority: print_priority_from_rpc(value.priority)?,
+                wall_order: wall_order_from_rpc(value.wall_order)?,
+                role_accelerations: value.role_accelerations.map(|a| RoleAccelerations {
+                    first_layer_mm_s2: a.first_layer_mm_s2,
+                    outer_wall_mm_s2: a.outer_wall_mm_s2,
+                    inner_wall_mm_s2: a.inner_wall_mm_s2,
+                    sparse_infill_mm_s2: a.sparse_infill_mm_s2,
+                    solid_infill_mm_s2: a.solid_infill_mm_s2,
+                    top_skin_mm_s2: a.top_skin_mm_s2,
+                    support_mm_s2: a.support_mm_s2,
+                    bridge_mm_s2: a.bridge_mm_s2,
+                    travel_mm_s2: a.travel_mm_s2,
+                }),
             },
             Self::validate,
         )
@@ -1757,6 +1812,19 @@ impl TryFrom<PlanarPrintRecipe> for rpc::PlanarPrintRecipe {
                 structure_mm: value.road_tolerances.structure_mm,
                 sparse_mm: value.road_tolerances.sparse_mm,
                 support_mm: value.road_tolerances.support_mm,
+            }),
+            priority: print_priority_to_rpc(value.priority),
+            wall_order: wall_order_to_rpc(value.wall_order),
+            role_accelerations: value.role_accelerations.map(|a| rpc::RoleAccelerations {
+                first_layer_mm_s2: a.first_layer_mm_s2,
+                outer_wall_mm_s2: a.outer_wall_mm_s2,
+                inner_wall_mm_s2: a.inner_wall_mm_s2,
+                sparse_infill_mm_s2: a.sparse_infill_mm_s2,
+                solid_infill_mm_s2: a.solid_infill_mm_s2,
+                top_skin_mm_s2: a.top_skin_mm_s2,
+                support_mm_s2: a.support_mm_s2,
+                bridge_mm_s2: a.bridge_mm_s2,
+                travel_mm_s2: a.travel_mm_s2,
             }),
         })
     }

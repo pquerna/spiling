@@ -153,19 +153,25 @@ pub fn flow_limited_speed_mm_s(
 pub struct LayerCooling {
     /// Uniform speed scale in (0,1]; 1 when the layer is not slowed.
     pub scale: f64,
-    /// The unslowed layer is shorter than the short-layer fan time.
-    pub short: bool,
+    /// Linear short-layer fan blend in [0, 1]: 0 at or above
+    /// `fan_short_layer_time_s`, 1 at or below `minimum_layer_time_s` (or any
+    /// layer under `fan_short_layer_time_s` when `minimum_layer_time_s` is not
+    /// smaller), smoothly interpolated in between.
+    pub fan_blend: f64,
     /// Deposition seconds at unslowed speeds.
     pub unslowed_seconds: f64,
 }
 impl LayerCooling {
     pub const NONE: Self = Self {
         scale: 1.0,
-        short: false,
+        fan_blend: 0.0,
         unslowed_seconds: 0.0,
     };
     pub fn slowed(&self) -> bool {
         self.scale < 1.0
+    }
+    pub fn short(&self) -> bool {
+        self.fan_blend > 0.0
     }
     /// The cooled speed of an edge whose unslowed speed is `unslowed_mm_s`.
     pub fn speed_mm_s(&self, unslowed_mm_s: f64, minimum_print_speed_mm_s: f64) -> f64 {
@@ -228,23 +234,116 @@ pub fn layer_cooling(
     } else {
         1.0
     };
+    let fan_blend = if seconds > 0.0
+        && policy.fan_short_layer_time_s > 0.0
+        && seconds < policy.fan_short_layer_time_s
+    {
+        if policy.fan_short_layer_time_s > policy.minimum_layer_time_s {
+            ((policy.fan_short_layer_time_s - seconds)
+                / (policy.fan_short_layer_time_s - policy.minimum_layer_time_s))
+                .clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    } else {
+        0.0
+    };
     Ok(LayerCooling {
         scale,
-        short: seconds > 0.0 && seconds < policy.fan_short_layer_time_s,
+        fan_blend,
         unslowed_seconds: seconds,
     })
 }
 
-/// The part-fan PWM queued for a path: bridge fan, first-layer fan, the
-/// short-layer (maximum) fan, else the ordinary (minimum) fan.
-pub fn path_fan_pwm(policy: &ProcessPolicy, kind: DepositionKind, layer: u32, short: bool) -> u8 {
+/// The part-fan PWM queued for a path: bridge fan, first-layer fan, else the
+/// linear short-layer blend between `fan_after_first_layers` and
+/// `fan_short_layer_pwm`, smoothly ramped from `fan_first_layers` over
+/// `fan_ramp_layers` layers above layer 0.
+pub fn path_fan_pwm(
+    policy: &ProcessPolicy,
+    kind: DepositionKind,
+    layer: u32,
+    fan_blend: f64,
+) -> u8 {
     if kind == DepositionKind::Bridge {
-        policy.bridge_fan_pwm
-    } else if layer == 0 {
-        policy.fan_first_layers
-    } else if short {
-        policy.fan_short_layer_pwm
+        return policy.bridge_fan_pwm;
+    }
+    if layer == 0 {
+        return policy.fan_first_layers;
+    }
+    let min_pwm = f64::from(policy.fan_after_first_layers);
+    let max_pwm = f64::from(policy.fan_short_layer_pwm);
+    let blend = fan_blend.clamp(0.0, 1.0);
+    let steady = min_pwm + (max_pwm - min_pwm) * blend;
+    let ramped = if policy.fan_ramp_layers > 0 && layer < policy.fan_ramp_layers {
+        let first = f64::from(policy.fan_first_layers);
+        let t = f64::from(layer) / f64::from(policy.fan_ramp_layers);
+        first + (steady - first) * t
     } else {
-        policy.fan_after_first_layers
+        steady
+    };
+    ramped.round().clamp(0.0, 255.0) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_policy() -> ProcessPolicy {
+        ProcessPolicy {
+            first_layer_speed_factor: 0.5,
+            first_layer_flow_factor: 1.0,
+            fan_first_layers: 0,
+            fan_after_first_layers: 100,
+            fan_ramp_layers: 4,
+            bridge_speed_factor: 0.5,
+            bridge_flow_factor: 0.9,
+            bridge_fan_pwm: 255,
+            max_bridge_span_mm: 10.0,
+            retraction: RetractionPolicy::Disabled,
+            minimum_layer_time_s: 10.0,
+            minimum_print_speed_mm_s: 10.0,
+            fan_short_layer_time_s: 30.0,
+            fan_short_layer_pwm: 200,
+        }
+    }
+
+    #[test]
+    fn path_fan_pwm_ramps_over_initial_layers_and_blends_short_layers_linearly() {
+        let p = test_policy();
+        // Layer 0 always uses first-layer fan; bridges always use bridge fan.
+        assert_eq!(path_fan_pwm(&p, DepositionKind::Perimeter, 0, 0.0), 0);
+        assert_eq!(path_fan_pwm(&p, DepositionKind::Bridge, 0, 0.0), 255);
+        assert_eq!(path_fan_pwm(&p, DepositionKind::Bridge, 1, 0.0), 255);
+        // Linear ramp across layers 1..=4 (0 -> 25 -> 50 -> 75 -> 100).
+        assert_eq!(path_fan_pwm(&p, DepositionKind::Perimeter, 1, 0.0), 25);
+        assert_eq!(path_fan_pwm(&p, DepositionKind::Perimeter, 2, 0.0), 50);
+        assert_eq!(path_fan_pwm(&p, DepositionKind::Perimeter, 3, 0.0), 75);
+        assert_eq!(path_fan_pwm(&p, DepositionKind::Perimeter, 4, 0.0), 100);
+        assert_eq!(path_fan_pwm(&p, DepositionKind::Perimeter, 10, 0.0), 100);
+        // Short-layer linear blend at steady state (100 -> 150 -> 200).
+        assert_eq!(path_fan_pwm(&p, DepositionKind::Perimeter, 10, 0.5), 150);
+        assert_eq!(path_fan_pwm(&p, DepositionKind::Perimeter, 10, 1.0), 200);
+        // Ramp composes with short-layer blend on layer 2 (50% of 200 = 100).
+        assert_eq!(path_fan_pwm(&p, DepositionKind::Perimeter, 2, 1.0), 100);
+    }
+
+    #[test]
+    fn role_accelerations_derive_monotonically_across_priorities_and_kinematics() {
+        for corexy in [true, false] {
+            let max_a = if corexy { 10_000.0 } else { 4_000.0 };
+            let surface = RoleAccelerations::derive(PrintPriority::Surface, corexy, max_a);
+            let precision = RoleAccelerations::derive(PrintPriority::Precision, corexy, max_a);
+            let balanced = RoleAccelerations::derive(PrintPriority::Balanced, corexy, max_a);
+            let fast = RoleAccelerations::derive(PrintPriority::Fast, corexy, max_a);
+            for a in [surface, precision, balanced, fast] {
+                a.validate(max_a).unwrap();
+                assert!(a.first_layer_mm_s2 <= a.outer_wall_mm_s2);
+                assert!(a.outer_wall_mm_s2 <= a.travel_mm_s2);
+            }
+            assert!(surface.outer_wall_mm_s2 <= precision.outer_wall_mm_s2);
+            assert!(precision.outer_wall_mm_s2 <= balanced.outer_wall_mm_s2);
+            assert!(balanced.outer_wall_mm_s2 <= fast.outer_wall_mm_s2);
+        }
     }
 }

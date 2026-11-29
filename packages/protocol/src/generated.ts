@@ -306,7 +306,12 @@ export type DefaultIntentRequest = { material: DefaultMaterialChoice, quality: Q
  * Optional dedicated support-interface material (e.g. PETG on a PLA body
  * for Bambu AMS dissimilar-interface release supports).
  */
-support_interface_material?: DefaultMaterialChoice, };
+support_interface_material?: DefaultMaterialChoice,
+/**
+ * Job-level intent priority driving derived wall order, accelerations,
+ * speed shaping and construction choices.
+ */
+priority: PrintPriority, };
 
 export type DefaultMaterialChoice = { "kind": "generic", polymer_family: string, } | { "kind": "project_filament", reference: FilamentRef, profile_id: string | null, } | { "kind": "profile", selection: MaterialProfileSelection, };
 
@@ -1079,7 +1084,20 @@ brim: BrimPolicy | null,
 /**
  * Total lateral tolerance of each road class; see [`RoadTolerances`].
  */
-road_tolerances: RoadTolerances, };
+road_tolerances: RoadTolerances,
+/**
+ * Job-level intent priority driving derived wall order, accelerations and
+ * construction defaults.
+ */
+priority: PrintPriority,
+/**
+ * Wall printing order within each layer's islands.
+ */
+wall_order: WallOrderPolicy,
+/**
+ * Per-role accelerations, mm/s²; null emits no `M204` acceleration updates.
+ */
+role_accelerations: RoleAccelerations | null, };
 
 export type PlanarRegionCoverage = { section_area_mm2: number, source_section_area_mm2: number, surface_added_area_mm2: number, wall_area_mm2: number, bottom_skin_area_mm2: number, top_skin_area_mm2: number, solid_interior_area_mm2: number, sparse_interior_area_mm2: number, intentional_void_area_mm2: number, protected_hole_area_mm2: number, nominal_deposition_volume_mm3: number,
 /**
@@ -1162,6 +1180,8 @@ export type PrintLayoutOverview = { session_id: SessionId, scene_revision: Scene
 
 export type PrintLayoutRecord = { layout_id: PrintLayoutId, name: string, occurrences: Array<OccurrenceRecord>, hardware: ProjectHardwareCapture | null, manufacturing_intent: ManufacturingIntent | null, manufacturing_options: Array<ManufacturingOption>, manufacturing_artifact: ManufacturingArtifactRecord | null, };
 
+export type PrintPriority = "balanced" | "fast" | "surface" | "precision" | "strength";
+
 export type PrintTimeModel = { acceleration_mm_s2: number, junction_deviation_mm: number, };
 
 export type PrinterCapabilities = { motion_space: MotionSpace, extruders: number, output_dialect: OutputDialect, generated_supports: boolean,
@@ -1225,7 +1245,13 @@ minimum_layer_time_s: number, minimum_print_speed_mm_s: number,
  * fan at `fan_short_layer_pwm` (the maximum fan) instead of
  * `fan_after_first_layers` (the minimum). Zero disables.
  */
-fan_short_layer_time_s: number, fan_short_layer_pwm: number, };
+fan_short_layer_time_s: number, fan_short_layer_pwm: number,
+/**
+ * Number of layers above layer 0 over which ordinary part cooling ramps
+ * linearly from `fan_first_layers` to target PWM (preventing layer-1
+ * thermal shock and warping). Zero steps directly on layer 1.
+ */
+fan_ramp_layers: number, };
 
 export type ProcessProvenance = { layer_id: ProcessLayerId, operation_id: ProcessOperationId, };
 
@@ -1354,6 +1380,8 @@ sparse_mm: number,
  * Bulk support, brim and skirt.
  */
 support_mm: number, };
+
+export type RoleAccelerations = { first_layer_mm_s2: number, outer_wall_mm_s2: number, inner_wall_mm_s2: number, sparse_infill_mm_s2: number, solid_infill_mm_s2: number, top_skin_mm_s2: number, support_mm_s2: number, bridge_mm_s2: number, travel_mm_s2: number, };
 
 export type RoleSpeeds = {
 /**
@@ -1595,6 +1623,8 @@ estimated_seconds: number | null,
  * Independently decoded single-nozzle Bambu AMS accounting, when AMS is active.
  */
 ams?: AmsVerification, };
+
+export type WallOrderPolicy = "auto" | "inner_first" | "outer_first" | "inner_outer_inner";
 
 export type WebRoofDomain = { region_index: number, extent: Array<DiaphragmPolygonMm>,
 /**

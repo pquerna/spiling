@@ -33,6 +33,8 @@ pub(super) struct Remembered {
     pub printer: PrinterKey,
     pub material: MaterialKey,
     pub quality: QualityPreset,
+    #[serde(default)]
+    pub priority: PrintPriority,
     pub supports: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub support_interface: Option<MaterialKey>,
@@ -44,6 +46,7 @@ pub(super) struct PrintSettingsUi {
     printer: Option<PrinterKey>,
     material: Option<MaterialKey>,
     quality: Option<QualityPreset>,
+    priority: Option<PrintPriority>,
     supports: Option<bool>,
     support_interface: Option<MaterialKey>,
     hardware_requested: bool,
@@ -66,6 +69,7 @@ pub(super) struct SeededSettings {
     pub printer: Option<PrinterKey>,
     pub material: Option<MaterialKey>,
     pub quality: Option<QualityPreset>,
+    pub priority: PrintPriority,
     pub supports: bool,
     pub support_interface: Option<MaterialKey>,
 }
@@ -112,6 +116,7 @@ pub(super) fn seed_from_intent(
         printer,
         material,
         quality: QualityPreset::from_recipe_id(&intent.recipe.id),
+        priority: intent.recipe.priority,
         supports: !matches!(intent.recipe.supports, SupportPolicy::Disabled),
         support_interface,
     }
@@ -186,12 +191,14 @@ impl Workbench {
                 s.printer = seeded.printer.or(s.printer.take());
                 s.material = seeded.material.or(s.material.take());
                 s.quality = seeded.quality.or(s.quality);
+                s.priority = Some(seeded.priority);
                 s.supports = Some(seeded.supports);
                 s.support_interface = seeded.support_interface;
             } else if let Some(r) = &self.prefs.new_job {
                 s.printer.get_or_insert(r.printer.clone());
                 s.material.get_or_insert(r.material.clone());
                 s.quality.get_or_insert(r.quality);
+                s.priority.get_or_insert(r.priority);
                 s.supports.get_or_insert(r.supports);
                 if s.support_interface.is_none() {
                     s.support_interface = r.support_interface.clone();
@@ -343,6 +350,20 @@ impl Workbench {
                             .on_hover_text(q.label());
                     }
                 });
+                ui.end_row();
+                let priority = self
+                    .print_settings
+                    .priority
+                    .get_or_insert(PrintPriority::Balanced);
+                ui.label(egui::RichText::new("Priority").color(tokens.muted));
+                egui::ComboBox::from_id_salt("print-priority")
+                    .width(ui.available_width().min(260.0))
+                    .selected_text(priority.label())
+                    .show_ui(ui, |ui| {
+                        for p in PrintPriority::ALL {
+                            ui.selectable_value(priority, p, p.label());
+                        }
+                    });
                 ui.end_row();
                 ui.label(egui::RichText::new("Supports").color(tokens.muted));
                 // The shared default (as the CLI): Auto where the printer
@@ -526,6 +547,7 @@ impl Workbench {
                 && seeded.printer == chosen_printer
                 && seeded.material == self.print_settings.material
                 && seeded.quality == self.print_settings.quality
+                && Some(seeded.priority) == self.print_settings.priority
                 && Some(seeded.supports) == self.print_settings.supports
                 && seeded.support_interface == effective_interface
         });
@@ -551,6 +573,10 @@ impl Workbench {
                         SupportChoice::Off
                     },
                     support_interface_material,
+                    priority: self
+                        .print_settings
+                        .priority
+                        .unwrap_or(PrintPriority::Balanced),
                 };
                 self.prefs.new_job = Some(Remembered {
                     printer: self.print_settings.printer.clone().expect("chosen printer"),
@@ -560,6 +586,7 @@ impl Workbench {
                         .clone()
                         .expect("chosen material"),
                     quality: request.quality,
+                    priority: request.priority,
                     supports: request.supports == SupportChoice::Automatic,
                     support_interface: effective_interface,
                 });

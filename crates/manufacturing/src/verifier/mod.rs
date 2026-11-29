@@ -209,6 +209,7 @@ enum Command {
     FlowScale,
     FanOff,
     Fan,
+    Acceleration,
     Recovery,
     Home,
     LevelingOff,
@@ -460,6 +461,7 @@ fn decode_with_xyz6(
         Some("M107") => Command::FanOff,
         Some("G28") => Command::Home,
         Some("M106") => Command::Fan,
+        Some("M204") if !routed => Command::Acceleration,
         Some("M420") => Command::LevelingOff,
         Some("M190") => Command::WaitBed,
         Some("M109") => Command::WaitNozzle,
@@ -541,7 +543,8 @@ fn decode_with_xyz6(
         | Command::LevelingOff
         | Command::NozzleOff
         | Command::BedOff
-        | Command::Fan => [false, false, false, false, false, true, false, false],
+        | Command::Fan
+        | Command::Acceleration => [false, false, false, false, false, true, false, false],
         Command::WaitBed | Command::WaitNozzle => {
             [false, false, false, false, false, false, true, false]
         }
@@ -1068,6 +1071,7 @@ fn verify_reader(
     let mut retracted_filament_mm = 0.0;
     let mut retracted_endpoint = None;
     let mut fan_state = None;
+    let mut accel_state: Option<u32> = None;
     let mut recovery_moves = 0u8;
     let mut first_wall_edge = None;
     let mut previous_wall_edge = None;
@@ -1186,6 +1190,7 @@ fn verify_reader(
                     ams.consume_line(line, line_index + 1, &mut state, &mut fan_state, &mut max_z)?;
                     if !ams.pending() {
                         expected_e = 0.0;
+                        accel_state = None;
                         first_wall_edge = None;
                         previous_wall_edge = None;
                         if let Some(sink) = replay.as_deref_mut() {
@@ -1402,6 +1407,21 @@ fn verify_reader(
                         fan_state = Some(pwm);
                         continue 'lines;
                     }
+                    expected::Action::Acceleration(accel) => {
+                        let max_accel = job
+                            .and_then(|j| j.timing_model.as_ref())
+                            .map_or(500_000.0, |m| m.acceleration_mm_s2);
+                        if decoded.command != Command::Acceleration
+                            || decoded.fields[5] != Some(f64::from(accel))
+                            || f64::from(accel) > max_accel
+                        {
+                            return Err(failed(
+                                "missing, mutated or out-of-bounds role acceleration command",
+                            ));
+                        }
+                        accel_state = Some(accel);
+                        continue 'lines;
+                    }
                     expected::Action::NozzleTarget(target) => {
                         if decoded.command != Command::NozzleOff
                             || decoded.fields[5] != Some(target)
@@ -1438,14 +1458,14 @@ fn verify_reader(
                                 "missing, reordered or nonstationary retraction/recovery",
                             ));
                         }
-                        let short = match cooling.filter(|(index, _)| *index == layer) {
-                            Some((_, c)) => c.short,
+                        let fan_blend = match cooling.filter(|(index, _)| *index == layer) {
+                            Some((_, c)) => c.fan_blend,
                             None => {
                                 speeds::layer_cooling(intent, &plan.layers[layer as usize], layer)?
-                                    .short
+                                    .fan_blend
                             }
                         };
-                        let pwm = speeds::path_fan_pwm(&recipe.process, role, layer, short);
+                        let pwm = speeds::path_fan_pwm(&recipe.process, role, layer, fan_blend);
                         if fan_state != Some(pwm)
                             || (!retract && recovery_moves != if z_hop_mm > 0.0 { 3 } else { 1 })
                         {
@@ -1568,12 +1588,29 @@ fn verify_reader(
                     process.policy,
                     move_speed_role,
                     layer_index,
-                    layer_cooling.short,
+                    layer_cooling.fan_blend,
                 );
                 if fan_state != Some(wanted_fan) {
                     return Err(failed(
                         "motion without independently decoded queued process fan state",
                     ));
+                }
+                if route.is_none()
+                    && let Some(accels) = &recipe.role_accelerations
+                {
+                    let wanted_accel = if source.is_some() {
+                        let exposed = association.is_some_and(|a| a.exposed);
+                        accels
+                            .for_role(move_speed_role, exposed, layer_index)
+                            .round() as u32
+                    } else {
+                        accels.travel_mm_s2.round() as u32
+                    };
+                    if accel_state != Some(wanted_accel) {
+                        return Err(failed(
+                            "motion without independently decoded queued role acceleration",
+                        ));
+                    }
                 }
                 let required_command = if source.is_some() {
                     Command::Deposit

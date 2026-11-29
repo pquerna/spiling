@@ -3197,6 +3197,7 @@ async fn one_step_defaults_need_a_printer_then_create_record_and_compile() {
             polymer_family: "PETG".into(),
         },
         quality: QualityPreset::Draft,
+        priority: PrintPriority::Balanced,
         supports,
         support_interface_material: None,
     };
@@ -3464,6 +3465,7 @@ async fn create_default_intent_wires_bambu_ams_support_interface_and_respects_pl
             polymer_family: "PLA".into(),
         },
         quality: QualityPreset::Draft,
+        priority: PrintPriority::Balanced,
         supports: SupportChoice::Automatic,
         support_interface_material: Some(DefaultMaterialChoice::Generic {
             polymer_family: "PETG".into(),

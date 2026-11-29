@@ -135,6 +135,7 @@ message CreateDefaultIntentRequest {
     MaterialProfileSelection profile = 6;
   }
   optional DefaultMaterialChoiceMessage support_interface_material = 7;
+  PrintPriority priority = 8;
 }
 message SetManufacturingIntentRequest {
   uint32 base_revision = 1; // Project revision, not scene publication revision.
