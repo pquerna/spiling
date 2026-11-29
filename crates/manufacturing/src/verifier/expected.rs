@@ -67,7 +67,7 @@ pub(super) fn validate_wall_seams(
             if path.owner == Some(DepositionOwner::Wall) && points.first() == points.last() {
                 let vertices = &points[..points.len() - 1];
                 let direction = match recipe.seam_policy {
-                    SeamPolicy::Nearest => None,
+                    SeamPolicy::Nearest | SeamPolicy::AlignedCorner => None,
                     SeamPolicy::PreferredBuildDirection { xy } => Some(xy),
                     SeamPolicy::Distributed => {
                         let mut least = super::project_xyz6_point_mm(vertices[0])?;
@@ -84,14 +84,70 @@ pub(super) fn validate_wall_seams(
                         Some(COMPASS[((7 * u64::from(layer.index) + identity) % 16) as usize])
                     }
                 };
+                let corner_scores = if recipe.seam_policy == SeamPolicy::AlignedCorner {
+                    let vn = vertices.len();
+                    let mut pts = Vec::with_capacity(vn);
+                    for &raw in vertices {
+                        pts.push(super::project_xyz6_point_mm(raw)?);
+                    }
+                    let mut area2 = 0.0;
+                    for i in 0..vn {
+                        let a = pts[i];
+                        let b = pts[(i + 1) % vn];
+                        area2 += a[0] * b[1] - b[0] * a[1];
+                    }
+                    let mut out = Vec::with_capacity(vn);
+                    for i in 0..vn {
+                        let prev = pts[(i + vn - 1) % vn];
+                        let curr = pts[i];
+                        let next = pts[(i + 1) % vn];
+                        let (ux, uy) = (curr[0] - prev[0], curr[1] - prev[1]);
+                        let (vx, vy) = (next[0] - curr[0], next[1] - curr[1]);
+                        let lu = ux.hypot(uy);
+                        let lv = vx.hypot(vy);
+                        let (tier, sharpness) = if lu > 1e-9 && lv > 1e-9 {
+                            let (ux, uy) = (ux / lu, uy / lu);
+                            let (vx, vy) = (vx / lv, vy / lv);
+                            let cos_turn = (ux * vx + uy * vy).clamp(-1.0, 1.0);
+                            let cross = ux * vy - uy * vx;
+                            let reflex = area2.abs() > 1e-9 && (cross * area2) < -1e-6;
+                            let bucket = ((1.0 - cos_turn) * 100.0).round() as i32;
+                            if reflex && cos_turn < 0.94 {
+                                (3u8, bucket)
+                            } else if cos_turn < 0.90 {
+                                (2u8, bucket)
+                            } else if cos_turn < 0.965 {
+                                (1u8, bucket)
+                            } else {
+                                (0u8, 0)
+                            }
+                        } else {
+                            (0u8, 0)
+                        };
+                        let back_y = if tier == 0 {
+                            (curr[1] * 100.0).round() as i64
+                        } else {
+                            (curr[1] * 10.0).round() as i64
+                        };
+                        out.push((tier, sharpness, back_y));
+                    }
+                    Some(out)
+                } else {
+                    None
+                };
                 let score =
                     |p: [f64; 3]| direction.map_or(0.0, |xy| zero(p[0] * xy[0] + p[1] * xy[1]));
                 let start = super::project_xyz6_point_mm(points[0])?;
                 let start_score = score(start);
-                for &raw in &vertices[1..] {
+                for (offset, &raw) in vertices[1..].iter().enumerate() {
                     super::cancelled(cancel)?;
                     let candidate = super::project_xyz6_point_mm(raw)?;
-                    let precedes_start = match score(candidate).total_cmp(&start_score) {
+                    let score_cmp = if let Some(scores) = &corner_scores {
+                        scores[offset + 1].cmp(&scores[0])
+                    } else {
+                        score(candidate).total_cmp(&start_score)
+                    };
+                    let precedes_start = match score_cmp {
                         Ordering::Greater => true,
                         Ordering::Less => false,
                         Ordering::Equal => {
@@ -179,6 +235,10 @@ pub(super) enum Action {
         layer: u32,
         /// The role the speed rule and fan follow ([`speeds::speed_role`]).
         speed_role: DepositionKind,
+        /// Optional wipe-while-retracting target along the previous segment.
+        wipe_target: Option<[f64; 3]>,
+        /// Number of travel/hop moves expected between retract and unretract.
+        expected_moves: u8,
     },
 }
 pub(super) struct Expected<'a> {
@@ -201,6 +261,7 @@ pub(super) struct Expected<'a> {
     edge: usize,
     edges: Option<DepositionEdges<'a>>,
     position: Option<[f64; 3]>,
+    prev_segment: Option<([f64; 3], [f64; 3])>,
     fan: Option<u8>,
     active_accel: Option<u32>,
     pending_move: Option<Action>,
@@ -240,6 +301,7 @@ impl<'a> Expected<'a> {
             edge: 0,
             edges: None,
             position,
+            prev_segment: None,
             fan: None,
             active_accel: None,
             pending_move: None,
@@ -303,6 +365,7 @@ impl<'a> Expected<'a> {
                 self.ams_active_slot = needed;
                 self.fan = Some(0);
                 self.active_accel = None;
+                self.prev_segment = None;
                 self.position = None;
                 if self.layer > 0 {
                     self.later_nozzle_done = true;
@@ -382,33 +445,89 @@ impl<'a> Expected<'a> {
             ) => super::distance(last, target) >= *minimum_travel_mm,
             _ => false,
         };
+        let envelope = &self.intent.printer.build_envelope;
+        let current_layer = &self.plan.layers[self.layer];
         if retract {
+            let RetractionPolicy::Enabled {
+                z_hop_mm,
+                wipe_distance_mm,
+                z_hop_style,
+                ..
+            } = self.recipe.process.retraction
+            else {
+                unreachable!()
+            };
+            let last = self.position.unwrap();
+            let wipe_pt = expected_wipe_target(self.prev_segment, last, wipe_distance_mm, envelope);
+            let travel_start = wipe_pt.unwrap_or(last);
+            let corridor = if self.recipe.process.avoid_crossing_walls {
+                expected_avoid_crossing_waypoint(current_layer, travel_start, target, envelope)
+            } else {
+                None
+            };
+            let moves: [Option<[f64; 3]>; 4] = if z_hop_mm > 0.0 {
+                let z = travel_start[2].max(target[2]) + z_hop_mm;
+                let lift = if z_hop_style == ZHopStyle::Sloped {
+                    let aim = corridor.unwrap_or([target[0], target[1]]);
+                    let d_xy = (aim[0] - travel_start[0]).hypot(aim[1] - travel_start[1]);
+                    if d_xy > 0.5 {
+                        let ramp = (2.0 * z_hop_mm).min(0.25 * d_xy);
+                        [
+                            travel_start[0] + (aim[0] - travel_start[0]) * (ramp / d_xy),
+                            travel_start[1] + (aim[1] - travel_start[1]) * (ramp / d_xy),
+                            z,
+                        ]
+                    } else {
+                        [travel_start[0], travel_start[1], z]
+                    }
+                } else {
+                    [travel_start[0], travel_start[1], z]
+                };
+                [
+                    Some(lift),
+                    corridor.map(|wp| [wp[0], wp[1], z]),
+                    Some([target[0], target[1], z]),
+                    Some(target),
+                ]
+            } else {
+                [
+                    corridor.map(|wp| [wp[0], wp[1], target[2]]),
+                    Some(target),
+                    None,
+                    None,
+                ]
+            };
+            let expected_moves = moves.iter().filter(|m| m.is_some()).count() as u8;
             self.prefix[n] = Some(Action::Recovery {
                 retract: true,
                 layer,
                 speed_role,
+                wipe_target: wipe_pt,
+                expected_moves,
             });
             n += 1;
-            let RetractionPolicy::Enabled { z_hop_mm, .. } = self.recipe.process.retraction else {
-                unreachable!()
-            };
-            if z_hop_mm > 0.0 {
-                let last = self.position.unwrap();
-                let z = last[2].max(target[2]) + z_hop_mm;
-                self.prefix[n] = travel([last[0], last[1], z]);
-                n += 1;
-                self.prefix[n] = travel([target[0], target[1], z]);
+            for p in moves.into_iter().flatten() {
+                self.prefix[n] = travel(p);
                 n += 1;
             }
-        }
-        self.prefix[n] = travel(target);
-        n += 1;
-        if retract {
             self.prefix[n] = Some(Action::Recovery {
                 retract: false,
                 layer,
                 speed_role,
+                wipe_target: None,
+                expected_moves,
             });
+            n += 1;
+        } else {
+            if self.recipe.process.avoid_crossing_walls
+                && let Some(last) = self.position
+                && let Some(wp) =
+                    expected_avoid_crossing_waypoint(current_layer, last, target, envelope)
+            {
+                self.prefix[n] = travel([wp[0], wp[1], target[2]]);
+                n += 1;
+            }
+            self.prefix[n] = travel(target);
             n += 1;
         }
         if let Some(accels) = &self.recipe.role_accelerations {
@@ -442,6 +561,7 @@ impl Iterator for Expected<'_> {
                     && !super::ams::layer_has_switch(layer, ams, self.ams_active_slot)
                 {
                     self.position = None;
+                    self.prev_segment = None;
                     self.active_accel = None;
                     return Some(Ok(Action::AmsTowerFrame {
                         layer: layer.index,
@@ -516,6 +636,7 @@ impl Iterator for Expected<'_> {
                 };
                 self.edge += 1;
                 self.position = Some(target);
+                self.prev_segment = Some((source, target));
                 let edge_idx = self.edge - 2;
                 let connector = path.is_connector_edge(edge_idx);
                 let overhang_band = if self.routing.is_some() {
@@ -575,4 +696,121 @@ impl Iterator for Expected<'_> {
             self.loaded = false;
         }
     }
+}
+
+fn expected_wipe_target(
+    prev_segment: Option<([f64; 3], [f64; 3])>,
+    from: [f64; 3],
+    wipe_distance_mm: f64,
+    envelope: &spiling_contracts::geometry::AabbMm,
+) -> Option<[f64; 3]> {
+    if wipe_distance_mm <= 0.0 {
+        return None;
+    }
+    let (p0, p1) = prev_segment?;
+    if p1 != from || (p0[2] - p1[2]).abs() > 1e-9 {
+        return None;
+    }
+    let seg_len = (p0[0] - p1[0]).hypot(p0[1] - p1[1]);
+    if seg_len < 0.2 {
+        return None;
+    }
+    let d = wipe_distance_mm.min(0.5 * seg_len);
+    let t = d / seg_len;
+    let wp = [
+        p1[0] + (p0[0] - p1[0]) * t,
+        p1[1] + (p0[1] - p1[1]) * t,
+        p1[2],
+    ];
+    (0..3)
+        .all(|a| wp[a] >= envelope.min[a] && wp[a] <= envelope.max[a])
+        .then_some(wp)
+}
+
+fn expected_seg_crosses(a: [f64; 2], b: [f64; 2], p: [f64; 2], q: [f64; 2]) -> bool {
+    let orient = |u: [f64; 2], v: [f64; 2], w: [f64; 2]| {
+        (v[0] - u[0]) * (w[1] - u[1]) - (v[1] - u[1]) * (w[0] - u[0])
+    };
+    let d1 = orient(p, q, a);
+    let d2 = orient(p, q, b);
+    let d3 = orient(a, b, p);
+    let d4 = orient(a, b, q);
+    if !(((d1 > 1e-9 && d2 < -1e-9) || (d1 < -1e-9 && d2 > 1e-9))
+        && ((d3 > 1e-9 && d4 < -1e-9) || (d3 < -1e-9 && d4 > 1e-9)))
+    {
+        return false;
+    }
+    let denom = d1 - d2;
+    if denom.abs() < 1e-12 {
+        return false;
+    }
+    let t = d1 / denom;
+    let ix = a[0] + t * (b[0] - a[0]);
+    let iy = a[1] + t * (b[1] - a[1]);
+    (ix - a[0]).hypot(iy - a[1]) > 1e-3 && (ix - b[0]).hypot(iy - b[1]) > 1e-3
+}
+
+fn expected_avoid_crossing_waypoint(
+    layer: &PrintLayer,
+    from: [f64; 3],
+    target: [f64; 3],
+    envelope: &spiling_contracts::geometry::AabbMm,
+) -> Option<[f64; 2]> {
+    if (from[2] - target[2]).abs() > 1e-6 {
+        return None;
+    }
+    let a = [from[0], from[1]];
+    let b = [target[0], target[1]];
+    let direct = (b[0] - a[0]).hypot(b[1] - a[1]);
+    if direct < 2.0 {
+        return None;
+    }
+    let crosses_exposed = |u: [f64; 2], v: [f64; 2]| {
+        layer.paths.iter().any(|p| {
+            p.owner == Some(DepositionOwner::Wall)
+                && p.exposed
+                && p.points_mm
+                    .windows(2)
+                    .any(|e| expected_seg_crosses(u, v, [e[0][0], e[0][1]], [e[1][0], e[1][1]]))
+        })
+    };
+    if !crosses_exposed(a, b) {
+        return None;
+    }
+    let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+    let mut best: Option<([f64; 2], f64)> = None;
+    for path in &layer.paths {
+        if path.owner != Some(DepositionOwner::Wall) || !path.exposed || path.points_mm.len() < 4 {
+            continue;
+        }
+        let n = path.points_mm.len() - 1;
+        let (mut cx, mut cy) = (0.0, 0.0);
+        for p in &path.points_mm[..n] {
+            cx += p[0];
+            cy += p[1];
+        }
+        let c = [cx / n as f64, cy / n as f64];
+        for cand in [
+            c,
+            [0.5 * (mid[0] + c[0]), 0.5 * (mid[1] + c[1])],
+            [0.25 * mid[0] + 0.75 * c[0], 0.25 * mid[1] + 0.75 * c[1]],
+        ] {
+            if cand[0] < envelope.min[0]
+                || cand[0] > envelope.max[0]
+                || cand[1] < envelope.min[1]
+                || cand[1] > envelope.max[1]
+            {
+                continue;
+            }
+            let len =
+                (cand[0] - a[0]).hypot(cand[1] - a[1]) + (b[0] - cand[0]).hypot(b[1] - cand[1]);
+            if len > 2.5 * direct || best.is_some_and(|(_, b_len)| len >= b_len) {
+                continue;
+            }
+            if !crosses_exposed(a, cand) && !crosses_exposed(cand, b) {
+                best = Some((cand, len));
+            }
+        }
+    }
+    best.map(|(wp, _)| wp)
 }

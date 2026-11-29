@@ -11,12 +11,19 @@ message DepositionLimits {
   double max_bead_height_mm = 4;
 }
 
+enum ZHopStyle {
+  Z_HOP_STYLE_UNSPECIFIED = 0;
+  Z_HOP_STYLE_VERTICAL = 1;
+  Z_HOP_STYLE_SLOPED = 2;
+}
 message RetractionDisabled {}
 message RetractionEnabled {
   double distance_mm = 1;
   double speed_mm_s = 2;
   double minimum_travel_mm = 3;
   double z_hop_mm = 4;
+  double wipe_distance_mm = 5;
+  ZHopStyle z_hop_style = 6;
 }
 message RetractionPolicy {
   oneof policy {
@@ -39,6 +46,7 @@ message ProcessPolicy {
   double fan_short_layer_time_s = 12;
   uint32 fan_short_layer_pwm = 13;
   uint32 fan_ramp_layers = 14;
+  bool avoid_crossing_walls = 15;
 }
 
 enum MaterialFillerKind {

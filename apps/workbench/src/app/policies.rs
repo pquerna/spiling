@@ -245,6 +245,8 @@ pub(super) fn process_fields(ui: &mut egui::Ui, p: &mut ProcessPolicy) {
                     speed_mm_s: 0.0,
                     minimum_travel_mm: 0.0,
                     z_hop_mm: 0.0,
+                    wipe_distance_mm: 0.0,
+                    z_hop_style: ZHopStyle::Vertical,
                 }
             } else {
                 RetractionPolicy::Disabled
@@ -255,6 +257,8 @@ pub(super) fn process_fields(ui: &mut egui::Ui, p: &mut ProcessPolicy) {
             speed_mm_s,
             minimum_travel_mm,
             z_hop_mm,
+            wipe_distance_mm,
+            z_hop_style,
         } = &mut p.retraction
         {
             for (label, value) in [
@@ -262,9 +266,15 @@ pub(super) fn process_fields(ui: &mut egui::Ui, p: &mut ProcessPolicy) {
                 ("Feeder speed (mm/s)", speed_mm_s),
                 ("Minimum travel (mm)", minimum_travel_mm),
                 ("Z hop (mm)", z_hop_mm),
+                ("Wipe while retracting (mm)", wipe_distance_mm),
             ] {
                 ui::number(ui, label, value, 0.01);
             }
+            ui.horizontal(|ui| {
+                ui.label("Z hop style");
+                ui.radio_value(z_hop_style, ZHopStyle::Vertical, "Vertical");
+                ui.radio_value(z_hop_style, ZHopStyle::Sloped, "Sloped");
+            });
         }
     });
 }

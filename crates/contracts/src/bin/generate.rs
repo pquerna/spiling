@@ -434,6 +434,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Declarations::visit::<SparseInfillPolicy>,
         Declarations::visit::<ProcessPolicy>,
         Declarations::visit::<RetractionPolicy>,
+        Declarations::visit::<ZHopStyle>,
         Declarations::visit::<SupportPolicy>,
         Declarations::visit::<PreflightSeverity>,
         Declarations::visit::<PreflightDisposition>,

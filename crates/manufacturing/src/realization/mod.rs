@@ -23,7 +23,8 @@ pub(crate) enum Event {
     /// Per-role or travel acceleration in integer mm/s² (`M204 S<val>`).
     Acceleration(u32),
     Travel([f64; 3], f64),
-    Extrusion(f64, f64), // stationary absolute E, speed
+    Extrusion(f64, f64),             // stationary absolute E, speed
+    WipeRetract([f64; 3], f64, f64), // wipe target XYZ, absolute E, speed
     Deposit([f64; 3], f64, f64),
     /// One planned arc run: target, commanded center, clockwise, absolute E
     /// and speed. Only for a printer that declares arc moves.
@@ -56,6 +57,128 @@ pub(crate) enum Event {
 }
 fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2])
+}
+
+/// Optional wipe-while-retracting target along the last deposited segment.
+fn wipe_target(
+    prev_segment: Option<([f64; 3], [f64; 3])>,
+    from: [f64; 3],
+    wipe_distance_mm: f64,
+    envelope: &spiling_contracts::geometry::AabbMm,
+) -> Option<[f64; 3]> {
+    if wipe_distance_mm <= 0.0 {
+        return None;
+    }
+    let (p0, p1) = prev_segment?;
+    if p1 != from || (p0[2] - p1[2]).abs() > 1e-9 {
+        return None;
+    }
+    let seg_len = (p0[0] - p1[0]).hypot(p0[1] - p1[1]);
+    if seg_len < 0.2 {
+        return None;
+    }
+    let d = wipe_distance_mm.min(0.5 * seg_len);
+    let t = d / seg_len;
+    let wp = [
+        p1[0] + (p0[0] - p1[0]) * t,
+        p1[1] + (p0[1] - p1[1]) * t,
+        p1[2],
+    ];
+    if (0..3).all(|a| wp[a] >= envelope.min[a] && wp[a] <= envelope.max[a]) {
+        Some(wp)
+    } else {
+        None
+    }
+}
+
+fn seg_strictly_crosses(a: [f64; 2], b: [f64; 2], p: [f64; 2], q: [f64; 2]) -> bool {
+    let orient = |u: [f64; 2], v: [f64; 2], w: [f64; 2]| {
+        (v[0] - u[0]) * (w[1] - u[1]) - (v[1] - u[1]) * (w[0] - u[0])
+    };
+    let d1 = orient(p, q, a);
+    let d2 = orient(p, q, b);
+    let d3 = orient(a, b, p);
+    let d4 = orient(a, b, q);
+    if !(((d1 > 1e-9 && d2 < -1e-9) || (d1 < -1e-9 && d2 > 1e-9))
+        && ((d3 > 1e-9 && d4 < -1e-9) || (d3 < -1e-9 && d4 > 1e-9)))
+    {
+        return false;
+    }
+    // Exclude endpoints within 1e-3 mm so departing/arriving at a wall doesn't count.
+    let denom = d1 - d2;
+    if denom.abs() < 1e-12 {
+        return false;
+    }
+    let t = d1 / denom;
+    let ix = a[0] + t * (b[0] - a[0]);
+    let iy = a[1] + t * (b[1] - a[1]);
+    (ix - a[0]).hypot(iy - a[1]) > 1e-3 && (ix - b[0]).hypot(iy - b[1]) > 1e-3
+}
+
+/// Optional interior travel waypoint avoiding exposed outer walls on the same layer.
+fn avoid_crossing_waypoint(
+    layer: &PrintLayer,
+    from: [f64; 3],
+    target: [f64; 3],
+    envelope: &spiling_contracts::geometry::AabbMm,
+) -> Option<[f64; 2]> {
+    if (from[2] - target[2]).abs() > 1e-6 {
+        return None;
+    }
+    let a = [from[0], from[1]];
+    let b = [target[0], target[1]];
+    let direct = (b[0] - a[0]).hypot(b[1] - a[1]);
+    if direct < 2.0 {
+        return None;
+    }
+    let crosses_exposed = |u: [f64; 2], v: [f64; 2]| {
+        layer.paths.iter().any(|p| {
+            p.owner == Some(DepositionOwner::Wall)
+                && p.exposed
+                && p.points_mm
+                    .windows(2)
+                    .any(|e| seg_strictly_crosses(u, v, [e[0][0], e[0][1]], [e[1][0], e[1][1]]))
+        })
+    };
+    if !crosses_exposed(a, b) {
+        return None;
+    }
+    let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+    let mut best: Option<([f64; 2], f64)> = None;
+    for path in &layer.paths {
+        if path.owner != Some(DepositionOwner::Wall) || !path.exposed || path.points_mm.len() < 4 {
+            continue;
+        }
+        let n = path.points_mm.len() - 1;
+        let (mut cx, mut cy) = (0.0, 0.0);
+        for p in &path.points_mm[..n] {
+            cx += p[0];
+            cy += p[1];
+        }
+        let c = [cx / n as f64, cy / n as f64];
+        for cand in [
+            c,
+            [0.5 * (mid[0] + c[0]), 0.5 * (mid[1] + c[1])],
+            [0.25 * mid[0] + 0.75 * c[0], 0.25 * mid[1] + 0.75 * c[1]],
+        ] {
+            if cand[0] < envelope.min[0]
+                || cand[0] > envelope.max[0]
+                || cand[1] < envelope.min[1]
+                || cand[1] > envelope.max[1]
+            {
+                continue;
+            }
+            let len =
+                (cand[0] - a[0]).hypot(cand[1] - a[1]) + (b[0] - cand[0]).hypot(b[1] - cand[1]);
+            if len > 2.5 * direct || best.is_some_and(|(_, b_len)| len >= b_len) {
+                continue;
+            }
+            if !crosses_exposed(a, cand) && !crosses_exposed(cand, b) {
+                best = Some((cand, len));
+            }
+        }
+    }
+    best.map(|(wp, _)| wp)
 }
 
 /// Transient Bambu display data from the normalized order. It is not part of
@@ -339,6 +462,7 @@ pub(crate) fn stream(
     let mut debt = [0.0f64; 2];
     let mut fan = None;
     let mut active_accel: Option<u32> = None;
+    let mut prev_segment: Option<([f64; 3], [f64; 3])> = None;
     let mut travels = 0u32;
     let mut process_events = 0u32;
     // Later-layer temperature targets are set before the first path above
@@ -366,6 +490,7 @@ pub(crate) fn stream(
             position = None;
             extrusion = 0.0;
             active_accel = None;
+            prev_segment = None;
         }
         // The declared speed rule's cooling decision for this layer.
         let cooling = speeds::layer_cooling(intent, layer, layer.index)?;
@@ -486,6 +611,7 @@ pub(crate) fn stream(
                         active_tool = needed;
                         fan = Some(0);
                         active_accel = None;
+                        prev_segment = None;
                         position = None;
                         extrusion = 0.0;
                         if layer.index > 0 {
@@ -562,6 +688,21 @@ pub(crate) fn stream(
                     // The route above owns the lifted entry; body retraction is
                     // explicitly disabled and feeder debt belongs to selections.
                 } else if !retract {
+                    if recipe.process.avoid_crossing_walls
+                        && let Some(from) = position
+                        && let Some(wp) = avoid_crossing_waypoint(
+                            layer,
+                            from,
+                            target,
+                            &intent.printer.build_envelope,
+                        )
+                    {
+                        count_event(&mut travels)?;
+                        emit(Event::Travel(
+                            [wp[0], wp[1], target[2]],
+                            recipe.travel_speed_mm_s,
+                        ))?;
+                    }
                     count_event(&mut travels)?;
                     emit(Event::Travel(target, recipe.travel_speed_mm_s))?;
                 } else {
@@ -569,6 +710,8 @@ pub(crate) fn stream(
                         distance_mm,
                         speed_mm_s,
                         z_hop_mm,
+                        wipe_distance_mm,
+                        z_hop_style,
                         ..
                     } = recipe.process.retraction
                     else {
@@ -576,9 +719,20 @@ pub(crate) fn stream(
                     };
                     count_event(&mut process_events)?;
                     count_event(&mut process_events)?;
-                    emit(Event::Extrusion(extrusion - distance_mm, speed_mm_s))?;
                     let from = position.unwrap();
-                    let base_z = from[2].max(target[2]);
+                    let travel_start = if let Some(wp) = wipe_target(
+                        prev_segment,
+                        from,
+                        wipe_distance_mm,
+                        &intent.printer.build_envelope,
+                    ) {
+                        emit(Event::WipeRetract(wp, extrusion - distance_mm, speed_mm_s))?;
+                        wp
+                    } else {
+                        emit(Event::Extrusion(extrusion - distance_mm, speed_mm_s))?;
+                        from
+                    };
+                    let base_z = travel_start[2].max(target[2]);
                     let hop_z = base_z + z_hop_mm;
                     if z_hop_mm > 0.0
                         && (!hop_z.is_finite()
@@ -590,14 +744,46 @@ pub(crate) fn stream(
                             "Z hop collapses at emitted precision",
                         ));
                     }
-                    let targets = if z_hop_mm > 0.0 {
+                    let corridor = if recipe.process.avoid_crossing_walls {
+                        avoid_crossing_waypoint(
+                            layer,
+                            travel_start,
+                            target,
+                            &intent.printer.build_envelope,
+                        )
+                    } else {
+                        None
+                    };
+                    let targets: [Option<[f64; 3]>; 4] = if z_hop_mm > 0.0 {
+                        let lift = if z_hop_style == ZHopStyle::Sloped {
+                            let aim = corridor.unwrap_or([target[0], target[1]]);
+                            let d_xy = (aim[0] - travel_start[0]).hypot(aim[1] - travel_start[1]);
+                            if d_xy > 0.5 {
+                                let ramp = (2.0 * z_hop_mm).min(0.25 * d_xy);
+                                [
+                                    travel_start[0] + (aim[0] - travel_start[0]) * (ramp / d_xy),
+                                    travel_start[1] + (aim[1] - travel_start[1]) * (ramp / d_xy),
+                                    hop_z,
+                                ]
+                            } else {
+                                [travel_start[0], travel_start[1], hop_z]
+                            }
+                        } else {
+                            [travel_start[0], travel_start[1], hop_z]
+                        };
                         [
-                            Some([from[0], from[1], hop_z]),
+                            Some(lift),
+                            corridor.map(|wp| [wp[0], wp[1], hop_z]),
                             Some([target[0], target[1], hop_z]),
                             Some(target),
                         ]
                     } else {
-                        [Some(target), None, None]
+                        [
+                            corridor.map(|wp| [wp[0], wp[1], target[2]]),
+                            Some(target),
+                            None,
+                            None,
+                        ]
                     };
                     for p in targets.into_iter().flatten() {
                         count_event(&mut travels)?;
@@ -730,6 +916,9 @@ pub(crate) fn stream(
                         edge_speed(edge.width_mm, band),
                     ))?;
                 }
+                let plen = path.points_mm.len();
+                prev_segment =
+                    (plen >= 2).then(|| (path.points_mm[plen - 2], path.points_mm[plen - 1]));
                 position = path.points_mm.last().copied();
             }
         }

@@ -24,6 +24,7 @@ pub fn seam_summary(policy: &SeamPolicy) -> String {
             }
         }
         SeamPolicy::Distributed => "Spread starts".into(),
+        SeamPolicy::AlignedCorner => "Hide in corners".into(),
     }
 }
 
@@ -33,9 +34,11 @@ pub fn seam_policy_fields(ui: &mut Ui, policy: &mut SeamPolicy) {
         SeamPolicy::Nearest => 0,
         SeamPolicy::PreferredBuildDirection { .. } => 1,
         SeamPolicy::Distributed => 2,
+        SeamPolicy::AlignedCorner => 3,
     };
     let original = choice;
     ui.horizontal_wrapped(|ui| {
+        ui.radio_value(&mut choice, 3, "Hide in corners");
         ui.radio_value(&mut choice, 0, "Nearest");
         ui.radio_value(&mut choice, 1, "Preferred direction");
         ui.radio_value(&mut choice, 2, "Spread starts");
@@ -44,6 +47,7 @@ pub fn seam_policy_fields(ui: &mut Ui, policy: &mut SeamPolicy) {
         *policy = match choice {
             1 => SeamPolicy::PreferredBuildDirection { xy: [1.0, 0.0] },
             2 => SeamPolicy::Distributed,
+            3 => SeamPolicy::AlignedCorner,
             _ => SeamPolicy::Nearest,
         };
     }
@@ -72,6 +76,9 @@ pub fn seam_policy_fields(ui: &mut Ui, policy: &mut SeamPolicy) {
         }
         SeamPolicy::Distributed => {
             "Spreads starts against up to eight recent closed wall starts on the same tool."
+        }
+        SeamPolicy::AlignedCorner => {
+            "Hides seams inside sharp reflex and convex corners, aligning smooth curves to the rear."
         }
     });
     help(

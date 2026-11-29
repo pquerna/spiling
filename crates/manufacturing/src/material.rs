@@ -318,7 +318,10 @@ pub fn create_default_intent_with_priority(
             flow_multiplier: selection.flow_multiplier(),
             process: selection.process(),
             supports: SupportPolicy::Disabled,
-            seam_policy: SeamPolicy::Nearest,
+            seam_policy: match priority {
+                PrintPriority::Fast => SeamPolicy::Nearest,
+                _ => SeamPolicy::AlignedCorner,
+            },
             rectilinear_axis: RectilinearAxisPolicy::AlternatingXY,
             top_skin_axis: RectilinearAxisPolicy::AlternatingXY,
             role_speeds: Some(speeds),

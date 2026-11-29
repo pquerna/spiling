@@ -711,6 +711,7 @@ mod tests {
                     fan_first_layers: 1,
                     fan_after_first_layers: 255,
                     fan_ramp_layers: 0,
+                    avoid_crossing_walls: false,
                     bridge_speed_factor: 0.5,
                     bridge_flow_factor: 1.0,
                     bridge_fan_pwm: 255,

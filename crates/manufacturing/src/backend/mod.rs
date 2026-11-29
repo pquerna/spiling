@@ -391,6 +391,40 @@ fn emit_body(
                     .map_err(limit)?;
                     emitted_extrusion = rounded;
                 }
+                Event::WipeRetract(target, e, speed) => {
+                    count_event(&mut process_events)?;
+                    let to = project_xyz6_point_mm(target)?;
+                    writable_position(to, intent)?;
+                    let rounded = (e * PROGRAM_E_SCALE).round() / PROGRAM_E_SCALE;
+                    let feed = (speed * 60.0 * PROGRAM_F_SCALE).round() / PROGRAM_F_SCALE;
+                    if !feed.is_finite()
+                        || feed <= 0.0
+                        || feed / 60.0 > intent.printer.max_travel_feed_mm_s
+                    {
+                        return Err(error(
+                            ManufacturingErrorCode::InvalidSpecification,
+                            "actual wipe-retract feed exceeds printer limit",
+                        ));
+                    }
+                    if position.is_none() || !rounded.is_finite() || rounded >= emitted_extrusion {
+                        return Err(error(
+                            ManufacturingErrorCode::InvalidSpecification,
+                            "wipe-retract collapses or lacks known position",
+                        ));
+                    }
+                    writeln!(
+                        program,
+                        "G1 X{} Y{} Z{} E{} F{}",
+                        Fixed::<3>(to[0]),
+                        Fixed::<3>(to[1]),
+                        Fixed::<3>(to[2]),
+                        e_word(e, rounded, emitted_extrusion, relative),
+                        Fixed::<1>(feed)
+                    )
+                    .map_err(limit)?;
+                    position = Some(to);
+                    emitted_extrusion = rounded;
+                }
                 Event::Arc(target, center, clockwise, e, speed) => {
                     // Arcs come only from a printer declaring arc moves and
                     // never from routed jobs (rejected by validation).

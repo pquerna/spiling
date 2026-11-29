@@ -348,7 +348,8 @@
       "minimum_print_speed_mm_s": 10,
       "fan_short_layer_time_s": 0,
       "fan_short_layer_pwm": 255,
-      "fan_ramp_layers": 0
+      "fan_ramp_layers": 0,
+      "avoid_crossing_walls": false
     },
     "supports": {
       "kind": "disabled"

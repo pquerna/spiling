@@ -477,3 +477,56 @@ fn preferred_build_direction_walls_are_searched_only_at_their_policy_seams() {
     let again = run(&tasks, &machine(1, Service::WhenUsed), ToolOrder::Fixed);
     assert_eq!(routed, again);
 }
+
+#[test]
+fn aligned_corner_hides_seam_in_reflex_notch_and_aligns_smooth_circles_to_rear() {
+    // L-shape in CCW order: index 3 at (5, 5) is the unique reflex (concave) corner.
+    let l_shape = [
+        [0.0, 0.0, 0.2],
+        [10.0, 0.0, 0.2],
+        [10.0, 5.0, 0.2],
+        [5.0, 5.0, 0.2],
+        [5.0, 10.0, 0.2],
+        [0.0, 10.0, 0.2],
+    ];
+    let circle: Vec<PointMm> = (0..32)
+        .map(|i| {
+            let a = f64::from(i) * std::f64::consts::TAU / 32.0;
+            [20.0 + 5.0 * a.cos(), 20.0 + 5.0 * a.sin(), 0.2]
+        })
+        .collect();
+    let tasks = [
+        Task {
+            ends: Ends::Loop { seams: &l_shape },
+            tool: 0,
+            barrier: 0,
+            layer: 0,
+            prerequisites: &[],
+            duration_s: 1.0,
+            seam_policy: Some(SeamPolicy::AlignedCorner),
+            physical_z_mm: [0.0, 0.2],
+        },
+        Task {
+            ends: Ends::Loop { seams: &circle },
+            tool: 0,
+            barrier: 0,
+            layer: 0,
+            prerequisites: &[],
+            duration_s: 1.0,
+            seam_policy: Some(SeamPolicy::AlignedCorner),
+            physical_z_mm: [0.0, 0.2],
+        },
+    ];
+    let routed = run(&tasks, &machine(1, Service::WhenUsed), ToolOrder::Fixed);
+    let l_visit = routed.visits.iter().find(|v| v.task == 0).unwrap();
+    assert_eq!(
+        l_visit.seam, 3,
+        "L-shape seam must hide in the reflex inner corner (5, 5), got {l_visit:?}"
+    );
+    let c_visit = routed.visits.iter().find(|v| v.task == 1).unwrap();
+    // Index 8 is pi/2 (+Y rear top of circle).
+    assert_eq!(
+        c_visit.seam, 8,
+        "smooth circle seam must align to rear +Y vertex 8, got {c_visit:?}"
+    );
+}

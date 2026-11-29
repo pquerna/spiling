@@ -1073,6 +1073,7 @@ fn verify_reader(
     let mut fan_state = None;
     let mut accel_state: Option<u32> = None;
     let mut recovery_moves = 0u8;
+    let mut expected_recovery_moves = 0u8;
     let mut first_wall_edge = None;
     let mut previous_wall_edge = None;
 
@@ -1440,17 +1441,37 @@ fn verify_reader(
                         retract,
                         layer,
                         speed_role: role,
+                        wipe_target,
+                        expected_moves,
                     } => {
                         let RetractionPolicy::Enabled {
                             distance_mm,
                             speed_mm_s,
-                            z_hop_mm,
                             ..
                         } = recipe.process.retraction
                         else {
                             return Err(failed("stationary extrusion without enabled retraction"));
                         };
-                        if decoded.command != Command::Recovery
+                        let command_ok = if let Some(wp) = wipe_target {
+                            if decoded.command != Command::Deposit {
+                                false
+                            } else {
+                                let pos = [
+                                    decoded.fields[0].unwrap(),
+                                    decoded.fields[1].unwrap(),
+                                    decoded.fields[2].unwrap(),
+                                ];
+                                (0..3).all(|axis| {
+                                    project_xyz6_coordinate_mm(wp[axis])
+                                        .is_ok_and(|p| pos[axis] == p)
+                                        && pos[axis] >= printer.build_envelope.min[axis]
+                                        && pos[axis] <= printer.build_envelope.max[axis]
+                                })
+                            }
+                        } else {
+                            decoded.command == Command::Recovery
+                        };
+                        if !command_ok
                             || state.position.is_none()
                             || retract == retracted_endpoint.is_some()
                         {
@@ -1466,8 +1487,7 @@ fn verify_reader(
                             }
                         };
                         let pwm = speeds::path_fan_pwm(&recipe.process, role, layer, fan_blend);
-                        if fan_state != Some(pwm)
-                            || (!retract && recovery_moves != if z_hop_mm > 0.0 { 3 } else { 1 })
+                        if fan_state != Some(pwm) || (!retract && recovery_moves != expected_moves)
                         {
                             return Err(failed(
                                 "recovery without required queued fan or complete travel/hop sequence",
@@ -1502,10 +1522,18 @@ fn verify_reader(
                             .max((delta - desired).abs());
                         if retract {
                             recovery_moves = 0;
+                            expected_recovery_moves = expected_moves;
                             retraction_count = count_event(retraction_count)?;
                             retracted_filament_mm -= delta;
                         }
                         retracted_endpoint = if retract { Some(state.extrusion) } else { None };
+                        if wipe_target.is_some() {
+                            state.position = Some([
+                                decoded.fields[0].unwrap(),
+                                decoded.fields[1].unwrap(),
+                                decoded.fields[2].unwrap(),
+                            ]);
+                        }
                         state.extrusion = next_e;
                         if let Some(sink) = replay.as_deref_mut() {
                             sink.push(
@@ -1660,20 +1688,28 @@ fn verify_reader(
                     let previous = state
                         .position
                         .ok_or_else(|| failed("hop without known actual position"))?;
-                    let RetractionPolicy::Enabled { z_hop_mm, .. } = recipe.process.retraction
+                    let RetractionPolicy::Enabled {
+                        z_hop_mm,
+                        z_hop_style,
+                        ..
+                    } = recipe.process.retraction
                     else {
                         unreachable!()
                     };
                     if z_hop_mm > 0.0 {
-                        let unsafe_hop = match recovery_moves {
-                            0 => {
-                                position[0..2] != previous[0..2]
-                                    || position[2] <= previous[2]
-                                    || position[2] <= plan.layers[layer_index as usize].z_mm
-                            }
-                            1 => position[2] != previous[2],
-                            2 => position[0..2] != previous[0..2] || position[2] >= previous[2],
-                            _ => true,
+                        let last_move = expected_recovery_moves.saturating_sub(1);
+                        let unsafe_hop = if recovery_moves == 0 {
+                            let xy_ok = z_hop_style == ZHopStyle::Sloped
+                                || position[0..2] == previous[0..2];
+                            !xy_ok
+                                || position[2] <= previous[2]
+                                || position[2] <= plan.layers[layer_index as usize].z_mm
+                        } else if recovery_moves < last_move {
+                            position[2] != previous[2]
+                        } else if recovery_moves == last_move {
+                            position[0..2] != previous[0..2] || position[2] >= previous[2]
+                        } else {
+                            true
                         };
                         if unsafe_hop {
                             return Err(failed(

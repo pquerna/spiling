@@ -35,6 +35,7 @@ fn machine(
                         distance_mm,
                         speed_mm_s,
                         z_hop_mm,
+                        ..
                     } => Some(routing::Retraction {
                         minimum_mm: minimum_travel_mm,
                         seconds: 2.0 * distance_mm / speed_mm_s,

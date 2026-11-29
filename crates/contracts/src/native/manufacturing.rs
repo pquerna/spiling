@@ -657,6 +657,14 @@ impl TryFrom<rpc::RetractionPolicy> for RetractionPolicy {
                 speed_mm_s: p.speed_mm_s,
                 minimum_travel_mm: p.minimum_travel_mm,
                 z_hop_mm: p.z_hop_mm,
+                wipe_distance_mm: p.wipe_distance_mm,
+                z_hop_style: match rpc::ZHopStyle::try_from(p.z_hop_style)
+                    .map_err(|_| "unknown Z-hop style")?
+                {
+                    rpc::ZHopStyle::Vertical => ZHopStyle::Vertical,
+                    rpc::ZHopStyle::Sloped => ZHopStyle::Sloped,
+                    rpc::ZHopStyle::Unspecified => return Err("unspecified Z-hop style".into()),
+                },
             },
         };
         policy.validate().map_err(|e| e.to_string())?;
@@ -676,11 +684,18 @@ impl TryFrom<RetractionPolicy> for rpc::RetractionPolicy {
                     speed_mm_s,
                     minimum_travel_mm,
                     z_hop_mm,
+                    wipe_distance_mm,
+                    z_hop_style,
                 } => Policy::Enabled(rpc::RetractionEnabled {
                     distance_mm,
                     speed_mm_s,
                     minimum_travel_mm,
                     z_hop_mm,
+                    wipe_distance_mm,
+                    z_hop_style: match z_hop_style {
+                        ZHopStyle::Vertical => rpc::ZHopStyle::Vertical,
+                        ZHopStyle::Sloped => rpc::ZHopStyle::Sloped,
+                    } as i32,
                 }),
             }),
         })
@@ -717,6 +732,7 @@ impl TryFrom<rpc::ProcessPolicy> for ProcessPolicy {
                     .try_into()
                     .map_err(|_| "fan PWM exceeds 255")?,
                 fan_ramp_layers: value.fan_ramp_layers,
+                avoid_crossing_walls: value.avoid_crossing_walls,
             },
             Self::validate,
         )
@@ -741,6 +757,7 @@ impl TryFrom<ProcessPolicy> for rpc::ProcessPolicy {
             fan_short_layer_time_s: value.fan_short_layer_time_s,
             fan_short_layer_pwm: value.fan_short_layer_pwm.into(),
             fan_ramp_layers: value.fan_ramp_layers,
+            avoid_crossing_walls: value.avoid_crossing_walls,
         })
     }
 }
@@ -1546,6 +1563,7 @@ impl TryFrom<rpc::SeamPolicy> for SeamPolicy {
                     xy: [direction.x, direction.y],
                 },
                 Policy::Distributed(_) => Self::Distributed,
+                Policy::AlignedCorner(_) => Self::AlignedCorner,
             },
             Self::validate,
         )
@@ -1560,6 +1578,7 @@ impl TryFrom<SeamPolicy> for rpc::SeamPolicy {
             policy: Some(match value {
                 SeamPolicy::Nearest => Policy::Nearest(rpc::NearestSeam {}),
                 SeamPolicy::Distributed => Policy::Distributed(rpc::DistributedSeam {}),
+                SeamPolicy::AlignedCorner => Policy::AlignedCorner(rpc::AlignedCornerSeam {}),
                 SeamPolicy::PreferredBuildDirection { xy } => {
                     Policy::PreferredBuildDirection(rpc::PreferredBuildDirectionSeam {
                         x: xy[0],
@@ -2480,7 +2499,7 @@ mod tests {
             None,
             Some(rpc::SeamPolicy { policy: None }),
             // Unknown oneof arm is discarded by Prost, never a nearest-policy default.
-            Some(rpc::SeamPolicy::decode([0x22, 0x00].as_slice()).unwrap()),
+            Some(rpc::SeamPolicy::decode([0x4A, 0x00].as_slice()).unwrap()),
         ] {
             let mut missing = wire.clone();
             missing.recipe.as_mut().unwrap().seam_policy = seam_policy;

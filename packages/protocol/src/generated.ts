@@ -1259,7 +1259,12 @@ fan_short_layer_time_s: number, fan_short_layer_pwm: number,
  * linearly from `fan_first_layers` to target PWM (preventing layer-1
  * thermal shock and warping). Zero steps directly on layer 1.
  */
-fan_ramp_layers: number, };
+fan_ramp_layers: number,
+/**
+ * Route same-layer travels through interior corridors when a direct move
+ * would cross an exposed outer wall (bounded detour).
+ */
+avoid_crossing_walls: boolean, };
 
 export type ProcessProvenance = { layer_id: ProcessLayerId, operation_id: ProcessOperationId, };
 
@@ -1367,7 +1372,16 @@ value: ResolvedProcessValue, };
 
 export type ResolvedProcessValue = { fraction: number, provenance: ProcessProvenance | null, };
 
-export type RetractionPolicy = { "kind": "disabled" } | { "kind": "enabled", distance_mm: number, speed_mm_s: number, minimum_travel_mm: number, z_hop_mm: number, };
+export type RetractionPolicy = { "kind": "disabled" } | { "kind": "enabled", distance_mm: number, speed_mm_s: number, minimum_travel_mm: number, z_hop_mm: number,
+/**
+ * Distance to wipe backward along the finished bead while retracting
+ * (0.0 disables wipe and emits a stationary retract).
+ */
+wipe_distance_mm: number,
+/**
+ * Vertical vs sloped Z-hop trajectory when `z_hop_mm > 0`.
+ */
+z_hop_style: ZHopStyle, };
 
 export type RigidPoseMm = { translation_mm: [number, number, number], rotation_xyzw: [number, number, number, number], };
 
@@ -1419,7 +1433,7 @@ export type SceneRevision = number;
 
 export type SceneSummary = { layout_id: PrintLayoutId, session_id: SessionId, revision: SceneRevision, definition_count: number, occurrence_count: number, bounds_mm: AabbMm | null, unique_mesh_bytes: number, };
 
-export type SeamPolicy = { "kind": "nearest" } | { "kind": "preferred_build_direction", xy: [number, number], } | { "kind": "distributed" };
+export type SeamPolicy = { "kind": "nearest" } | { "kind": "preferred_build_direction", xy: [number, number], } | { "kind": "distributed" } | { "kind": "aligned_corner" };
 
 export type SearchLimits = { max_visited: number, max_alternatives: number, };
 
@@ -1642,6 +1656,8 @@ export type WebRoofDomain = { region_index: number, extent: Array<DiaphragmPolyg
 frame_mm: [[number, number], [number, number]], };
 
 export type WidthProfile = { "kind": "constant", width_mm: number, } | { "kind": "per_edge", widths_mm: Array<number>, };
+
+export type ZHopStyle = "vertical" | "sloped";
 
 export const MAX_MATERIAL_DOMAINS = 24 as const;
 export const MAX_FUNCTIONAL_KEYS = 16 as const;

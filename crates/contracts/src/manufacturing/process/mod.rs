@@ -32,6 +32,19 @@ pub struct ProcessPolicy {
     /// linearly from `fan_first_layers` to target PWM (preventing layer-1
     /// thermal shock and warping). Zero steps directly on layer 1.
     pub fan_ramp_layers: u32,
+    /// Route same-layer travels through interior corridors when a direct move
+    /// would cross an exposed outer wall (bounded detour).
+    pub avoid_crossing_walls: bool,
+}
+/// Trajectory used when lifting the nozzle for a retraction Z-hop.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ZHopStyle {
+    /// Straight vertical lift before horizontal travel.
+    #[default]
+    Vertical,
+    /// 45° sloped lift along the travel vector to break stringing wisps.
+    Sloped,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -42,6 +55,11 @@ pub enum RetractionPolicy {
         speed_mm_s: f64,
         minimum_travel_mm: f64,
         z_hop_mm: f64,
+        /// Distance to wipe backward along the finished bead while retracting
+        /// (0.0 disables wipe and emits a stationary retract).
+        wipe_distance_mm: f64,
+        /// Vertical vs sloped Z-hop trajectory when `z_hop_mm > 0`.
+        z_hop_style: ZHopStyle,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq)]
@@ -116,11 +134,15 @@ impl RetractionPolicy {
             speed_mm_s,
             minimum_travel_mm,
             z_hop_mm,
+            wipe_distance_mm,
+            ..
         } = *self
         {
             positive(&[distance_mm, speed_mm_s, minimum_travel_mm])?;
             if !z_hop_mm.is_finite()
                 || z_hop_mm < 0.0
+                || !wipe_distance_mm.is_finite()
+                || !(0.0..=10.0).contains(&wipe_distance_mm)
                 || distance_mm < 0.00000001
                 || !(speed_mm_s * 60.0).is_finite()
                 || speed_mm_s * 60.0 < 0.000001

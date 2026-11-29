@@ -204,6 +204,7 @@ pub(super) fn fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
                 fan_first_layers: 0,
                 fan_after_first_layers: 0,
                 fan_ramp_layers: 0,
+                avoid_crossing_walls: false,
                 bridge_speed_factor: 0.5,
                 bridge_flow_factor: 1.0,
                 bridge_fan_pwm: 255,
@@ -1191,6 +1192,8 @@ fn hop_expansion_over_one_hundred_thousand_travels_keeps_exact_replay() {
         speed_mm_s: 10.0,
         minimum_travel_mm: 1.0,
         z_hop_mm: 1.0,
+        wipe_distance_mm: 0.0,
+        z_hop_style: ZHopStyle::Vertical,
     };
     plan.layers.truncate(1);
     plan.layers[0].paths = vec![
@@ -1241,6 +1244,8 @@ fn worst_case_hop_estimate_does_not_refuse_a_small_actual_stream() {
         // Actual entries are four millimetres, so no retraction is needed.
         minimum_travel_mm: 10.0,
         z_hop_mm: 1.0,
+        wipe_distance_mm: 0.0,
+        z_hop_style: ZHopStyle::Vertical,
     };
     plan.layers.truncate(1);
     plan.layers[0].paths = vec![
@@ -1816,6 +1821,7 @@ fn process_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
         fan_first_layers: 0,
         fan_after_first_layers: 120,
         fan_ramp_layers: 0,
+        avoid_crossing_walls: false,
         bridge_speed_factor: 0.4,
         bridge_flow_factor: 0.8,
         bridge_fan_pwm: 220,
@@ -1825,6 +1831,8 @@ fn process_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
             speed_mm_s: 15.0,
             minimum_travel_mm: 1.0,
             z_hop_mm: 0.25,
+            wipe_distance_mm: 0.0,
+            z_hop_style: ZHopStyle::Vertical,
         },
         minimum_layer_time_s: 0.0,
         minimum_print_speed_mm_s: 10.0,
@@ -2717,6 +2725,8 @@ fn threshold_and_zero_hop_recovery_preserve_absolute_extrusion_without_extra_xyz
             speed_mm_s: 15.0,
             minimum_travel_mm,
             z_hop_mm: 0.0,
+            wipe_distance_mm: 0.0,
+            z_hop_style: ZHopStyle::Vertical,
         };
         refresh_volumes(&intent, &mut plan);
         let emitted = emit_text(&plan, &intent, &cancel).unwrap();
@@ -2754,6 +2764,8 @@ fn complete_prime_to_first_body_can_retract_at_known_stationary_position() {
         speed_mm_s: 15.0,
         minimum_travel_mm: 1.0,
         z_hop_mm: 0.25,
+        wipe_distance_mm: 0.0,
+        z_hop_style: ZHopStyle::Vertical,
     };
     let cancel = AtomicBool::new(false);
     let program = emit_text(&plan, &intent, &cancel).unwrap();
@@ -5578,4 +5590,100 @@ fn overhang_walls_slow_down_boost_fan_verify_independently_and_force_inner_first
     assert!(verify(&bad_fan, &plan, &intent, &cancel).is_err());
     let bad_feed = program.replacen("F2100", "F6000", 1);
     assert!(verify(&bad_feed, &plan, &intent, &cancel).is_err());
+}
+
+#[test]
+fn wipe_while_retracting_sloped_zhop_and_avoid_crossing_walls_verify_independently() {
+    let (mut intent, mut plan) = fixture();
+    let cancel = AtomicBool::new(false);
+    intent.recipe.seam_policy = SeamPolicy::AlignedCorner;
+    intent.recipe.process.avoid_crossing_walls = true;
+    intent.recipe.process.retraction = RetractionPolicy::Enabled {
+        distance_mm: 0.8,
+        speed_mm_s: 20.0,
+        minimum_travel_mm: 1.0,
+        z_hop_mm: 0.4,
+        wipe_distance_mm: 1.5,
+        z_hop_style: ZHopStyle::Sloped,
+    };
+    // U-shaped outer wall enclosing [1..19]x[1..19] with a deep top notch [7..13]x[10..19].
+    let u_wall = DepositionPath {
+        material_domain: None,
+        kind: DepositionKind::Perimeter,
+        owner: Some(DepositionOwner::Wall),
+        width: WidthProfile::Constant { width_mm: 1.0 },
+        physical_z_mm: [0.0, 1.0],
+        points_mm: vec![
+            [1.0, 1.0, 1.0],
+            [19.0, 1.0, 1.0],
+            [19.0, 19.0, 1.0],
+            [13.0, 19.0, 1.0],
+            [13.0, 10.0, 1.0],
+            [7.0, 10.0, 1.0],
+            [7.0, 19.0, 1.0],
+            [1.0, 19.0, 1.0],
+            [1.0, 1.0, 1.0],
+        ],
+        arcs: Vec::new(),
+        exposed: true,
+        connectors: Vec::new(),
+        overhangs: Vec::new(),
+    };
+    // Two interior roads in the left and right arms of the U (along X for layer 0): direct travel crosses the notch!
+    let left_arm = DepositionPath {
+        material_domain: None,
+        kind: DepositionKind::SolidFill,
+        owner: None,
+        width: WidthProfile::Constant { width_mm: 1.0 },
+        physical_z_mm: [0.0, 1.0],
+        points_mm: vec![[2.0, 15.0, 1.0], [6.0, 15.0, 1.0]],
+        arcs: Vec::new(),
+        exposed: false,
+        connectors: Vec::new(),
+        overhangs: Vec::new(),
+    };
+    let right_arm = DepositionPath {
+        material_domain: None,
+        kind: DepositionKind::SolidFill,
+        owner: None,
+        width: WidthProfile::Constant { width_mm: 1.0 },
+        physical_z_mm: [0.0, 1.0],
+        points_mm: vec![[14.0, 15.0, 1.0], [18.0, 15.0, 1.0]],
+        arcs: Vec::new(),
+        exposed: false,
+        connectors: Vec::new(),
+        overhangs: Vec::new(),
+    };
+    plan.layers.truncate(1);
+    plan.layers[0].paths = vec![u_wall, left_arm, right_arm];
+    refresh_volumes(&intent, &mut plan);
+
+    crate::realization::canonicalize(&mut plan, &intent, &cancel).unwrap();
+    // AlignedCorner must pick one of the two reflex corners (7, 10) or (13, 10) on the U-wall!
+    let u_start = plan.layers[0]
+        .paths
+        .iter()
+        .find(|p| p.exposed)
+        .unwrap()
+        .points_mm[0];
+    assert!(
+        (u_start[1] - 10.0).abs() < 1e-6
+            && ((u_start[0] - 7.0).abs() < 1e-6 || (u_start[0] - 13.0).abs() < 1e-6),
+        "U-wall seam must hide in reflex notch corner, got {u_start:?}"
+    );
+
+    let program = emit_text(&plan, &intent, &cancel).unwrap();
+    let report = verify(&program, &plan, &intent, &cancel).unwrap();
+    assert!(report.retraction_count >= 1);
+    // Must contain a wipe-retract move (G1 X.. Y.. Z.. E.. F1200) and a sloped Z-hop (Z1.4).
+    let wipe_line = program
+        .lines()
+        .find(|l| l.starts_with("G1 X") && l.contains("F1200"))
+        .expect("wipe-while-retracting line");
+    assert!(program.contains("Z1.4"), "{program}");
+    // Tampering with wipe coordinates or Z-hop height must be rejected independently.
+    let bad_wipe = program.replacen(wipe_line, "G1 E-0.8 F1200", 1);
+    assert!(verify(&bad_wipe, &plan, &intent, &cancel).is_err());
+    let bad_hop = program.replacen("Z1.4", "Z1.0", 1);
+    assert!(verify(&bad_hop, &plan, &intent, &cancel).is_err());
 }

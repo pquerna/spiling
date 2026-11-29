@@ -493,6 +493,8 @@ fn mechanical_capture_preserves_loaded_tool_flow_and_process_envelopes() {
                     speed_mm_s: 10.0,
                     minimum_travel_mm: 1.0,
                     z_hop_mm: 0.2,
+                    wipe_distance_mm: 0.0,
+                    z_hop_style: ZHopStyle::Vertical,
                 }
             }
         }
@@ -1197,6 +1199,7 @@ fn intent() -> ManufacturingIntent {
                 fan_first_layers: 0,
                 fan_after_first_layers: 0,
                 fan_ramp_layers: 0,
+                avoid_crossing_walls: false,
                 bridge_speed_factor: 0.5,
                 bridge_flow_factor: 1.0,
                 bridge_fan_pwm: 255,
@@ -3027,6 +3030,8 @@ fn process_policy_rejects_numeric_flow_feed_and_serialization_excess() {
                     speed_mm_s: 10.0,
                     minimum_travel_mm: 1.0,
                     z_hop_mm: 0.0,
+                    wipe_distance_mm: 0.0,
+                    z_hop_style: ZHopStyle::Vertical,
                 }
             }
             _ => {
@@ -3035,6 +3040,8 @@ fn process_policy_rejects_numeric_flow_feed_and_serialization_excess() {
                     speed_mm_s: 151.0,
                     minimum_travel_mm: 1.0,
                     z_hop_mm: 0.0,
+                    wipe_distance_mm: 0.0,
+                    z_hop_style: ZHopStyle::Vertical,
                 }
             }
         }

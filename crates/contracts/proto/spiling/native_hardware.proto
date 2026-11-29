@@ -140,9 +140,11 @@ message SeamPolicy {
     NearestSeam nearest = 1;
     PreferredBuildDirectionSeam preferred_build_direction = 2;
     DistributedSeam distributed = 3;
+    AlignedCornerSeam aligned_corner = 4;
   }
 }
 message DistributedSeam {}
+message AlignedCornerSeam {}
 enum RectilinearAxisPolicy {
   RECTILINEAR_AXIS_POLICY_UNSPECIFIED = 0;
   RECTILINEAR_X = 1;

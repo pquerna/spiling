@@ -205,6 +205,7 @@ fn value(intent: &ManufacturingIntent, field: MaterialSettingField) -> Option<f6
                 speed_mm_s,
                 minimum_travel_mm,
                 z_hop_mm,
+                ..
             } = p.retraction
             else {
                 return None;

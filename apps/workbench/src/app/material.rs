@@ -413,8 +413,21 @@ impl Workbench {
                 ui.label(format!("Bridges: maximum {:.3} mm · speed ×{:.3} · flow ×{:.3} · fan {} PWM", p.max_bridge_span_mm, p.bridge_speed_factor, p.bridge_flow_factor, p.bridge_fan_pwm));
                 match p.retraction {
                     RetractionPolicy::Disabled => { ui.label("Retraction disabled"); }
-                    RetractionPolicy::Enabled { distance_mm, speed_mm_s, minimum_travel_mm, z_hop_mm } => {
-                        ui.label(format!("Retraction: {:.3} mm at {:.3} mm/s · minimum travel {:.3} mm · Z hop {:.3} mm", distance_mm, speed_mm_s, minimum_travel_mm, z_hop_mm));
+                    RetractionPolicy::Enabled {
+                        distance_mm,
+                        speed_mm_s,
+                        minimum_travel_mm,
+                        z_hop_mm,
+                        wipe_distance_mm,
+                        z_hop_style,
+                    } => {
+                        let style = match z_hop_style {
+                            ZHopStyle::Vertical => "vertical",
+                            ZHopStyle::Sloped => "sloped",
+                        };
+                        ui.label(format!(
+                            "Retraction: {distance_mm:.3} mm at {speed_mm_s:.3} mm/s · min travel {minimum_travel_mm:.3} mm · Z hop {z_hop_mm:.3} mm ({style}) · wipe {wipe_distance_mm:.2} mm"
+                        ));
                     }
                 }
                 ui.weak("These are applied engine values. Draft overrides take effect only after Apply succeeds.");

@@ -45,20 +45,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 6,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 17,
       "fan_short_layer_pwm": 255,
-      "fan_ramp_layers": 3
+      "fan_ramp_layers": 3,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 5,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -112,20 +117,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 6,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 17,
       "fan_short_layer_pwm": 255,
-      "fan_ramp_layers": 3
+      "fan_ramp_layers": 3,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 5,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -179,20 +189,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 6,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 17,
       "fan_short_layer_pwm": 255,
-      "fan_ramp_layers": 3
+      "fan_ramp_layers": 3,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 5,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -246,20 +261,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 6,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 17,
       "fan_short_layer_pwm": 255,
-      "fan_ramp_layers": 3
+      "fan_ramp_layers": 3,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 5,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -313,20 +333,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 6,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 17,
       "fan_short_layer_pwm": 255,
-      "fan_ramp_layers": 3
+      "fan_ramp_layers": 3,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 5,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -380,20 +405,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 10,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 20,
       "fan_short_layer_pwm": 128,
-      "fan_ramp_layers": 4
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 6,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -447,20 +477,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 10,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 20,
       "fan_short_layer_pwm": 128,
-      "fan_ramp_layers": 4
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 6,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -514,20 +549,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 10,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 20,
       "fan_short_layer_pwm": 128,
-      "fan_ramp_layers": 4
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 6,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -581,20 +621,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 10,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 20,
       "fan_short_layer_pwm": 128,
-      "fan_ramp_layers": 4
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 6,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -648,20 +693,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 10,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 20,
       "fan_short_layer_pwm": 128,
-      "fan_ramp_layers": 4
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 6,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -715,20 +765,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 20,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 30,
       "fan_short_layer_pwm": 38,
-      "fan_ramp_layers": 4
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 5,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -782,20 +837,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 20,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 30,
       "fan_short_layer_pwm": 38,
-      "fan_ramp_layers": 4
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 5,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -849,20 +909,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 20,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 30,
       "fan_short_layer_pwm": 38,
-      "fan_ramp_layers": 4
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 5,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -916,20 +981,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 20,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 30,
       "fan_short_layer_pwm": 38,
-      "fan_ramp_layers": 4
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 5,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -983,20 +1053,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 20,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 30,
       "fan_short_layer_pwm": 38,
-      "fan_ramp_layers": 4
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 5,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -1050,20 +1125,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 15,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 20,
       "fan_short_layer_pwm": 51,
-      "fan_ramp_layers": 4
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 5,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -1117,20 +1197,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 15,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 20,
       "fan_short_layer_pwm": 51,
-      "fan_ramp_layers": 4
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 5,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -1184,20 +1269,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 15,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 20,
       "fan_short_layer_pwm": 51,
-      "fan_ramp_layers": 4
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 5,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -1251,20 +1341,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 15,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 20,
       "fan_short_layer_pwm": 51,
-      "fan_ramp_layers": 4
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 5,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -1318,20 +1413,25 @@
         "distance_mm": 0.8,
         "speed_mm_s": 35,
         "minimum_travel_mm": 1.5,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "sloped"
       },
       "minimum_layer_time_s": 15,
       "minimum_print_speed_mm_s": 15,
       "fan_short_layer_time_s": 20,
       "fan_short_layer_pwm": 51,
-      "fan_ramp_layers": 4
+      "fan_ramp_layers": 4,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "enabled",
       "distance_mm": 5,
       "speed_mm_s": 40,
       "minimum_travel_mm": 2,
-      "z_hop_mm": 0
+      "z_hop_mm": 0,
+      "wipe_distance_mm": 1.5,
+      "z_hop_style": "vertical"
     },
     "source": {
       "kind": "imported_recommendation",
@@ -1385,13 +1485,16 @@
         "distance_mm": 2.5,
         "speed_mm_s": 20,
         "minimum_travel_mm": 2,
-        "z_hop_mm": 0
+        "z_hop_mm": 0,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "vertical"
       },
       "minimum_layer_time_s": 10,
       "minimum_print_speed_mm_s": 10,
       "fan_short_layer_time_s": 100,
       "fan_short_layer_pwm": 128,
-      "fan_ramp_layers": 2
+      "fan_ramp_layers": 2,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "disabled"
@@ -1448,13 +1551,16 @@
         "distance_mm": 2.5,
         "speed_mm_s": 20,
         "minimum_travel_mm": 2,
-        "z_hop_mm": 0
+        "z_hop_mm": 0,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "vertical"
       },
       "minimum_layer_time_s": 10,
       "minimum_print_speed_mm_s": 10,
       "fan_short_layer_time_s": 100,
       "fan_short_layer_pwm": 128,
-      "fan_ramp_layers": 2
+      "fan_ramp_layers": 2,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "disabled"
@@ -1511,13 +1617,16 @@
         "distance_mm": 2.5,
         "speed_mm_s": 20,
         "minimum_travel_mm": 2,
-        "z_hop_mm": 0
+        "z_hop_mm": 0,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "vertical"
       },
       "minimum_layer_time_s": 10,
       "minimum_print_speed_mm_s": 10,
       "fan_short_layer_time_s": 100,
       "fan_short_layer_pwm": 128,
-      "fan_ramp_layers": 2
+      "fan_ramp_layers": 2,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "disabled"
@@ -1574,13 +1683,16 @@
         "distance_mm": 2.5,
         "speed_mm_s": 20,
         "minimum_travel_mm": 2,
-        "z_hop_mm": 0
+        "z_hop_mm": 0,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "vertical"
       },
       "minimum_layer_time_s": 10,
       "minimum_print_speed_mm_s": 10,
       "fan_short_layer_time_s": 100,
       "fan_short_layer_pwm": 128,
-      "fan_ramp_layers": 2
+      "fan_ramp_layers": 2,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "disabled"
@@ -1637,13 +1749,16 @@
         "distance_mm": 2.5,
         "speed_mm_s": 20,
         "minimum_travel_mm": 2,
-        "z_hop_mm": 0
+        "z_hop_mm": 0,
+        "wipe_distance_mm": 1.5,
+        "z_hop_style": "vertical"
       },
       "minimum_layer_time_s": 10,
       "minimum_print_speed_mm_s": 10,
       "fan_short_layer_time_s": 100,
       "fan_short_layer_pwm": 128,
-      "fan_ramp_layers": 2
+      "fan_ramp_layers": 2,
+      "avoid_crossing_walls": true
     },
     "bowden_retraction": {
       "kind": "disabled"

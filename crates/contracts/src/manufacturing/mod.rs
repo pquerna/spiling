@@ -1333,8 +1333,14 @@ impl PrinterSpecification {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SeamPolicy {
     Nearest,
-    PreferredBuildDirection { xy: [f64; 2] },
+    PreferredBuildDirection {
+        xy: [f64; 2],
+    },
     Distributed,
+    /// Hide seams inside sharp reflex (concave) corners first, then sharp
+    /// convex corners, falling back to back-facing (+Y) alignment on smooth
+    /// curves with proximity ties for vertical continuity.
+    AlignedCorner,
 }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -1342,6 +1348,7 @@ enum RawSeamPolicy {
     Nearest {},
     PreferredBuildDirection { xy: [f64; 2] },
     Distributed {},
+    AlignedCorner {},
 }
 impl<'de> Deserialize<'de> for SeamPolicy {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -1349,6 +1356,7 @@ impl<'de> Deserialize<'de> for SeamPolicy {
             RawSeamPolicy::Nearest {} => Self::Nearest,
             RawSeamPolicy::PreferredBuildDirection { xy } => Self::PreferredBuildDirection { xy },
             RawSeamPolicy::Distributed {} => Self::Distributed,
+            RawSeamPolicy::AlignedCorner {} => Self::AlignedCorner,
         };
         value.validate().map_err(serde::de::Error::custom)?;
         Ok(value)

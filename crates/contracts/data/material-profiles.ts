@@ -46,7 +46,16 @@ const retract = (
   speed_mm_s: number,
   minimum_travel_mm: number,
   z_hop_mm: number,
-): RetractionPolicy => ({ kind: "enabled", distance_mm, speed_mm_s, minimum_travel_mm, z_hop_mm });
+  wipe_distance_mm = 1.5,
+): RetractionPolicy => ({
+  kind: "enabled",
+  distance_mm,
+  speed_mm_s,
+  minimum_travel_mm,
+  z_hop_mm,
+  wipe_distance_mm,
+  z_hop_style: z_hop_mm > 0 ? "sloped" : "vertical",
+});
 
 const families: Family[] = [
   {
@@ -176,6 +185,7 @@ const process = (f: Family): ProcessPolicy => ({
   fan_short_layer_time_s: f.fan.shortLayer,
   fan_short_layer_pwm: pwm(f.fan.max),
   fan_ramp_layers: f.fan.rampLayers,
+  avoid_crossing_walls: true,
 });
 
 const profiles: MaterialProcessProfile[] = families.flatMap((f) =>

@@ -232,13 +232,16 @@
         "distance_mm": 0.8,
         "speed_mm_s": 25,
         "minimum_travel_mm": 2,
-        "z_hop_mm": 0.2
+        "z_hop_mm": 0.2,
+        "wipe_distance_mm": 0.0,
+        "z_hop_style": "vertical"
       },
       "minimum_layer_time_s": 0,
       "minimum_print_speed_mm_s": 10,
       "fan_short_layer_time_s": 0,
       "fan_short_layer_pwm": 255,
-      "fan_ramp_layers": 0
+      "fan_ramp_layers": 0,
+      "avoid_crossing_walls": false
     },
     "supports": {
       "kind": "disabled"
