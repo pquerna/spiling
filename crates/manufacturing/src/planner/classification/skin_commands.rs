@@ -660,8 +660,17 @@ fn choose(
     if raw_low > required_span[0] || raw_high < required_span[1] {
         return Ok(None);
     }
-    let low = grid(raw_low)?.max(grid(bounds[1][0])?);
-    let high = grid(raw_high)?.min(grid(bounds[1][1])?);
+    let snap_nm = |v: f64| -> Result<f64, ManufacturingError> {
+        spiling_contracts::units::Nm::from_mm(v)
+            .map(spiling_contracts::units::Nm::to_mm)
+            .map_err(spiling_contracts::units::UnitsError::into_manufacturing_error)
+    };
+    let low = grid(raw_low)?
+        .max(grid(snap_nm(raw_low)?)?)
+        .max(grid(bounds[1][0])?);
+    let high = grid(raw_high)?
+        .min(grid(snap_nm(raw_high)?)?)
+        .min(grid(bounds[1][1])?);
     let minimum = (MIN_DEPOSITION_COMMAND_MM
         * spiling_contracts::manufacturing::program_coordinates::PROGRAM_XYZ_SCALE)
         .round() as i64;
@@ -802,28 +811,56 @@ fn choose(
         let Some(start) = selected else {
             continue;
         };
-        // Keep unextended original endpoints verbatim. Forcing them onto the
-        // command grid would either lose raw skin or add unowned material.
+        // Keep unextended original endpoints verbatim, while guaranteeing that
+        // PlanArena's 1 nm canonicalization preserves the exact XYZ6 grid
+        // projection (no 0.5 um rounding-tie flip).
         let mut raw_start = raw(start).clamp(raw_low, required_span[0]);
         let mut raw_end = raw(start + length).clamp(required_span[1], raw_high);
         if raw_end - raw_start > target {
             let shorter_end = (raw_start + target).max(required_span[1]).min(raw_end);
-            if grid(shorter_end)? == start + length {
+            if grid(shorter_end)? == start + length
+                && grid(snap_nm(shorter_end)?)? == start + length
+            {
                 raw_end = shorter_end;
             } else {
                 let later_start = (raw_end - target).min(required_span[0]).max(raw_start);
-                if grid(later_start)? == start {
+                if grid(later_start)? == start && grid(snap_nm(later_start)?)? == start {
                     raw_start = later_start;
                 } else {
-                    let enclosed_end = shorter_end.next_up();
-                    if enclosed_end <= raw_high && grid(enclosed_end)? == start + length {
+                    let enclosed_end = (snap_nm(shorter_end)? + 1e-6).max(shorter_end.next_up());
+                    if enclosed_end <= raw_high
+                        && grid(enclosed_end)? == start + length
+                        && grid(snap_nm(enclosed_end)?)? == start + length
+                    {
                         raw_end = enclosed_end;
                     }
                 }
             }
         }
+        if grid(snap_nm(raw_start)?)? != start {
+            let shifted = snap_nm(raw_start)? - 1e-6;
+            if shifted >= raw_low
+                && shifted <= required_span[0]
+                && grid(shifted)? == start
+                && grid(snap_nm(shifted)?)? == start
+            {
+                raw_start = shifted;
+            }
+        }
+        if grid(snap_nm(raw_end)?)? != start + length {
+            let shifted = snap_nm(raw_end)? + 1e-6;
+            if shifted <= raw_high
+                && shifted >= required_span[1]
+                && grid(shifted)? == start + length
+                && grid(snap_nm(shifted)?)? == start + length
+            {
+                raw_end = shifted;
+            }
+        }
         if grid(raw_start)? != start
             || grid(raw_end)? != start + length
+            || grid(snap_nm(raw_start)?)? != start
+            || grid(snap_nm(raw_end)?)? != start + length
             || raw_end - raw_start > target + slack(raw_start.abs().max(raw_end.abs()))
         {
             continue;

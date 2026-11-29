@@ -162,6 +162,7 @@ pub(crate) fn plan<'a>(
     // evaluate bit-identical coordinates.
     let pre_arena = PlanArena::from_layers(&plan.layers)?;
     pre_arena.sync_layers(&mut plan.layers)?;
+    drop_unprintable_rows(&mut plan.layers)?;
     if crate::realization::arc_firmware(input.intent).is_some() {
         // Walls follow the BREP's own circles.
         let sources: Vec<_> = input
