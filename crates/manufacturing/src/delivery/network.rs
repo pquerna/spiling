@@ -22,10 +22,164 @@ pub use spiling_contracts::manufacturing::{
     BambuLanTarget, LanDeliveryProtocol, MoonrakerTarget, OctoPrintTarget, PrusaLinkTarget,
     SubmissionOutcome, SubmissionReceipt, validate_lan_host, validate_lan_ip,
 };
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Chunk size used when streaming upload bodies over LAN sockets so cancellation
+/// and deadline checks run promptly without copying large payloads.
+const IO_CHUNK_BYTES: usize = 32 * 1024;
+/// Per-operation socket timeout slice used to poll `cancel` and overall deadlines
+/// while blocked on a stalled printer.
+const CANCEL_POLL_SLICE: Duration = Duration::from_millis(250);
+
+fn io_cancelled() -> std::io::Error {
+    std::io::Error::new(ErrorKind::Interrupted, "LAN printer delivery cancelled")
+}
+
+fn io_timed_out() -> std::io::Error {
+    std::io::Error::new(ErrorKind::TimedOut, "LAN printer delivery timed out")
+}
+
+fn check_cancel_or_deadline(cancel: &AtomicBool, deadline: Instant) -> std::io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io_cancelled());
+    }
+    if Instant::now() >= deadline {
+        return Err(io_timed_out());
+    }
+    Ok(())
+}
+
+fn configure_slice_timeouts(tcp: &TcpStream, remaining: Duration) {
+    let slice = remaining
+        .min(CANCEL_POLL_SLICE)
+        .max(Duration::from_millis(1));
+    let _ = tcp.set_read_timeout(Some(slice));
+    let _ = tcp.set_write_timeout(Some(slice));
+}
+
+fn connect_tcp_cancellable(
+    addr: SocketAddr,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> std::io::Result<TcpStream> {
+    check_cancel_or_deadline(cancel, deadline)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let tcp = TcpStream::connect_timeout(&addr, remaining.max(Duration::from_millis(1)))?;
+    configure_slice_timeouts(&tcp, remaining);
+    check_cancel_or_deadline(cancel, deadline)?;
+    Ok(tcp)
+}
+
+fn is_retryable_io(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+    )
+}
+
+fn write_all_cancellable<W: Write>(
+    stream: &mut W,
+    data: &[u8],
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> std::io::Result<()> {
+    for chunk in data.chunks(IO_CHUNK_BYTES) {
+        let mut written = 0usize;
+        while written < chunk.len() {
+            check_cancel_or_deadline(cancel, deadline)?;
+            match stream.write(&chunk[written..]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::WriteZero,
+                        "connection closed during LAN upload",
+                    ));
+                }
+                Ok(n) => written += n,
+                Err(err) if is_retryable_io(&err) => {
+                    check_cancel_or_deadline(cancel, deadline)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn flush_cancellable<W: Write>(
+    stream: &mut W,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> std::io::Result<()> {
+    loop {
+        check_cancel_or_deadline(cancel, deadline)?;
+        match stream.flush() {
+            Ok(()) => return Ok(()),
+            Err(err) if is_retryable_io(&err) => {
+                check_cancel_or_deadline(cancel, deadline)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn write_slices_cancellable<W: Write>(
+    stream: &mut W,
+    slices: &[&[u8]],
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> std::io::Result<()> {
+    for slice in slices {
+        write_all_cancellable(stream, slice, cancel, deadline)?;
+    }
+    flush_cancellable(stream, cancel, deadline)
+}
+
+fn read_line_cancellable<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> std::io::Result<usize> {
+    loop {
+        check_cancel_or_deadline(cancel, deadline)?;
+        match reader.read_line(out) {
+            Ok(n) => return Ok(n),
+            Err(err) if is_retryable_io(&err) => {
+                check_cancel_or_deadline(cancel, deadline)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn read_exact_cancellable<R: Read>(
+    reader: &mut R,
+    mut buf: &mut [u8],
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        check_cancel_or_deadline(cancel, deadline)?;
+        match reader.read(buf) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "connection closed while waiting for printer acknowledgement",
+                ));
+            }
+            Ok(n) => buf = &mut buf[n..],
+            Err(err) if is_retryable_io(&err) => {
+                check_cancel_or_deadline(cancel, deadline)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
 
 /// Prepared Bambu Lab LAN transfer plan (FTPS upload target + MQTT print command).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,15 +196,27 @@ pub struct BambuLanSubmission {
 }
 
 /// Prepared Klipper / Moonraker HTTP multipart upload request.
+///
+/// The G-code payload is streamed directly from the caller's slice between
+/// `multipart_prefix` and `multipart_suffix` so large uploads never duplicate
+/// the full program buffer in memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoonrakerSubmission {
     pub upload_url: String,
     pub content_type: String,
-    pub body: Vec<u8>,
+    pub multipart_prefix: Vec<u8>,
+    pub multipart_suffix: Vec<u8>,
     pub filename: String,
     pub payload_md5: String,
     pub payload_sha256: SourceHash,
     pub payload_bytes: usize,
+}
+
+impl MoonrakerSubmission {
+    /// Total HTTP `Content-Length` (`multipart_prefix + payload_bytes + multipart_suffix`).
+    pub fn content_length(&self) -> usize {
+        self.multipart_prefix.len() + self.payload_bytes + self.multipart_suffix.len()
+    }
 }
 
 /// Prepared PrusaLink HTTP(S) `PUT /api/v1/files/<storage>/<filename>` upload request.
@@ -65,15 +231,26 @@ pub struct PrusaLinkSubmission {
 }
 
 /// Prepared OctoPrint HTTP(S) `POST /api/files/local` multipart upload request.
+///
+/// Streams the caller's G-code slice between `multipart_prefix` and
+/// `multipart_suffix` without copying the payload into an intermediate buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OctoPrintSubmission {
     pub upload_url: String,
     pub content_type: String,
-    pub body: Vec<u8>,
+    pub multipart_prefix: Vec<u8>,
+    pub multipart_suffix: Vec<u8>,
     pub filename: String,
     pub payload_md5: String,
     pub payload_sha256: SourceHash,
     pub payload_bytes: usize,
+}
+
+impl OctoPrintSubmission {
+    /// Total HTTP `Content-Length` (`multipart_prefix + payload_bytes + multipart_suffix`).
+    pub fn content_length(&self) -> usize {
+        self.multipart_prefix.len() + self.payload_bytes + self.multipart_suffix.len()
+    }
 }
 
 fn percent_encode_path_segment(segment: &str) -> String {
@@ -252,30 +429,29 @@ pub fn prepare_moonraker_submission(
     let payload_md5 = md5_hex(gcode_bytes);
     let payload_sha256 = SourceHash::from_bytes(gcode_bytes);
     let boundary = format!("----SpilingBoundary{}", &payload_md5[..16]);
-    let mut body = Vec::with_capacity(gcode_bytes.len() + 512);
+    let mut multipart_prefix = Vec::with_capacity(512);
     let push = |buf: &mut Vec<u8>, text: &str| buf.extend_from_slice(text.as_bytes());
-    push(&mut body, &format!("--{boundary}\r\n"));
+    push(&mut multipart_prefix, &format!("--{boundary}\r\n"));
     push(
-        &mut body,
+        &mut multipart_prefix,
         "Content-Disposition: form-data; name=\"root\"\r\n\r\ngcodes\r\n",
     );
-    push(&mut body, &format!("--{boundary}\r\n"));
+    push(&mut multipart_prefix, &format!("--{boundary}\r\n"));
     push(
-        &mut body,
+        &mut multipart_prefix,
         &format!(
             "Content-Disposition: form-data; name=\"print\"\r\n\r\n{}\r\n",
             if target.start_print { "true" } else { "false" }
         ),
     );
-    push(&mut body, &format!("--{boundary}\r\n"));
+    push(&mut multipart_prefix, &format!("--{boundary}\r\n"));
     push(
-        &mut body,
+        &mut multipart_prefix,
         &format!(
             "Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: text/plain\r\n\r\n"
         ),
     );
-    body.extend_from_slice(gcode_bytes);
-    push(&mut body, &format!("\r\n--{boundary}--\r\n"));
+    let multipart_suffix = format!("\r\n--{boundary}--\r\n").into_bytes();
     let scheme = if target.use_tls { "https" } else { "http" };
     Ok(MoonrakerSubmission {
         upload_url: format!(
@@ -283,7 +459,8 @@ pub fn prepare_moonraker_submission(
             target.host, target.port
         ),
         content_type: format!("multipart/form-data; boundary={boundary}"),
-        body,
+        multipart_prefix,
+        multipart_suffix,
         filename,
         payload_md5,
         payload_sha256,
@@ -291,35 +468,59 @@ pub fn prepare_moonraker_submission(
     })
 }
 
-fn send_moonraker_http<S: Read + Write>(
-    mut stream: S,
-    headers: &str,
-    body: &[u8],
+struct HttpUploadContext<'a> {
+    service_name: &'a str,
+    headers: &'a str,
+    body_slices: &'a [&'a [u8]],
     start_print: bool,
+    cancel: &'a AtomicBool,
+    deadline: Instant,
+}
+
+fn send_http_upload<S: Read + Write>(
+    mut stream: S,
+    ctx: &HttpUploadContext<'_>,
     make_receipt: &impl Fn(SubmissionOutcome, bool, String) -> SubmissionReceipt,
 ) -> SubmissionReceipt {
-    if let Err(err) = stream.write_all(headers.as_bytes()) {
+    let service_name = ctx.service_name;
+    if ctx.cancel.load(Ordering::Relaxed) {
         return make_receipt(
             SubmissionOutcome::Refused,
             false,
-            format!("Moonraker header write failed: {err}"),
+            format!("{service_name} delivery cancelled before transmission"),
         );
     }
-    if let Err(err) = stream.write_all(body).and_then(|()| stream.flush()) {
+    if let Err(err) = write_all_cancellable(
+        &mut stream,
+        ctx.headers.as_bytes(),
+        ctx.cancel,
+        ctx.deadline,
+    ) {
+        return make_receipt(
+            SubmissionOutcome::Refused,
+            false,
+            format!("{service_name} header write failed: {err}"),
+        );
+    }
+    if let Err(err) =
+        write_slices_cancellable(&mut stream, ctx.body_slices, ctx.cancel, ctx.deadline)
+    {
         return make_receipt(
             SubmissionOutcome::Uncertain,
             false,
-            format!("Moonraker upload interrupted mid-transfer (outcome uncertain): {err}"),
+            format!("{service_name} upload interrupted mid-transfer (outcome uncertain): {err}"),
         );
     }
 
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    match reader.read_line(&mut status_line) {
+    match read_line_cancellable(&mut reader, &mut status_line, ctx.cancel, ctx.deadline) {
         Ok(0) => make_receipt(
             SubmissionOutcome::Uncertain,
             false,
-            "Moonraker closed connection before HTTP status after upload bytes were sent".into(),
+            format!(
+                "{service_name} closed connection before HTTP status after upload bytes were sent"
+            ),
         ),
         Ok(_) => {
             let trimmed = status_line.trim();
@@ -328,34 +529,42 @@ fn send_moonraker_http<S: Read + Write>(
                 .nth(1)
                 .and_then(|s| s.parse::<u16>().ok());
             match code {
-                Some(200..=299) => {
-                    make_receipt(SubmissionOutcome::Confirmed, start_print, trimmed.into())
-                }
+                Some(200..=299) => make_receipt(
+                    SubmissionOutcome::Confirmed,
+                    ctx.start_print,
+                    trimmed.into(),
+                ),
                 Some(_) => make_receipt(SubmissionOutcome::Refused, false, trimmed.into()),
                 None => make_receipt(
                     SubmissionOutcome::Uncertain,
                     false,
-                    format!("Unparseable Moonraker HTTP status: {trimmed}"),
+                    format!("Unparseable {service_name} HTTP status: {trimmed}"),
                 ),
             }
         }
         Err(err) => make_receipt(
             SubmissionOutcome::Uncertain,
             false,
-            format!("Timed out waiting for Moonraker acknowledgement after upload: {err}"),
+            format!(
+                "Timed out or cancelled waiting for {service_name} acknowledgement after upload: {err}"
+            ),
         ),
     }
 }
 
 /// Execute a prepared Klipper / Moonraker HTTP/1.1 (or HTTPS) multipart upload over the LAN.
+/// Streams `gcode_bytes` directly without copying the full body, polling `cancel`
+/// across 250 ms I/O slices so stalled uploads abort promptly.
 /// Distinguishes clean pre-write failures (`Refused`), HTTP status codes
-/// (`Confirmed` for 2xx, `Refused` for non-2xx), and post-write timeout/EOF
+/// (`Confirmed` for 2xx, `Refused` for non-2xx), and post-write timeout/EOF/cancel
 /// (`Uncertain`, never auto-replayed).
 pub fn execute_moonraker_submission(
     target: &MoonrakerTarget,
     sub: &MoonrakerSubmission,
+    gcode_bytes: &[u8],
     api_key: Option<&str>,
     timeout: Duration,
+    cancel: &AtomicBool,
 ) -> SubmissionReceipt {
     let make_receipt =
         |outcome: SubmissionOutcome, print_started: bool, status: String| SubmissionReceipt {
@@ -372,6 +581,24 @@ pub fn execute_moonraker_submission(
             transport_status: status,
         };
 
+    if cancel.load(Ordering::Relaxed) {
+        return make_receipt(
+            SubmissionOutcome::Refused,
+            false,
+            "Moonraker delivery cancelled before connecting".into(),
+        );
+    }
+    if gcode_bytes.len() != sub.payload_bytes {
+        return make_receipt(
+            SubmissionOutcome::Refused,
+            false,
+            format!(
+                "Moonraker payload length mismatch (prepared {} bytes, got {} bytes)",
+                sub.payload_bytes,
+                gcode_bytes.len()
+            ),
+        );
+    }
     let api_key = api_key.filter(|k| !k.is_empty());
     if let Some(key) = api_key
         && (key.trim().is_empty() || key.len() > 256 || key.chars().any(char::is_control))
@@ -388,7 +615,7 @@ pub fn execute_moonraker_submission(
         Err(err) => return make_receipt(SubmissionOutcome::Refused, false, err.message),
     };
 
-    let host_header = if target.host.contains(':') {
+    let host_header = if target.host.contains(':') && !target.host.starts_with('[') {
         format!("[{}]:{}", target.host, target.port)
     } else {
         format!("{}:{}", target.host, target.port)
@@ -400,12 +627,22 @@ pub fn execute_moonraker_submission(
          Content-Type: {}\r\n\
          Content-Length: {}\r\n",
         sub.content_type,
-        sub.body.len()
+        sub.content_length()
     );
     if let Some(key) = api_key {
         headers.push_str(&format!("X-Api-Key: {key}\r\n"));
     }
     headers.push_str("Connection: close\r\n\r\n");
+    let body_slices: [&[u8]; 3] = [&sub.multipart_prefix, gcode_bytes, &sub.multipart_suffix];
+    let deadline = Instant::now() + timeout;
+    let ctx = HttpUploadContext {
+        service_name: "Moonraker",
+        headers: &headers,
+        body_slices: &body_slices,
+        start_print: target.start_print,
+        cancel,
+        deadline,
+    };
 
     if target.use_tls {
         let tls_cfg = match lan_tls_config(None) {
@@ -416,7 +653,7 @@ pub fn execute_moonraker_submission(
             Ok(s) => s,
             Err(err) => return make_receipt(SubmissionOutcome::Refused, false, err),
         };
-        let stream = match open_tls_stream(addr, server_name, tls_cfg, timeout) {
+        let stream = match open_tls_stream(addr, server_name, tls_cfg, cancel, deadline) {
             Ok(s) => s,
             Err(err) => {
                 return make_receipt(
@@ -426,15 +663,9 @@ pub fn execute_moonraker_submission(
                 );
             }
         };
-        send_moonraker_http(
-            stream,
-            &headers,
-            &sub.body,
-            target.start_print,
-            &make_receipt,
-        )
+        send_http_upload(stream, &ctx, &make_receipt)
     } else {
-        let stream = match TcpStream::connect_timeout(&addr, timeout) {
+        let stream = match connect_tcp_cancellable(addr, cancel, deadline) {
             Ok(s) => s,
             Err(err) => {
                 return make_receipt(
@@ -444,15 +675,7 @@ pub fn execute_moonraker_submission(
                 );
             }
         };
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
-        send_moonraker_http(
-            stream,
-            &headers,
-            &sub.body,
-            target.start_print,
-            &make_receipt,
-        )
+        send_http_upload(stream, &ctx, &make_receipt)
     }
 }
 
@@ -494,15 +717,15 @@ pub fn prepare_prusalink_submission(
 }
 
 /// Execute a prepared PrusaLink HTTP/1.1 (or HTTPS) `PUT` upload over the LAN.
-/// Distinguishes clean pre-write failures (`Refused`), HTTP status codes
-/// (`Confirmed` for 2xx, `Refused` for non-2xx), and post-write timeout/EOF
-/// (`Uncertain`, never auto-replayed).
+/// Streams `gcode_bytes` in 32 KiB chunks while polling `cancel` across 250 ms
+/// socket slices.
 pub fn execute_prusalink_submission(
     target: &PrusaLinkTarget,
     sub: &PrusaLinkSubmission,
     gcode_bytes: &[u8],
     api_key: &str,
     timeout: Duration,
+    cancel: &AtomicBool,
 ) -> SubmissionReceipt {
     let make_receipt =
         |outcome: SubmissionOutcome, print_started: bool, status: String| SubmissionReceipt {
@@ -519,6 +742,24 @@ pub fn execute_prusalink_submission(
             transport_status: status,
         };
 
+    if cancel.load(Ordering::Relaxed) {
+        return make_receipt(
+            SubmissionOutcome::Refused,
+            false,
+            "PrusaLink delivery cancelled before connecting".into(),
+        );
+    }
+    if gcode_bytes.len() != sub.payload_bytes {
+        return make_receipt(
+            SubmissionOutcome::Refused,
+            false,
+            format!(
+                "PrusaLink payload length mismatch (prepared {} bytes, got {} bytes)",
+                sub.payload_bytes,
+                gcode_bytes.len()
+            ),
+        );
+    }
     if api_key.trim().is_empty() || api_key.len() > 256 || api_key.chars().any(char::is_control) {
         return make_receipt(
             SubmissionOutcome::Refused,
@@ -532,7 +773,7 @@ pub fn execute_prusalink_submission(
         Err(err) => return make_receipt(SubmissionOutcome::Refused, false, err.message),
     };
 
-    let host_header = if target.host.contains(':') {
+    let host_header = if target.host.contains(':') && !target.host.starts_with('[') {
         format!("[{}]:{}", target.host, target.port)
     } else {
         format!("{}:{}", target.host, target.port)
@@ -552,6 +793,16 @@ pub fn execute_prusalink_submission(
         gcode_bytes.len(),
         if target.start_print { "?1" } else { "?0" },
     );
+    let body_slices: [&[u8]; 1] = [gcode_bytes];
+    let deadline = Instant::now() + timeout;
+    let ctx = HttpUploadContext {
+        service_name: "PrusaLink",
+        headers: &headers,
+        body_slices: &body_slices,
+        start_print: target.start_print,
+        cancel,
+        deadline,
+    };
 
     if target.use_tls {
         let tls_cfg = match lan_tls_config(None) {
@@ -562,7 +813,7 @@ pub fn execute_prusalink_submission(
             Ok(s) => s,
             Err(err) => return make_receipt(SubmissionOutcome::Refused, false, err),
         };
-        let stream = match open_tls_stream(addr, server_name, tls_cfg, timeout) {
+        let stream = match open_tls_stream(addr, server_name, tls_cfg, cancel, deadline) {
             Ok(s) => s,
             Err(err) => {
                 return make_receipt(
@@ -572,15 +823,9 @@ pub fn execute_prusalink_submission(
                 );
             }
         };
-        send_moonraker_http(
-            stream,
-            &headers,
-            gcode_bytes,
-            target.start_print,
-            &make_receipt,
-        )
+        send_http_upload(stream, &ctx, &make_receipt)
     } else {
-        let stream = match TcpStream::connect_timeout(&addr, timeout) {
+        let stream = match connect_tcp_cancellable(addr, cancel, deadline) {
             Ok(s) => s,
             Err(err) => {
                 return make_receipt(
@@ -590,15 +835,7 @@ pub fn execute_prusalink_submission(
                 );
             }
         };
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
-        send_moonraker_http(
-            stream,
-            &headers,
-            gcode_bytes,
-            target.start_print,
-            &make_receipt,
-        )
+        send_http_upload(stream, &ctx, &make_receipt)
     }
 }
 
@@ -627,38 +864,38 @@ pub fn prepare_octoprint_submission(
     let payload_md5 = md5_hex(gcode_bytes);
     let payload_sha256 = SourceHash::from_bytes(gcode_bytes);
     let boundary = format!("----SpilingOcto{}", &payload_md5[..16]);
-    let mut body = Vec::with_capacity(gcode_bytes.len() + 512);
+    let mut multipart_prefix = Vec::with_capacity(512);
     let push = |buf: &mut Vec<u8>, text: &str| buf.extend_from_slice(text.as_bytes());
-    push(&mut body, &format!("--{boundary}\r\n"));
+    push(&mut multipart_prefix, &format!("--{boundary}\r\n"));
     push(
-        &mut body,
+        &mut multipart_prefix,
         &format!(
             "Content-Disposition: form-data; name=\"select\"\r\n\r\n{}\r\n",
             if target.start_print { "true" } else { "false" }
         ),
     );
-    push(&mut body, &format!("--{boundary}\r\n"));
+    push(&mut multipart_prefix, &format!("--{boundary}\r\n"));
     push(
-        &mut body,
+        &mut multipart_prefix,
         &format!(
             "Content-Disposition: form-data; name=\"print\"\r\n\r\n{}\r\n",
             if target.start_print { "true" } else { "false" }
         ),
     );
-    push(&mut body, &format!("--{boundary}\r\n"));
+    push(&mut multipart_prefix, &format!("--{boundary}\r\n"));
     push(
-        &mut body,
+        &mut multipart_prefix,
         &format!(
             "Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
         ),
     );
-    body.extend_from_slice(gcode_bytes);
-    push(&mut body, &format!("\r\n--{boundary}--\r\n"));
+    let multipart_suffix = format!("\r\n--{boundary}--\r\n").into_bytes();
     let scheme = if target.use_tls { "https" } else { "http" };
     Ok(OctoPrintSubmission {
         upload_url: format!("{scheme}://{}:{}/api/files/local", target.host, target.port),
         content_type: format!("multipart/form-data; boundary={boundary}"),
-        body,
+        multipart_prefix,
+        multipart_suffix,
         filename,
         payload_md5,
         payload_sha256,
@@ -667,12 +904,15 @@ pub fn prepare_octoprint_submission(
 }
 
 /// Execute a prepared OctoPrint HTTP/1.1 (or HTTPS) multipart `POST /api/files/local`
-/// upload over the LAN using `X-Api-Key`.
+/// upload over the LAN using `X-Api-Key`. Streams `gcode_bytes` directly without
+/// duplicating the payload buffer and polls `cancel` across 250 ms I/O slices.
 pub fn execute_octoprint_submission(
     target: &OctoPrintTarget,
     sub: &OctoPrintSubmission,
+    gcode_bytes: &[u8],
     api_key: &str,
     timeout: Duration,
+    cancel: &AtomicBool,
 ) -> SubmissionReceipt {
     let make_receipt =
         |outcome: SubmissionOutcome, print_started: bool, status: String| SubmissionReceipt {
@@ -689,6 +929,24 @@ pub fn execute_octoprint_submission(
             transport_status: status,
         };
 
+    if cancel.load(Ordering::Relaxed) {
+        return make_receipt(
+            SubmissionOutcome::Refused,
+            false,
+            "OctoPrint delivery cancelled before connecting".into(),
+        );
+    }
+    if gcode_bytes.len() != sub.payload_bytes {
+        return make_receipt(
+            SubmissionOutcome::Refused,
+            false,
+            format!(
+                "OctoPrint payload length mismatch (prepared {} bytes, got {} bytes)",
+                sub.payload_bytes,
+                gcode_bytes.len()
+            ),
+        );
+    }
     if api_key.trim().is_empty() || api_key.len() > 256 || api_key.chars().any(char::is_control) {
         return make_receipt(
             SubmissionOutcome::Refused,
@@ -716,8 +974,18 @@ pub fn execute_octoprint_submission(
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n",
         sub.content_type,
-        sub.body.len(),
+        sub.content_length(),
     );
+    let body_slices: [&[u8]; 3] = [&sub.multipart_prefix, gcode_bytes, &sub.multipart_suffix];
+    let deadline = Instant::now() + timeout;
+    let ctx = HttpUploadContext {
+        service_name: "OctoPrint",
+        headers: &headers,
+        body_slices: &body_slices,
+        start_print: target.start_print,
+        cancel,
+        deadline,
+    };
 
     if target.use_tls {
         let tls_cfg = match lan_tls_config(None) {
@@ -728,7 +996,7 @@ pub fn execute_octoprint_submission(
             Ok(s) => s,
             Err(err) => return make_receipt(SubmissionOutcome::Refused, false, err),
         };
-        let stream = match open_tls_stream(addr, server_name, tls_cfg, timeout) {
+        let stream = match open_tls_stream(addr, server_name, tls_cfg, cancel, deadline) {
             Ok(s) => s,
             Err(err) => {
                 return make_receipt(
@@ -738,15 +1006,9 @@ pub fn execute_octoprint_submission(
                 );
             }
         };
-        send_moonraker_http(
-            stream,
-            &headers,
-            &sub.body,
-            target.start_print,
-            &make_receipt,
-        )
+        send_http_upload(stream, &ctx, &make_receipt)
     } else {
-        let stream = match TcpStream::connect_timeout(&addr, timeout) {
+        let stream = match connect_tcp_cancellable(addr, cancel, deadline) {
             Ok(s) => s,
             Err(err) => {
                 return make_receipt(
@@ -756,15 +1018,7 @@ pub fn execute_octoprint_submission(
                 );
             }
         };
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
-        send_moonraker_http(
-            stream,
-            &headers,
-            &sub.body,
-            target.start_print,
-            &make_receipt,
-        )
+        send_http_upload(stream, &ctx, &make_receipt)
     }
 }
 
@@ -863,30 +1117,37 @@ fn open_tls_stream(
     addr: SocketAddr,
     server_name: ServerName<'static>,
     config: Arc<ClientConfig>,
-    timeout: Duration,
+    cancel: &AtomicBool,
+    deadline: Instant,
 ) -> Result<StreamOwned<ClientConnection, TcpStream>, String> {
-    let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
-    let _ = tcp.set_read_timeout(Some(timeout));
-    let _ = tcp.set_write_timeout(Some(timeout));
+    let tcp = connect_tcp_cancellable(addr, cancel, deadline).map_err(|e| e.to_string())?;
     let conn = ClientConnection::new(config, server_name).map_err(|e| e.to_string())?;
     let mut stream = StreamOwned::new(conn, tcp);
     while stream.conn.is_handshaking() {
-        stream
-            .conn
-            .complete_io(&mut stream.sock)
-            .map_err(|e| format!("TLS handshake failed: {e}"))?;
+        check_cancel_or_deadline(cancel, deadline).map_err(|e| e.to_string())?;
+        match stream.conn.complete_io(&mut stream.sock) {
+            Ok(_) => {}
+            Err(err) if is_retryable_io(&err) => {
+                check_cancel_or_deadline(cancel, deadline).map_err(|e| e.to_string())?;
+            }
+            Err(err) => return Err(format!("TLS handshake failed: {err}")),
+        }
     }
     Ok(stream)
 }
 
-fn read_ftp_reply(reader: &mut impl BufRead) -> Result<(u16, String), std::io::Error> {
+fn read_ftp_reply_cancellable(
+    reader: &mut impl BufRead,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<(u16, String), std::io::Error> {
     let mut line = String::new();
     loop {
         line.clear();
-        let n = reader.read_line(&mut line)?;
+        let n = read_line_cancellable(reader, &mut line, cancel, deadline)?;
         if n == 0 {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
+                ErrorKind::UnexpectedEof,
                 "FTPS control channel closed",
             ));
         }
@@ -970,13 +1231,15 @@ fn build_mqtt_publish_qos1(packet_id: u16, topic: &str, payload: &str) -> Vec<u8
 
 /// Execute a prepared Bambu Lab LAN transfer: implicit TLS FTPS upload of
 /// `.gcode.3mf` followed (when `target.start_print == true`) by MQTTS
-/// `print.project_file` command publication.
+/// `print.project_file` command publication. Streams `package_bytes` in 32 KiB
+/// chunks and polls `cancel` across 250 ms socket slices.
 pub fn execute_bambu_lan_submission(
     target: &BambuLanTarget,
     sub: &BambuLanSubmission,
     package_bytes: &[u8],
     access_code: &str,
     timeout: Duration,
+    cancel: &AtomicBool,
 ) -> SubmissionReceipt {
     let make_receipt =
         |outcome: SubmissionOutcome, print_started: bool, status: String| SubmissionReceipt {
@@ -993,6 +1256,24 @@ pub fn execute_bambu_lan_submission(
             transport_status: status,
         };
 
+    if cancel.load(Ordering::Relaxed) {
+        return make_receipt(
+            SubmissionOutcome::Refused,
+            false,
+            "Bambu LAN delivery cancelled before connecting".into(),
+        );
+    }
+    if package_bytes.len() != sub.payload_bytes {
+        return make_receipt(
+            SubmissionOutcome::Refused,
+            false,
+            format!(
+                "Bambu LAN package length mismatch (prepared {} bytes, got {} bytes)",
+                sub.payload_bytes,
+                package_bytes.len()
+            ),
+        );
+    }
     if access_code.trim().is_empty() {
         return make_receipt(
             SubmissionOutcome::Refused,
@@ -1012,9 +1293,11 @@ pub fn execute_bambu_lan_submission(
         Ok(s) => s,
         Err(err) => return make_receipt(SubmissionOutcome::Refused, false, err),
     };
+    let deadline = Instant::now() + timeout;
 
     // 1. Implicit FTPS control session + TLS passive data upload.
-    let ctrl_tls = match open_tls_stream(ftps_addr, sni.clone(), tls_cfg.clone(), timeout) {
+    let ctrl_tls = match open_tls_stream(ftps_addr, sni.clone(), tls_cfg.clone(), cancel, deadline)
+    {
         Ok(s) => s,
         Err(err) => {
             return make_receipt(
@@ -1025,7 +1308,7 @@ pub fn execute_bambu_lan_submission(
         }
     };
     let mut ctrl = BufReader::new(ctrl_tls);
-    match read_ftp_reply(&mut ctrl) {
+    match read_ftp_reply_cancellable(&mut ctrl, cancel, deadline) {
         Ok((220, _)) => {}
         Ok((code, msg)) => {
             return make_receipt(
@@ -1046,11 +1329,10 @@ pub fn execute_bambu_lan_submission(
     let send_cmd = |ctrl: &mut BufReader<StreamOwned<ClientConnection, TcpStream>>,
                     cmd: &str|
      -> Result<(u16, String), String> {
-        ctrl.get_mut()
-            .write_all(cmd.as_bytes())
-            .and_then(|()| ctrl.get_mut().flush())
+        write_all_cancellable(ctrl.get_mut(), cmd.as_bytes(), cancel, deadline)
+            .and_then(|()| flush_cancellable(ctrl.get_mut(), cancel, deadline))
             .map_err(|e| e.to_string())?;
-        read_ftp_reply(ctrl).map_err(|e| e.to_string())
+        read_ftp_reply_cancellable(ctrl, cancel, deadline).map_err(|e| e.to_string())
     };
 
     match send_cmd(&mut ctrl, &format!("USER {}\r\n", sub.ftps_username)) {
@@ -1146,19 +1428,19 @@ pub fn execute_bambu_lan_submission(
             );
         }
     }
-    let mut data_tls = match open_tls_stream(data_addr, sni.clone(), tls_cfg.clone(), timeout) {
-        Ok(s) => s,
-        Err(err) => {
-            return make_receipt(
-                SubmissionOutcome::Refused,
-                false,
-                format!("Bambu FTPS data connection failed: {err}"),
-            );
-        }
-    };
-    if let Err(err) = data_tls
-        .write_all(package_bytes)
-        .and_then(|()| data_tls.flush())
+    let mut data_tls =
+        match open_tls_stream(data_addr, sni.clone(), tls_cfg.clone(), cancel, deadline) {
+            Ok(s) => s,
+            Err(err) => {
+                return make_receipt(
+                    SubmissionOutcome::Refused,
+                    false,
+                    format!("Bambu FTPS data connection failed: {err}"),
+                );
+            }
+        };
+    if let Err(err) = write_all_cancellable(&mut data_tls, package_bytes, cancel, deadline)
+        .and_then(|()| flush_cancellable(&mut data_tls, cancel, deadline))
     {
         return make_receipt(
             SubmissionOutcome::Uncertain,
@@ -1167,10 +1449,10 @@ pub fn execute_bambu_lan_submission(
         );
     }
     data_tls.conn.send_close_notify();
-    let _ = data_tls.flush();
+    let _ = flush_cancellable(&mut data_tls, cancel, deadline);
     drop(data_tls);
 
-    match read_ftp_reply(&mut ctrl) {
+    match read_ftp_reply_cancellable(&mut ctrl, cancel, deadline) {
         Ok((226 | 250, _)) => {}
         Ok((code, msg)) => {
             return make_receipt(
@@ -1200,7 +1482,7 @@ pub fn execute_bambu_lan_submission(
 
     // 2. MQTTS print.project_file command on target.mqtt_port.
     let mqtt_addr = SocketAddr::new(ftps_addr.ip(), target.mqtt_port);
-    let mut mqtt = match open_tls_stream(mqtt_addr, sni, tls_cfg, timeout) {
+    let mut mqtt = match open_tls_stream(mqtt_addr, sni, tls_cfg, cancel, deadline) {
         Ok(s) => s,
         Err(err) => {
             return make_receipt(
@@ -1211,7 +1493,9 @@ pub fn execute_bambu_lan_submission(
         }
     };
     let connect_pkt = build_mqtt_connect("spiling-lan", sub.ftps_username, access_code);
-    if let Err(err) = mqtt.write_all(&connect_pkt).and_then(|()| mqtt.flush()) {
+    if let Err(err) = write_all_cancellable(&mut mqtt, &connect_pkt, cancel, deadline)
+        .and_then(|()| flush_cancellable(&mut mqtt, cancel, deadline))
+    {
         return make_receipt(
             SubmissionOutcome::Refused,
             false,
@@ -1219,7 +1503,7 @@ pub fn execute_bambu_lan_submission(
         );
     }
     let mut connack = [0u8; 4];
-    if let Err(err) = mqtt.read_exact(&mut connack) {
+    if let Err(err) = read_exact_cancellable(&mut mqtt, &mut connack, cancel, deadline) {
         return make_receipt(
             SubmissionOutcome::Refused,
             false,
@@ -1238,7 +1522,9 @@ pub fn execute_bambu_lan_submission(
     }
 
     let publish_pkt = build_mqtt_publish_qos1(1, &sub.mqtt_topic, &sub.mqtt_payload_json);
-    if let Err(err) = mqtt.write_all(&publish_pkt).and_then(|()| mqtt.flush()) {
+    if let Err(err) = write_all_cancellable(&mut mqtt, &publish_pkt, cancel, deadline)
+        .and_then(|()| flush_cancellable(&mut mqtt, cancel, deadline))
+    {
         return make_receipt(
             SubmissionOutcome::Uncertain,
             false,
@@ -1246,9 +1532,10 @@ pub fn execute_bambu_lan_submission(
         );
     }
     let mut puback = [0u8; 4];
-    match mqtt.read_exact(&mut puback) {
+    match read_exact_cancellable(&mut mqtt, &mut puback, cancel, deadline) {
         Ok(()) if puback == [0x40, 0x02, 0x00, 0x01] => {
-            let _ = mqtt.write_all(&[0xE0, 0x00]).and_then(|()| mqtt.flush());
+            let _ = write_all_cancellable(&mut mqtt, &[0xE0, 0x00], cancel, deadline)
+                .and_then(|()| flush_cancellable(&mut mqtt, cancel, deadline));
             make_receipt(
                 SubmissionOutcome::Confirmed,
                 true,
@@ -1263,7 +1550,9 @@ pub fn execute_bambu_lan_submission(
         Err(err) => make_receipt(
             SubmissionOutcome::Uncertain,
             false,
-            format!("Timed out waiting for MQTTS PUBACK after print command sent: {err}"),
+            format!(
+                "Timed out or cancelled waiting for MQTTS PUBACK after print command sent: {err}"
+            ),
         ),
     }
 }
@@ -1421,17 +1710,21 @@ mod tests {
             start_print: true,
             use_tls: false,
         };
+        let moon_payload = b"G28\nG1 X10 E1\n";
         let msub =
-            prepare_moonraker_submission(&moon, &report, "bracket.gcode", b"G28\nG1 X10 E1\n")
-                .unwrap();
+            prepare_moonraker_submission(&moon, &report, "bracket.gcode", moon_payload).unwrap();
         assert_eq!(
             msub.upload_url,
             "http://voron.local:7125/server/files/upload"
         );
-        let body_str = String::from_utf8(msub.body.clone()).unwrap();
-        assert!(body_str.contains("name=\"root\"\r\n\r\ngcodes"));
-        assert!(body_str.contains("name=\"print\"\r\n\r\ntrue"));
-        assert!(body_str.contains("filename=\"bracket.gcode\""));
+        let prefix_str = String::from_utf8(msub.multipart_prefix.clone()).unwrap();
+        assert!(prefix_str.contains("name=\"root\"\r\n\r\ngcodes"));
+        assert!(prefix_str.contains("name=\"print\"\r\n\r\ntrue"));
+        assert!(prefix_str.contains("filename=\"bracket.gcode\""));
+        assert_eq!(
+            msub.content_length(),
+            msub.multipart_prefix.len() + moon_payload.len() + msub.multipart_suffix.len()
+        );
 
         let mut receipt = SubmissionReceipt {
             protocol: LanDeliveryProtocol::BambuLanFtpsMqtt,
@@ -1484,6 +1777,7 @@ mod tests {
     fn moonraker_http_transport_handles_confirmed_refused_and_uncertain_outcomes() {
         let report = verified_report();
         let gcode = b"; verified\nG28\nG1 X10 Y10 E0.5\n";
+        let no_cancel = AtomicBool::new(false);
 
         // 1. Confirmed 201 Created.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1505,8 +1799,10 @@ mod tests {
         let receipt = execute_moonraker_submission(
             &target,
             &sub,
+            gcode,
             Some("secret-moonraker-key"),
             Duration::from_secs(5),
+            &no_cancel,
         );
         let received = server.join().unwrap();
         assert_eq!(receipt.outcome, SubmissionOutcome::Confirmed);
@@ -1520,8 +1816,10 @@ mod tests {
         let bad_key = execute_moonraker_submission(
             &target,
             &sub,
+            gcode,
             Some("bad\r\nX-Injected: 1"),
             Duration::from_secs(5),
+            &no_cancel,
         );
         assert_eq!(bad_key.outcome, SubmissionOutcome::Refused);
 
@@ -1551,8 +1849,10 @@ mod tests {
         let tls_receipt = execute_moonraker_submission(
             &tls_target,
             &tls_sub,
+            gcode,
             Some("tls-key-42"),
             Duration::from_secs(5),
+            &no_cancel,
         );
         let tls_received = tls_server.join().unwrap();
         assert_eq!(tls_receipt.outcome, SubmissionOutcome::Confirmed);
@@ -1564,8 +1864,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = sock.read(&mut buf);
+            let _ = read_http_request(&mut sock);
             sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
                 .unwrap();
         });
@@ -1576,7 +1875,14 @@ mod tests {
             use_tls: false,
         };
         let sub = prepare_moonraker_submission(&target, &report, "part.gcode", gcode).unwrap();
-        let receipt = execute_moonraker_submission(&target, &sub, None, Duration::from_secs(5));
+        let receipt = execute_moonraker_submission(
+            &target,
+            &sub,
+            gcode,
+            None,
+            Duration::from_secs(5),
+            &no_cancel,
+        );
         server.join().unwrap();
         assert_eq!(receipt.outcome, SubmissionOutcome::Refused);
         assert!(!receipt.print_started);
@@ -1586,8 +1892,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = sock.read(&mut buf);
+            let _ = read_http_request(&mut sock);
             drop(sock);
         });
         let target = MoonrakerTarget {
@@ -1597,7 +1902,14 @@ mod tests {
             use_tls: false,
         };
         let sub = prepare_moonraker_submission(&target, &report, "part.gcode", gcode).unwrap();
-        let receipt = execute_moonraker_submission(&target, &sub, None, Duration::from_secs(5));
+        let receipt = execute_moonraker_submission(
+            &target,
+            &sub,
+            gcode,
+            None,
+            Duration::from_secs(5),
+            &no_cancel,
+        );
         server.join().unwrap();
         assert_eq!(receipt.outcome, SubmissionOutcome::Uncertain);
         assert!(!receipt.replay_on_restart);
@@ -1607,6 +1919,7 @@ mod tests {
     fn prusalink_http_and_https_transport_handles_confirmed_refused_and_uncertain() {
         let report = verified_report();
         let gcode = b"; verified prusa\nG28\nG1 X10 Y10 E0.5\n";
+        let no_cancel = AtomicBool::new(false);
 
         // 1. Confirmed HTTP 201 Created with X-Api-Key + Print-After-Upload: ?1 + Overwrite: ?1.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1634,6 +1947,7 @@ mod tests {
             gcode,
             "prusa-secret-key",
             Duration::from_secs(5),
+            &no_cancel,
         );
         let received = server.join().unwrap();
         assert_eq!(receipt.protocol, LanDeliveryProtocol::PrusaLinkHttp);
@@ -1676,6 +1990,7 @@ mod tests {
             gcode,
             "tls-prusa-key",
             Duration::from_secs(5),
+            &no_cancel,
         );
         let tls_received = tls_server.join().unwrap();
         assert_eq!(tls_receipt.outcome, SubmissionOutcome::Confirmed);
@@ -1687,8 +2002,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = sock.read(&mut buf);
+            let _ = read_http_request(&mut sock);
             sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
                 .unwrap();
         });
@@ -1700,8 +2014,14 @@ mod tests {
             use_tls: false,
         };
         let sub = prepare_prusalink_submission(&target, &report, "part.gcode", gcode).unwrap();
-        let receipt =
-            execute_prusalink_submission(&target, &sub, gcode, "wrong-key", Duration::from_secs(5));
+        let receipt = execute_prusalink_submission(
+            &target,
+            &sub,
+            gcode,
+            "wrong-key",
+            Duration::from_secs(5),
+            &no_cancel,
+        );
         server.join().unwrap();
         assert_eq!(receipt.outcome, SubmissionOutcome::Refused);
     }
@@ -1806,6 +2126,7 @@ mod tests {
             timelapse: false,
             tls_cert_sha256: Some(fingerprint),
         };
+        let no_cancel = AtomicBool::new(false);
         let sub =
             prepare_bambu_lan_submission(&target, &intent, &report, "part.gcode.3mf", package)
                 .unwrap();
@@ -1815,6 +2136,7 @@ mod tests {
             package,
             "12345678",
             Duration::from_secs(5),
+            &no_cancel,
         );
         let uploaded = ftps_thread.join().unwrap();
         let published = mqtt_thread.join().unwrap();
@@ -1851,6 +2173,7 @@ mod tests {
             package,
             "12345678",
             Duration::from_secs(5),
+            &no_cancel,
         );
         let _ = bad_thread.join();
         assert_eq!(receipt.outcome, SubmissionOutcome::Refused);
@@ -1863,15 +2186,14 @@ mod tests {
 
         let report = verified_report();
         let gcode = b"; octoprint test\nG28\nG1 X10 Y10 E0.5\n";
+        let no_cancel = AtomicBool::new(false);
 
         // 1. Plain HTTP 201 Created with X-Api-Key and select/print multipart fields.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = sock.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let req = read_http_request(&mut sock);
             sock.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}")
                 .unwrap();
             req
@@ -1883,8 +2205,14 @@ mod tests {
             use_tls: false,
         };
         let sub = prepare_octoprint_submission(&target, &report, "bracket.gcode", gcode).unwrap();
-        let receipt =
-            execute_octoprint_submission(&target, &sub, "octo-secret-key", Duration::from_secs(5));
+        let receipt = execute_octoprint_submission(
+            &target,
+            &sub,
+            gcode,
+            "octo-secret-key",
+            Duration::from_secs(5),
+            &no_cancel,
+        );
         let received = server.join().unwrap();
         assert_eq!(receipt.protocol, LanDeliveryProtocol::OctoPrintHttp);
         assert_eq!(receipt.outcome, SubmissionOutcome::Confirmed);
@@ -1894,14 +2222,14 @@ mod tests {
         assert!(received.contains("X-Api-Key: octo-secret-key"));
         assert!(received.contains("name=\"print\"\r\n\r\ntrue"));
         assert!(received.contains("filename=\"bracket.gcode\""));
+        assert!(received.contains("G1 X10 Y10 E0.5"));
 
         // 2. HTTP 403 Forbidden is strictly Refused.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = sock.read(&mut buf);
+            let _ = read_http_request(&mut sock);
             sock.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                 .unwrap();
         });
@@ -1912,11 +2240,93 @@ mod tests {
             use_tls: false,
         };
         let sub = prepare_octoprint_submission(&target, &report, "part.gcode", gcode).unwrap();
-        let receipt =
-            execute_octoprint_submission(&target, &sub, "wrong-key", Duration::from_secs(5));
+        let receipt = execute_octoprint_submission(
+            &target,
+            &sub,
+            gcode,
+            "wrong-key",
+            Duration::from_secs(5),
+            &no_cancel,
+        );
         let _ = server.join();
         assert_eq!(receipt.outcome, SubmissionOutcome::Refused);
         assert!(!receipt.print_started);
+    }
+
+    #[test]
+    fn lan_upload_cancels_in_flight_promptly_on_stalled_printer() {
+        let report = verified_report();
+        let gcode = b"; stall test\nG28\nG1 X10 E1\n";
+
+        // 1. Pre-cancelled delivery refuses immediately without opening a socket.
+        let pre_cancel = AtomicBool::new(true);
+        let target = MoonrakerTarget {
+            host: "127.0.0.1".into(),
+            port: 1,
+            start_print: false,
+            use_tls: false,
+        };
+        let sub = prepare_moonraker_submission(&target, &report, "part.gcode", gcode).unwrap();
+        let pre = execute_moonraker_submission(
+            &target,
+            &sub,
+            gcode,
+            None,
+            Duration::from_secs(30),
+            &pre_cancel,
+        );
+        assert_eq!(pre.outcome, SubmissionOutcome::Refused);
+        assert!(pre.transport_status.contains("cancelled"));
+
+        // 2. In-flight stalled printer (reads upload, never replies) aborts within
+        //    ~250 ms poll slice rather than waiting out a 30 s timeout, and records
+        //    Uncertain because upload bytes were already sent.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut sock);
+            // Hold the socket open without answering until the test finishes.
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let stall_target = MoonrakerTarget {
+            host: "127.0.0.1".into(),
+            port,
+            start_print: true,
+            use_tls: false,
+        };
+        let stall_sub =
+            prepare_moonraker_submission(&stall_target, &report, "part.gcode", gcode).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = cancel.clone();
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            cancel_trigger.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let receipt = execute_moonraker_submission(
+            &stall_target,
+            &stall_sub,
+            gcode,
+            None,
+            Duration::from_secs(30),
+            &cancel,
+        );
+        let elapsed = started.elapsed();
+        let _ = done_tx.send(());
+        trigger.join().unwrap();
+        server.join().unwrap();
+        assert_eq!(receipt.outcome, SubmissionOutcome::Uncertain);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected prompt cancellation well under 30s timeout, took {elapsed:?}"
+        );
+        assert!(
+            receipt.transport_status.contains("cancelled"),
+            "unexpected status: {}",
+            receipt.transport_status
+        );
     }
 
     #[test]

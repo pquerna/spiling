@@ -10,7 +10,9 @@
 //! reading one then fails explicitly so the client repeats the request.
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use spiling_contracts::google::bytestream::{ReadResponse, WriteRequest, WriteResponse};
+use spiling_contracts::google::bytestream::{
+    QueryWriteStatusResponse, ReadResponse, WriteRequest, WriteResponse,
+};
 use spiling_contracts::native::transfer::{self, StagedMessage};
 use spiling_contracts::rpc::StagedBlob;
 use std::collections::BTreeMap;
@@ -105,6 +107,25 @@ impl Transfers {
         Ok(WriteResponse {
             committed_size: blob.size_bytes as i64,
         })
+    }
+
+    /// Report whether a staged upload has been committed and is awaiting consumption.
+    pub fn query_write_status(
+        &self,
+        resource_name: &str,
+    ) -> Result<QueryWriteStatusResponse, Status> {
+        let (_, blob) =
+            transfer::parse_upload_resource(resource_name).map_err(Status::invalid_argument)?;
+        if self.state.lock().uploads.contains_key(&key(&blob)) {
+            Ok(QueryWriteStatusResponse {
+                committed_size: blob.size_bytes as i64,
+                complete: true,
+            })
+        } else {
+            Err(Status::not_found(
+                "staged upload is not present or was already consumed",
+            ))
+        }
     }
 
     /// Consume an upload named by a request.
@@ -214,5 +235,47 @@ impl Transfers {
                 })
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tonic::Code;
+
+    #[test]
+    fn query_write_status_reports_committed_uploads_and_rejects_missing_or_invalid() {
+        let transfers = Transfers::default();
+        assert_eq!(
+            transfers
+                .query_write_status("not-a-valid-resource")
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+
+        let payload = b"staged payload bytes";
+        let blob = transfer::staged_blob(payload);
+        let resource = transfer::upload_resource_name(&uuid::Uuid::new_v4(), &blob).unwrap();
+        assert_eq!(
+            transfers.query_write_status(&resource).unwrap_err().code(),
+            Code::NotFound
+        );
+
+        transfers
+            .state
+            .lock()
+            .uploads
+            .insert(key(&blob), Arc::from(payload.as_slice()));
+        let status = transfers.query_write_status(&resource).unwrap();
+        assert_eq!(status.committed_size, payload.len() as i64);
+        assert!(status.complete);
+
+        let consumed = transfers.take_upload(&blob).unwrap();
+        assert_eq!(&*consumed, payload);
+        assert_eq!(
+            transfers.query_write_status(&resource).unwrap_err().code(),
+            Code::NotFound
+        );
     }
 }

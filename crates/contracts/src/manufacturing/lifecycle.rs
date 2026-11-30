@@ -352,6 +352,30 @@ impl LifecycleBlock {
     }
 }
 
+/// Parse and validate operator-authored custom G-code lines (printable ASCII,
+/// no control characters, bounded to [`MAX_CUSTOM_GCODE_LINES`]).
+pub fn parse_custom_gcode_lines(raw: &str) -> Result<Vec<String>, ManufacturingError> {
+    let lines: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(String::from)
+        .collect();
+    if lines.len() > MAX_CUSTOM_GCODE_LINES {
+        return Err(invalid(
+            "custom start/end G-code allows at most 64 non-empty lines",
+        ));
+    }
+    for line in &lines {
+        if !line.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            return Err(invalid(
+                "custom start/end G-code lines must be printable ASCII without control characters",
+            ));
+        }
+    }
+    Ok(lines)
+}
+
 fn required_option<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> Result<Option<T>, D::Error> {
@@ -495,7 +519,115 @@ struct State {
     motors_off: bool,
 }
 
+/// Canonical label of an operator-authored custom start G-code block
+/// inserted immediately before the prime line.
+pub const CUSTOM_START_GCODE_LABEL: &str = "Custom start G-code";
+
+/// Canonical label of an operator-authored custom end G-code block
+/// appended at the end of the shutdown sequence.
+pub const CUSTOM_END_GCODE_LABEL: &str = "Custom end G-code";
+
+/// Maximum number of non-blank lines allowed in a custom start or end G-code block.
+pub const MAX_CUSTOM_GCODE_LINES: usize = 64;
+
 impl FirmwareLifecycle {
+    /// Operator-authored custom start G-code lines, if any.
+    pub fn custom_start_lines(&self) -> &[String] {
+        self.start
+            .iter()
+            .find_map(|step| match step {
+                LifecycleStep::Block { block } if block.label == CUSTOM_START_GCODE_LABEL => {
+                    Some(block.lines.as_slice())
+                }
+                _ => None,
+            })
+            .unwrap_or(&[])
+    }
+
+    /// Operator-authored custom end G-code lines, if any.
+    pub fn custom_end_lines(&self) -> &[String] {
+        self.end
+            .iter()
+            .find_map(|step| match step {
+                LifecycleStep::Block { block } if block.label == CUSTOM_END_GCODE_LABEL => {
+                    Some(block.lines.as_slice())
+                }
+                _ => None,
+            })
+            .unwrap_or(&[])
+    }
+
+    /// Replace or clear the operator-authored custom start G-code block
+    /// (inserted immediately before `LifecycleStep::Prime`). Blank lines are
+    /// ignored; passing only whitespace clears the block. Leaves any existing
+    /// custom block untouched if validation fails.
+    pub fn set_custom_start_gcode(
+        &mut self,
+        raw: &str,
+        dialect: OutputDialect,
+    ) -> Result<(), ManufacturingError> {
+        let lines = parse_custom_gcode_lines(raw)?;
+        let validated = if lines.is_empty() {
+            None
+        } else {
+            let block = LifecycleBlock {
+                label: CUSTOM_START_GCODE_LABEL.into(),
+                lines,
+                effects: BlockEffects::NONE,
+            };
+            block.validate(dialect)?;
+            Some(block)
+        };
+        self.start.retain(|step| {
+            !matches!(
+                step,
+                LifecycleStep::Block { block } if block.label == CUSTOM_START_GCODE_LABEL
+            )
+        });
+        if let Some(block) = validated {
+            let insert_at = self
+                .start
+                .iter()
+                .position(|step| matches!(step, LifecycleStep::Prime))
+                .unwrap_or(self.start.len());
+            self.start.insert(insert_at, LifecycleStep::Block { block });
+        }
+        Ok(())
+    }
+
+    /// Replace or clear the operator-authored custom end G-code block
+    /// (appended at the end of `self.end`). Blank lines are ignored; passing
+    /// only whitespace clears the block. Leaves any existing custom block
+    /// untouched if validation fails.
+    pub fn set_custom_end_gcode(
+        &mut self,
+        raw: &str,
+        dialect: OutputDialect,
+    ) -> Result<(), ManufacturingError> {
+        let lines = parse_custom_gcode_lines(raw)?;
+        let validated = if lines.is_empty() {
+            None
+        } else {
+            let block = LifecycleBlock {
+                label: CUSTOM_END_GCODE_LABEL.into(),
+                lines,
+                effects: BlockEffects::NONE,
+            };
+            block.validate(dialect)?;
+            Some(block)
+        };
+        self.end.retain(|step| {
+            !matches!(
+                step,
+                LifecycleStep::Block { block } if block.label == CUSTOM_END_GCODE_LABEL
+            )
+        });
+        if let Some(block) = validated {
+            self.end.push(LifecycleStep::Block { block });
+        }
+        Ok(())
+    }
+
     /// The generic Marlin 2 table for a printer without a firmware mesh, as
     /// the software reference printers declare it.
     pub fn software_reference() -> Self {

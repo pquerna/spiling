@@ -223,6 +223,9 @@ enum Operation {
     ClearFaceRules(Option<OccurrenceId>),
     AddLayerPause(LayerPause),
     ClearLayerPauses,
+    SetCustomStartGcode(String),
+    SetCustomEndGcode(String),
+    ClearCustomGcode,
     SetFilamentCostPerKg(Option<f64>),
     AmsOccurrenceSlot(OccurrenceId, u8),
     SupportTuning {
@@ -306,6 +309,22 @@ fn intent(args: &mut impl Iterator<Item = OsString>) -> Result<ManufacturingInte
     }
     // The service owns specification validation; this is only bounded inert decoding.
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn load_custom_gcode_arg(spec: &str) -> Result<String, Error> {
+    let text = if let Some(path) = spec.strip_prefix('@') {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("could not read custom G-code file {path:?}: {e}"))?;
+        if bytes.len() > 32 * 1024 {
+            return Err("custom G-code file exceeds 32 KiB limit".into());
+        }
+        String::from_utf8(bytes)
+            .map_err(|_| format!("custom G-code file {path:?} must be valid UTF-8/ASCII"))?
+    } else {
+        spec.replace("\\n", "\n")
+    };
+    spiling_contracts::manufacturing::parse_custom_gcode_lines(&text)?;
+    Ok(text)
 }
 
 fn parse_layer_pause(spec: &str, kind: LayerPauseKind) -> Result<LayerPause, Error> {
@@ -1596,6 +1615,15 @@ pub fn parse(
                 )?));
             }
             Some("--clear-layer-pauses") => operations.push(Operation::ClearLayerPauses),
+            Some("--start-gcode") => {
+                let raw = text(&mut args, "--start-gcode TEXT|@FILE")?;
+                operations.push(Operation::SetCustomStartGcode(load_custom_gcode_arg(&raw)?));
+            }
+            Some("--end-gcode") => {
+                let raw = text(&mut args, "--end-gcode TEXT|@FILE")?;
+                operations.push(Operation::SetCustomEndGcode(load_custom_gcode_arg(&raw)?));
+            }
+            Some("--clear-custom-gcode") => operations.push(Operation::ClearCustomGcode),
             Some("--filament-cost-per-kg") => {
                 let raw = text(&mut args, "--filament-cost-per-kg USD|none")?;
                 let cost = if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") {
@@ -3853,6 +3881,152 @@ async fn execute(
                         return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
                     }
                     _ => return Err("unexpected clear-layer-pauses response".into()),
+                }
+            }
+            Operation::SetCustomStartGcode(raw) => {
+                label = "custom_start_gcode";
+                let (intent, base_revision) = match client
+                    .manufacturing(ManufacturingCommand::Get {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status {
+                        intent: Some(intent),
+                        info,
+                        ..
+                    } => (intent, info.revision),
+                    ManufacturingResponse::Status { intent: None, .. } => {
+                        return Err("--start-gcode requires --material or --intent first".into());
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected manufacturing status response".into()),
+                };
+                let mut intent = Arc::unwrap_or_clone(intent);
+                let dialect = intent.printer.capabilities.output_dialect;
+                let JobWorkflow::CompleteMarlin { job } = &mut intent.printer.workflow else {
+                    return Err("--start-gcode requires a single-extruder complete workflow".into());
+                };
+                job.lifecycle.set_custom_start_gcode(&raw, dialect)?;
+                intent.validate()?;
+                match client
+                    .manufacturing(ManufacturingCommand::SetIntent {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                        base_revision,
+                        intent: Arc::new(intent),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status { .. } => {
+                        history.push(serde_json::json!({ "step": "custom_start_gcode" }));
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected custom-start-gcode response".into()),
+                }
+            }
+            Operation::SetCustomEndGcode(raw) => {
+                label = "custom_end_gcode";
+                let (intent, base_revision) = match client
+                    .manufacturing(ManufacturingCommand::Get {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status {
+                        intent: Some(intent),
+                        info,
+                        ..
+                    } => (intent, info.revision),
+                    ManufacturingResponse::Status { intent: None, .. } => {
+                        return Err("--end-gcode requires --material or --intent first".into());
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected manufacturing status response".into()),
+                };
+                let mut intent = Arc::unwrap_or_clone(intent);
+                let dialect = intent.printer.capabilities.output_dialect;
+                let JobWorkflow::CompleteMarlin { job } = &mut intent.printer.workflow else {
+                    return Err("--end-gcode requires a single-extruder complete workflow".into());
+                };
+                job.lifecycle.set_custom_end_gcode(&raw, dialect)?;
+                intent.validate()?;
+                match client
+                    .manufacturing(ManufacturingCommand::SetIntent {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                        base_revision,
+                        intent: Arc::new(intent),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status { .. } => {
+                        history.push(serde_json::json!({ "step": "custom_end_gcode" }));
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected custom-end-gcode response".into()),
+                }
+            }
+            Operation::ClearCustomGcode => {
+                label = "clear_custom_gcode";
+                let (intent, base_revision) = match client
+                    .manufacturing(ManufacturingCommand::Get {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status {
+                        intent: Some(intent),
+                        info,
+                        ..
+                    } => (intent, info.revision),
+                    ManufacturingResponse::Status { intent: None, .. } => {
+                        return Err(
+                            "--clear-custom-gcode requires --material or --intent first".into()
+                        );
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected manufacturing status response".into()),
+                };
+                let mut intent = Arc::unwrap_or_clone(intent);
+                let dialect = intent.printer.capabilities.output_dialect;
+                let JobWorkflow::CompleteMarlin { job } = &mut intent.printer.workflow else {
+                    return Err(
+                        "--clear-custom-gcode requires a single-extruder complete workflow".into(),
+                    );
+                };
+                job.lifecycle.set_custom_start_gcode("", dialect)?;
+                job.lifecycle.set_custom_end_gcode("", dialect)?;
+                intent.validate()?;
+                match client
+                    .manufacturing(ManufacturingCommand::SetIntent {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                        base_revision,
+                        intent: Arc::new(intent),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status { .. } => {
+                        history.push(serde_json::json!({ "step": "clear_custom_gcode" }));
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected clear-custom-gcode response".into()),
                 }
             }
             Operation::SetFilamentCostPerKg(cost) => {
@@ -6117,6 +6291,36 @@ mod tests {
             Operation::SetFilamentCostPerKg(Some(v)) if (*v - 24.50).abs() < 1e-9
         )));
 
+        // Wave 7 CLI parity: custom start/end G-code authoring and clearing.
+        let wave7 = parse_args(&[
+            "open",
+            "part.spil",
+            "--start-gcode",
+            "M117 Spiling\\nG4 P500",
+            "--end-gcode",
+            "M300 S440 P200",
+            "--clear-custom-gcode",
+        ])
+        .unwrap()
+        .unwrap();
+        let Command::Project { workflow, .. } = wave7.command else {
+            panic!("project expected");
+        };
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::SetCustomStartGcode(text) if text == "M117 Spiling\nG4 P500"
+        )));
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::SetCustomEndGcode(text) if text == "M300 S440 P200"
+        )));
+        assert!(
+            workflow
+                .operations
+                .iter()
+                .any(|op| matches!(op, Operation::ClearCustomGcode))
+        );
+
         // Reject malformed goals, load axes, face rules, layer pauses, missing Bambu serial, and non-LAN public IPs.
         for bad in [
             &["edit", "p.spil", "--orient-goal", "1:invalid"][..],
@@ -6124,6 +6328,7 @@ mod tests {
             &["edit", "p.spil", "--face-rule", "bad-spec"][..],
             &["open", "p.spil", "--pause-at-layer", "0"][..],
             &["open", "p.spil", "--pause-at-layer", "3:bad;comment"][..],
+            &["open", "p.spil", "--start-gcode", "M117 café"][..],
             &["open", "p.spil", "--filament-cost-per-kg", "-5"][..],
             &["open", "p.spil", "--send-bambu-lan", "192.168.1.60"][..],
             &["open", "p.spil", "--send-moonraker", "8.8.8.8:7125"][..],

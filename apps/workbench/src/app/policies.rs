@@ -188,6 +188,84 @@ pub(super) fn fields(ui: &mut egui::Ui, intent: &mut ManufacturingIntent) {
                 ui.weak("Inserted right before the chosen layer starts (layer numbers are 1-based; layer 1 cannot be paused).");
             });
     }
+    if let JobWorkflow::CompleteMarlin { job } = &mut intent.printer.workflow {
+        let dialect = intent.printer.capabilities.output_dialect;
+        let start_count = job.lifecycle.custom_start_lines().len();
+        let end_count = job.lifecycle.custom_end_lines().len();
+        let summary = match (start_count, end_count) {
+            (0, 0) => "Default".into(),
+            (s, 0) => format!("+{s} start"),
+            (0, e) => format!("+{e} end"),
+            (s, e) => format!("+{s} start · +{e} end"),
+        };
+        egui::CollapsingHeader::new(format!("Custom G-code · {summary}"))
+            .id_salt("custom-gcode-policy")
+            .show(ui, |ui| {
+                let start_id = ui.make_persistent_id("custom-start-gcode-buf");
+                let end_id = ui.make_persistent_id("custom-end-gcode-buf");
+                let err_id = ui.make_persistent_id("custom-gcode-err");
+                let mut start_buf: String = ui
+                    .data_mut(|d| d.get_temp::<String>(start_id))
+                    .unwrap_or_else(|| job.lifecycle.custom_start_lines().join("\n"));
+                let mut end_buf: String = ui
+                    .data_mut(|d| d.get_temp::<String>(end_id))
+                    .unwrap_or_else(|| job.lifecycle.custom_end_lines().join("\n"));
+                let mut err_msg: Option<String> = ui.data_mut(|d| d.get_temp::<String>(err_id));
+
+                ui.label("Start G-code (before prime line)");
+                let start_changed = ui
+                    .add(
+                        egui::TextEdit::multiline(&mut start_buf)
+                            .code_editor()
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("e.g. M117 Heating {nozzle_temperature_c}C"),
+                    )
+                    .changed();
+                ui.label("End G-code (after shutdown)");
+                let end_changed = ui
+                    .add(
+                        egui::TextEdit::multiline(&mut end_buf)
+                            .code_editor()
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("e.g. M300 S440 P200"),
+                    )
+                    .changed();
+                if start_changed || end_changed {
+                    match job
+                        .lifecycle
+                        .set_custom_start_gcode(&start_buf, dialect)
+                        .and_then(|()| job.lifecycle.set_custom_end_gcode(&end_buf, dialect))
+                    {
+                        Ok(()) => err_msg = None,
+                        Err(e) => err_msg = Some(e.message),
+                    }
+                }
+                if let Some(err) = &err_msg {
+                    ui.colored_label(ui.visuals().error_fg_color, err);
+                }
+                if (start_count > 0 || end_count > 0 || !start_buf.is_empty() || !end_buf.is_empty())
+                    && ui.small_button("Clear custom G-code").clicked()
+                {
+                    start_buf.clear();
+                    end_buf.clear();
+                    let _ = job.lifecycle.set_custom_start_gcode("", dialect);
+                    let _ = job.lifecycle.set_custom_end_gcode("", dialect);
+                    err_msg = None;
+                }
+                ui.data_mut(|d| {
+                    d.insert_temp(start_id, start_buf);
+                    d.insert_temp(end_id, end_buf);
+                    if let Some(err) = err_msg {
+                        d.insert_temp(err_id, err);
+                    } else {
+                        d.remove::<String>(err_id);
+                    }
+                });
+                ui.weak("Printable ASCII only. Placeholders: {bed_temperature_c}, {nozzle_temperature_c}. Emitted verbatim and independently verified.");
+            });
+    }
     let infill_label = match intent.recipe.sparse_infill {
         SparseInfillPolicy::Fine => "Rectilinear",
         SparseInfillPolicy::Grid => "Grid",

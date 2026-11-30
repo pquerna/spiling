@@ -698,6 +698,7 @@ impl Jobs {
     pub async fn list(
         &self,
         parent: String,
+        filter: String,
         page_size: i32,
         page_token: String,
     ) -> Result<spiling_contracts::google::longrunning::ListOperationsResponse, Status> {
@@ -706,6 +707,7 @@ impl Jobs {
         } else {
             validate_parent(&parent)?;
         }
+        let done_filter = parse_done_filter(&filter)?;
         if page_size < 0 {
             return Err(Status::invalid_argument("negative page_size"));
         }
@@ -714,7 +716,12 @@ impl Jobs {
         } else {
             page_size.min(50)
         };
-        let binding = format!("{:x}", Sha256::digest(parent.as_bytes()));
+        let scope_key = match done_filter {
+            None => parent.clone(),
+            Some(true) => format!("{parent}|done=true"),
+            Some(false) => format!("{parent}|done=false"),
+        };
+        let binding = format!("{:x}", Sha256::digest(scope_key.as_bytes()));
         let after = if page_token.is_empty() {
             String::new()
         } else {
@@ -727,16 +734,62 @@ impl Jobs {
             format!("{parent}/operations/{id}")
         };
         self.with(move |s| {
-            let mut stmt = s.db.prepare("SELECT operation FROM operations WHERE parent=? AND name>? ORDER BY name LIMIT ?").map_err(internal)?;
-            let bytes = stmt.query_map(params![parent, after, limit+1], |r| r.get::<_,Vec<u8>>(0)).map_err(internal)?.collect::<Result<Vec<_>,_>>().map_err(internal)?;
-            let mut operations = bytes.into_iter().map(|b| Operation::decode(b.as_slice()).map_err(internal)).collect::<Result<Vec<_>,_>>()?;
+            let mut operations = Vec::new();
+            if let Some(want_done) = done_filter {
+                let mut stmt = s
+                    .db
+                    .prepare("SELECT operation FROM operations WHERE parent=? AND name>? ORDER BY name")
+                    .map_err(internal)?;
+                let mut rows = stmt.query(params![parent, after]).map_err(internal)?;
+                while let Some(row) = rows.next().map_err(internal)? {
+                    let bytes: Vec<u8> = row.get(0).map_err(internal)?;
+                    let op = Operation::decode(bytes.as_slice()).map_err(internal)?;
+                    if op.done == want_done {
+                        operations.push(op);
+                        if operations.len() > limit as usize {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let mut stmt = s
+                    .db
+                    .prepare(
+                        "SELECT operation FROM operations WHERE parent=? AND name>? ORDER BY name LIMIT ?",
+                    )
+                    .map_err(internal)?;
+                let bytes = stmt
+                    .query_map(params![parent, after, limit + 1], |r| r.get::<_, Vec<u8>>(0))
+                    .map_err(internal)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(internal)?;
+                operations = bytes
+                    .into_iter()
+                    .map(|b| Operation::decode(b.as_slice()).map_err(internal))
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
             let token = if operations.len() > limit as usize {
                 operations.truncate(limit as usize);
-                let id = operations.last().ok_or_else(|| Status::internal("empty page"))?.name.rsplit('/').next().unwrap_or_default();
+                let id = operations
+                    .last()
+                    .ok_or_else(|| Status::internal("empty page"))?
+                    .name
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default();
                 format!("{binding}:{id}")
-            } else { String::new() };
-            Ok(spiling_contracts::google::longrunning::ListOperationsResponse { operations, next_page_token: token, unreachable: vec![] })
-        }).await
+            } else {
+                String::new()
+            };
+            Ok(
+                spiling_contracts::google::longrunning::ListOperationsResponse {
+                    operations,
+                    next_page_token: token,
+                    unreachable: vec![],
+                },
+            )
+        })
+        .await
     }
     pub async fn artifact(&self, name: String) -> Result<Artifact, Status> {
         self.with(move |s| {
@@ -777,6 +830,25 @@ impl Jobs {
         .await
     }
 }
+fn parse_done_filter(raw: &str) -> Result<Option<bool>, Status> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if let Some((lhs, rhs)) = trimmed.split_once('=')
+        && lhs.trim() == "done"
+    {
+        match rhs.trim().to_ascii_lowercase().as_str() {
+            "true" => return Ok(Some(true)),
+            "false" => return Ok(Some(false)),
+            _ => {}
+        }
+    }
+    Err(Status::invalid_argument(
+        "unsupported operations filter; supported filters are 'done=true' and 'done=false'",
+    ))
+}
+
 fn is_cancelling(op: &Operation) -> bool {
     op.done || metadata(op).is_ok_and(|m| m.state == DiagnosticState::Cancelling as i32)
 }
@@ -853,7 +925,7 @@ mod tests {
         let mut victim = String::new();
         loop {
             let page = jobs
-                .list("diagnostics/evict".into(), 50, token)
+                .list("diagnostics/evict".into(), String::new(), 50, token)
                 .await
                 .unwrap();
             if victim.is_empty()
@@ -873,6 +945,85 @@ mod tests {
         jobs.delete(victim.clone()).await.unwrap();
         assert_eq!(jobs.get(victim).await.unwrap_err().code(), Code::NotFound);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn list_operations_supports_done_filter_and_rejects_invalid_filters() {
+        let dir = std::env::temp_dir().join(format!("spiling-jobs-filter-{}", Uuid::new_v4()));
+        let jobs = Jobs::open(&dir).unwrap();
+
+        // Start one fast operation that completes immediately.
+        let fast = jobs
+            .start(RunDiagnosticRequest {
+                parent: "diagnostics/filt".into(),
+                request_id: String::new(),
+                input_revision: "fast".into(),
+                chunk_count: 1,
+                delay_ms: 0,
+                chunk_bytes: 64,
+            })
+            .await
+            .unwrap();
+        let mut rx = jobs.subscribe(fast.name.clone()).await.unwrap();
+        while !rx.borrow().done {
+            rx.changed().await.unwrap();
+        }
+
+        // Start one slow operation that stays active while we filter.
+        let slow = jobs
+            .start(RunDiagnosticRequest {
+                parent: "diagnostics/filt".into(),
+                request_id: String::new(),
+                input_revision: "slow".into(),
+                chunk_count: 10,
+                delay_ms: 200,
+                chunk_bytes: 64,
+            })
+            .await
+            .unwrap();
+
+        let done_page = jobs
+            .list(
+                "diagnostics/filt".into(),
+                "done = true".into(),
+                20,
+                String::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(done_page.operations.len(), 1);
+        assert_eq!(done_page.operations[0].name, fast.name);
+
+        let active_page = jobs
+            .list(
+                "diagnostics/filt".into(),
+                "done=false".into(),
+                20,
+                String::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(active_page.operations.len(), 1);
+        assert_eq!(active_page.operations[0].name, slow.name);
+
+        // Unsupported filter clause fails explicitly with InvalidArgument.
+        let bad = jobs
+            .list(
+                "diagnostics/filt".into(),
+                "state=RUNNING".into(),
+                20,
+                String::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad.code(), Code::InvalidArgument);
+
+        jobs.cancel(slow.name.clone()).await.unwrap();
+        let mut slow_rx = jobs.subscribe(slow.name).await.unwrap();
+        while !slow_rx.borrow().done {
+            slow_rx.changed().await.unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

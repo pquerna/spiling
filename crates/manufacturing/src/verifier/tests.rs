@@ -6188,3 +6188,70 @@ fn bambu_non_ams_parallel_verifier_matches_serial_and_rejects_marker_tampering()
         .is_err()
     );
 }
+
+#[test]
+fn custom_start_and_end_gcode_emit_verify_and_reject_tampering() {
+    let catalog = spiling_contracts::hardware::builtin_catalog().unwrap();
+    let setup = catalog
+        .setups
+        .iter()
+        .find(|s| s.id == "prusa.mk4s.04")
+        .unwrap();
+    let mut intent = shipped_dialect(setup);
+    let dialect = intent.printer.capabilities.output_dialect;
+    let JobWorkflow::CompleteMarlin { job } = &mut intent.printer.workflow else {
+        panic!("expected complete workflow");
+    };
+    job.lifecycle
+        .set_custom_start_gcode(
+            "M117 Start {nozzle_temperature_c}C / {bed_temperature_c}C\n; custom start note",
+            dialect,
+        )
+        .unwrap();
+    job.lifecycle
+        .set_custom_end_gcode("M300 S440 P150\n; custom end note", dialect)
+        .unwrap();
+    // Invalid placeholder must be rejected up front.
+    assert!(
+        job.lifecycle
+            .set_custom_start_gcode("M117 {unknown_placeholder}", dialect)
+            .is_err()
+    );
+
+    let (_, mut plan) = complete_fixture();
+    refresh_volumes(&intent, &mut plan);
+    let cancel = AtomicBool::new(false);
+    crate::realization::canonicalize(&mut plan, &intent, &cancel).unwrap();
+    let program = emit_text(&plan, &intent, &cancel).unwrap();
+    assert!(
+        program.contains("M117 Start 200C / 60C\n; custom start note\n"),
+        "expected expanded custom start block in:\n{program}"
+    );
+    assert!(
+        program.contains("M300 S440 P150\n; custom end note\n"),
+        "expected custom end block in:\n{program}"
+    );
+    let serial = verify_with_mode(
+        &program,
+        &plan,
+        &intent,
+        &cancel,
+        super::VerifyMode::ForceSerial,
+    )
+    .unwrap();
+    let parallel = verify_with_mode(
+        &program,
+        &plan,
+        &intent,
+        &cancel,
+        super::VerifyMode::ForceParallel,
+    )
+    .unwrap();
+    assert_eq!(serial, parallel);
+
+    // Mutating either custom start or custom end G-code must fail independent verification.
+    let bad_start = program.replacen("M117 Start 200C / 60C", "M117 Tampered", 1);
+    assert!(verify(&bad_start, &plan, &intent, &cancel).is_err());
+    let bad_end = program.replacen("M300 S440 P150", "M300 S880 P150", 1);
+    assert!(verify(&bad_end, &plan, &intent, &cancel).is_err());
+}

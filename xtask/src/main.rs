@@ -220,6 +220,52 @@ impl Context {
         }
         Ok(())
     }
+    fn tests_e2e(&self) -> Result<()> {
+        let binaries = self.build(false, None, &BTreeMap::new())?;
+        let engine = Some(binaries["spiling-engine"].as_path());
+        let suites: [(&str, &[&str]); 2] = [
+            (
+                "engine-client real-engine e2e",
+                &[
+                    "test",
+                    "--locked",
+                    "-p",
+                    "spiling-engine-client",
+                    "--lib",
+                    "--",
+                    "--ignored",
+                    "--test-threads=1",
+                ],
+            ),
+            (
+                "CLI project real-engine e2e",
+                &[
+                    "test",
+                    "--locked",
+                    "-p",
+                    "spiling-cli",
+                    "--test",
+                    "project",
+                    "--",
+                    "--ignored",
+                    "--test-threads=1",
+                ],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, args) in suites {
+            if let Err(error) = self.native_tests(args, engine) {
+                if self.runner.interrupted() {
+                    return Err(error);
+                }
+                failures.push(format!("{name}: {error}"));
+            }
+        }
+        if !failures.is_empty() {
+            return Err(format!("Failed e2e suites:\n{}", failures.join("\n")).into());
+        }
+        Ok(())
+    }
 }
 fn main() {
     if let Err(error) = execute() {
@@ -236,7 +282,7 @@ fn execute() -> Result<()> {
     let command = args.first().and_then(|s| s.to_str()).unwrap_or("help");
     if matches!(command, "help" | "--help" | "-h") {
         println!(
-            "cargo xtask bootstrap|build|dev|check|test|test-native|gallery|stage|disk [--apply]|contracts [--check]|package [--profile dev|release]|provenance|macos ...\nNative tasks require Rust, sccache and platform C/C++ tooling (see docs/quality/development.md for setup/bypass). Optional TypeScript/research tools live in tools/package.json."
+            "cargo xtask bootstrap|build|dev|check|test|test-e2e|test-native|gallery|stage|disk [--apply]|contracts [--check]|package [--profile dev|release]|provenance|macos ...\nNative tasks require Rust, sccache and platform C/C++ tooling (see docs/quality/development.md for setup/bypass). Optional TypeScript/research tools live in tools/package.json."
         );
         return Ok(());
     }
@@ -271,6 +317,10 @@ fn execute() -> Result<()> {
         "test" => {
             require_empty(rest)?;
             context.tests()
+        }
+        "test-e2e" => {
+            require_empty(rest)?;
+            context.tests_e2e()
         }
         "contracts" => {
             if !rest.is_empty() && rest != ["--check"] {

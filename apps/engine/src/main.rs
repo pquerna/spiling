@@ -114,14 +114,14 @@ impl operations_server::Operations for Service {
         req: Request<ListOperationsRequest>,
     ) -> Result<Response<ListOperationsResponse>, Status> {
         let req = req.into_inner();
-        if !req.filter.is_empty() || req.return_partial_success {
+        if req.return_partial_success {
             return Err(Status::unimplemented(
-                "filters and wildcard parents are not supported",
+                "wildcard parents and partial success are not supported",
             ));
         }
         Ok(Response::new(
             self.jobs
-                .list(req.name, req.page_size, req.page_token)
+                .list(req.name, req.filter, req.page_size, req.page_token)
                 .await?,
         ))
     }
@@ -194,10 +194,11 @@ impl byte_stream_server::ByteStream for Service {
     }
     async fn query_write_status(
         &self,
-        _: Request<QueryWriteStatusRequest>,
+        req: Request<QueryWriteStatusRequest>,
     ) -> Result<Response<QueryWriteStatusResponse>, Status> {
-        Err(Status::unimplemented(
-            "staged uploads are complete in one write; resumable writes are not supported",
+        Ok(Response::new(
+            self.transfers
+                .query_write_status(&req.into_inner().resource_name)?,
         ))
     }
     async fn read(&self, req: Request<ReadRequest>) -> Result<Response<Self::ReadStream>, Status> {
@@ -1052,7 +1053,14 @@ impl manufacturing_server::Manufacturing for Service {
                                 "LAN printer delivery cancelled before transmission",
                             ));
                         }
-                        execute_moonraker_submission(&target, &sub, api_key.as_deref(), timeout)
+                        execute_moonraker_submission(
+                            &target,
+                            &sub,
+                            &program_bytes,
+                            api_key.as_deref(),
+                            timeout,
+                            &cancel_blocking,
+                        )
                     }
                     PrinterDeliveryTarget::BambuLan {
                         target,
@@ -1090,7 +1098,14 @@ impl manufacturing_server::Manufacturing for Service {
                                 "LAN printer delivery cancelled before transmission",
                             ));
                         }
-                        execute_bambu_lan_submission(&target, &sub, &package_bytes, &access_code, timeout)
+                        execute_bambu_lan_submission(
+                            &target,
+                            &sub,
+                            &package_bytes,
+                            &access_code,
+                            timeout,
+                            &cancel_blocking,
+                        )
                     }
                     PrinterDeliveryTarget::PrusaLink { target, api_key } => {
                         let program_bytes = asset.program.to_vec().map_err(|error| {
@@ -1117,6 +1132,7 @@ impl manufacturing_server::Manufacturing for Service {
                             &program_bytes,
                             &api_key,
                             timeout,
+                            &cancel_blocking,
                         )
                     }
                     PrinterDeliveryTarget::OctoPrint { target, api_key } => {
@@ -1138,7 +1154,14 @@ impl manufacturing_server::Manufacturing for Service {
                                 "LAN printer delivery cancelled before transmission",
                             ));
                         }
-                        execute_octoprint_submission(&target, &sub, &api_key, timeout)
+                        execute_octoprint_submission(
+                            &target,
+                            &sub,
+                            &program_bytes,
+                            &api_key,
+                            timeout,
+                            &cancel_blocking,
+                        )
                     }
                 };
                 receipt.validate()?;
