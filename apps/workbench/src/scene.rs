@@ -94,6 +94,32 @@ impl Scene {
             && self.summary.session_id == summary.session_id
             && self.summary.revision == summary.revision
     }
+    pub fn occurrence_bounds(&self, occurrence: &OccurrenceRecord) -> Option<AabbMm> {
+        let local = self.definition(&occurrence.definition_id)?.record.bounds_mm;
+        let q = glam::DQuat::from_array(occurrence.pose.rotation_xyzw);
+        let t = glam::DVec3::from_array(occurrence.pose.translation_mm);
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        for xi in 0..2 {
+            for yi in 0..2 {
+                for zi in 0..2 {
+                    let c = glam::DVec3::new(
+                        if xi == 0 { local.min[0] } else { local.max[0] },
+                        if yi == 0 { local.min[1] } else { local.max[1] },
+                        if zi == 0 { local.min[2] } else { local.max[2] },
+                    );
+                    let w = q * c + t;
+                    min[0] = min[0].min(w.x);
+                    min[1] = min[1].min(w.y);
+                    min[2] = min[2].min(w.z);
+                    max[0] = max[0].max(w.x);
+                    max[1] = max[1].max(w.y);
+                    max[2] = max[2].max(w.z);
+                }
+            }
+        }
+        AabbMm::new(min, max).ok()
+    }
 }
 fn invalid(message: &str) -> ClientError {
     ClientError::Protocol(message.into())

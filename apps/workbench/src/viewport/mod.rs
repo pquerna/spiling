@@ -9,6 +9,7 @@ mod focus;
 mod navigation;
 pub use navigation::{InputDevice, Settings as NavigationSettings, StandardView, ViewAction};
 pub mod force;
+pub mod gizmo;
 pub mod mechanics;
 pub mod overview;
 pub mod plate;
@@ -116,6 +117,7 @@ struct Resources {
     participants: wgpu::Buffer,
     participants_group: wgpu::BindGroup,
     scene: Option<Arc<Scene>>,
+    pose_override: Option<(OccurrenceId, RigidPoseMm)>,
     draws: Vec<Draw>,
     source_traced: std::sync::atomic::AtomicBool,
     failure: Option<String>,
@@ -134,6 +136,7 @@ struct Resources {
 pub struct Input<'a> {
     pub force: Option<&'a mut force::Canvas>,
     pub fastener: Option<&'a mut fastener::Canvas>,
+    pub gizmo: Option<&'a mut gizmo::Canvas>,
     pub mechanics: Option<mechanics::Input>,
     pub inspection: Option<Arc<crate::inspection::Area>>,
     pub project_id: Option<spiling_contracts::project::ProjectId>,
@@ -168,6 +171,7 @@ impl CameraState {
 }
 pub struct Viewport {
     force_interaction: force::Interaction,
+    gizmo_interaction: gizmo::Interaction,
     fastener_ghosts: fastener::Ghosts,
     mechanics_annotations: mechanics::Annotations,
     rotation: DQuat,
@@ -200,6 +204,7 @@ impl Default for Viewport {
     fn default() -> Self {
         Self {
             force_interaction: Default::default(),
+            gizmo_interaction: Default::default(),
             fastener_ghosts: Default::default(),
             mechanics_annotations: Default::default(),
             rotation: navigation::orientation(StandardView::Isometric.direction()),
@@ -577,6 +582,7 @@ impl Viewport {
             participants,
             participants_group,
             scene: None,
+            pose_override: None,
             draws: Vec::new(),
             source_traced: std::sync::atomic::AtomicBool::new(false),
             failure: None,
@@ -797,6 +803,7 @@ impl Viewport {
         let Input {
             mut force,
             mut fastener,
+            mut gizmo,
             mechanics,
             inspection,
             project_id,
@@ -1161,10 +1168,37 @@ impl Viewport {
                         .is_some_and(|origin| origin.distance(point) < 14.0)
                 })
         });
+        let gizmo_owns_pointer = if let (Some(canvas), Some(scene_ref)) = (
+            gizmo.as_mut().filter(|_| {
+                interactive
+                    && view.source
+                    && !force_owns_pointer
+                    && !plane_owns_pointer
+                    && !force.as_ref().is_some_and(|c| c.armed)
+                    && !fastener.as_ref().is_some_and(|c| c.armed)
+            }),
+            scene.as_deref(),
+        ) {
+            self.gizmo_interaction.show(
+                ui,
+                &gizmo::Projection {
+                    matrix: self.matrix(f64::from(rect.width() / rect.height()), display_radius),
+                    center,
+                    rect,
+                },
+                scene_ref,
+                canvas,
+                !navigation_claimed,
+            )
+        } else {
+            self.gizmo_interaction.clear();
+            false
+        };
         let navigation_cancelled = self.navigation.suppressed();
-        let pointer_motion = self
-            .navigation
-            .pointer(ui, force_owns_pointer || plane_owns_pointer);
+        let pointer_motion = self.navigation.pointer(
+            ui,
+            force_owns_pointer || plane_owns_pointer || gizmo_owns_pointer,
+        );
         let key_motion = self.navigation.keyboard(ui, response.has_focus());
         if !navigation_cancelled
             && !self.navigation.owns_tool()
@@ -1231,6 +1265,7 @@ impl Viewport {
         if interactive
             && view.source
             && !force_owns_pointer
+            && !gizmo_owns_pointer
             && !pointer_motion.used
             && !ui.ctx().text_edit_focused()
             && (force.as_ref().is_some_and(|canvas| canvas.armed)
@@ -1276,6 +1311,7 @@ impl Viewport {
         if interactive
             && view.source
             && !force_owns_pointer
+            && !gizmo_owns_pointer
             && !pointer_motion.used
             && !force.as_ref().is_some_and(|canvas| canvas.armed)
             && !fastener.as_ref().is_some_and(|canvas| canvas.armed)
@@ -1362,6 +1398,7 @@ impl Viewport {
                 dark: ui.visuals().dark_mode,
                 show_height: self.show_height,
                 scene: scene.clone(),
+                pose_override: self.gizmo_interaction.preview_pose(),
                 section,
                 review,
                 view,
@@ -1547,6 +1584,7 @@ struct Callback {
     dark: bool,
     show_height: bool,
     scene: Option<Arc<Scene>>,
+    pose_override: Option<(OccurrenceId, RigidPoseMm)>,
     section: Option<Arc<Section>>,
     review: Option<Arc<crate::manufacture::Review>>,
     view: crate::replay::View,
@@ -1617,19 +1655,22 @@ impl egui_wgpu::CallbackTrait for Callback {
             (None, None) => false,
             _ => true,
         };
-        if changed {
+        let pose_changed = r.pose_override != self.pose_override;
+        if changed || pose_changed {
             r.source_traced
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             let _opening = crate::performance::span("source_gpu_stage");
-            match r.stage(device, self.scene.clone()) {
+            match r.stage(device, self.scene.clone(), self.pose_override) {
                 Ok(draws) => {
                     r.draws = draws;
                     r.scene = self.scene.clone();
+                    r.pose_override = self.pose_override;
                     r.failure = None;
                 }
                 Err(error) => {
                     r.draws.clear();
                     r.scene = None;
+                    r.pose_override = None;
                     r.failure = Some(error);
                 }
             }
@@ -2208,6 +2249,7 @@ impl Resources {
         &mut self,
         device: &wgpu::Device,
         scene: Option<Arc<Scene>>,
+        pose_override: Option<(OccurrenceId, RigidPoseMm)>,
     ) -> Result<Vec<Draw>, String> {
         let Some(scene) = scene else {
             return Ok(vec![]);
@@ -2231,9 +2273,12 @@ impl Resources {
                     .enumerate()
                     .filter(|(_, o)| o.definition_id == definition.record.definition_id)
                 {
-                    let q = DQuat::from_array(occurrence.pose.rotation_xyzw);
+                    let pose = pose_override
+                        .filter(|(id, _)| *id == occurrence.occurrence_id)
+                        .map_or(occurrence.pose, |(_, p)| p);
+                    let q = DQuat::from_array(pose.rotation_xyzw);
                     let translated = q * DVec3::from_array(view.local_origin_mm)
-                        + DVec3::from_array(occurrence.pose.translation_mm)
+                        + DVec3::from_array(pose.translation_mm)
                         - center;
                     let f = translated.as_vec3();
                     let rounded = q.as_quat().as_dquat();

@@ -53,7 +53,7 @@ pub(super) fn last_change_layer(plan: &NormalizedPrintPlan, ams: &BambuAms) -> O
     let mut last = None;
     for layer in &plan.layers {
         for path in &layer.paths {
-            let slot = ams.slot_for_kind(path.kind);
+            let slot = ams.slot_for_path(path);
             if slot != active {
                 active = slot;
                 last = Some(layer.index);
@@ -67,7 +67,7 @@ pub(super) fn last_change_layer(plan: &NormalizedPrintPlan, ams: &BambuAms) -> O
 pub(super) fn layer_has_switch(layer: &PrintLayer, ams: &BambuAms, active_slot: u8) -> bool {
     let mut active = active_slot;
     for path in &layer.paths {
-        let slot = ams.slot_for_kind(path.kind);
+        let slot = ams.slot_for_path(path);
         if slot != active {
             return true;
         }

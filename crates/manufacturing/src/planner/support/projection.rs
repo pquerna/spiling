@@ -157,6 +157,7 @@ mod tests {
             recipe,
             nominal_height_mm: 0.2,
             source_z_allowance_mm: 0.0,
+            support_free_boxes: &[],
         }
     }
 
@@ -179,6 +180,7 @@ mod tests {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         };
         let candidate = AnchorCandidate {
             endpoints_mm: [

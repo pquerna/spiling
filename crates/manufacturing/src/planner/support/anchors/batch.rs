@@ -159,6 +159,7 @@ mod tests {
                     exposed: false,
                     connectors: Vec::new(),
                     overhangs: Vec::new(),
+                    ams_slot: None,
                 }
             })
             .collect::<Vec<_>>();

@@ -402,6 +402,7 @@ fn verify_roots(
     let SupportPolicy::Breakaway {
         z_gap_mm,
         xy_clearance_mm,
+        build_plate_only,
         ..
     } = recipe.supports
     else {
@@ -457,6 +458,7 @@ fn verify_roots(
                     cancel,
                 )?;
             if !continuing
+                && !build_plate_only
                 && path.kind == DepositionKind::SupportInterface
                 && contact_floor != Some(support_height[0].to_bits())
             {
@@ -979,6 +981,8 @@ mod tests {
             xy_clearance_mm: 0.25,
             z_gap_mm: 0.5,
             interface_thickness_mm: 1.0,
+            build_plate_only: false,
+            overhang_threshold_deg: 45.0,
         };
         let template = plan.layers[0].clone();
         plan.layers = (0..5)
@@ -1013,6 +1017,7 @@ mod tests {
                         exposed: false,
                         connectors: Vec::new(),
                         overhangs: Vec::new(),
+                        ams_slot: None,
                     });
                     if index == 2 {
                         layer.region_coverage.support_area_mm2 = 4.0;

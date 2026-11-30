@@ -241,6 +241,17 @@ fn rects_overlap(a_min: [f64; 2], a_max: [f64; 2], b_min: [f64; 2], b_max: [f64;
     a_min[0] <= b_max[0] && b_min[0] <= a_max[0] && a_min[1] <= b_max[1] && b_min[1] <= a_max[1]
 }
 
+/// Maximum per-occurrence AMS filament slot overrides in one plate configuration.
+pub const MAX_AMS_OCCURRENCE_SLOTS: usize = 256;
+
+/// Explicit AMS filament slot assignment for one source occurrence on the plate.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AmsOccurrenceSlot {
+    pub occurrence_id: OccurrenceId,
+    pub slot: u8,
+}
+
 /// Single-nozzle Bambu Lab AMS configuration bound to a `BambuGcode3mf` job.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -255,6 +266,11 @@ pub struct BambuAms {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub support_interface_slot: Option<u8>,
+    /// Optional per-occurrence model filament slot assignments. Occurrences not
+    /// listed default to slot 0 (primary job material).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<AmsOccurrenceSlot>>", optional)]
+    pub occurrence_slots: Vec<AmsOccurrenceSlot>,
     /// Row-major `N × N` flush volume matrix (mm³): entry `from * N + to` is the
     /// minimum chute flush volume when switching from slot `from` to slot `to`.
     pub flush_volumes_mm3: Vec<f64>,
@@ -408,7 +424,15 @@ impl BambuAms {
         None
     }
 
-    /// Authoritative AMS slot index for a path's deposition kind.
+    /// Authoritative AMS slot index for a source occurrence (`0` when unlisted).
+    pub fn slot_for_occurrence(&self, occurrence_id: OccurrenceId) -> u8 {
+        self.occurrence_slots
+            .iter()
+            .find(|entry| entry.occurrence_id == occurrence_id)
+            .map_or(0, |entry| entry.slot)
+    }
+
+    /// Authoritative AMS slot index for a path's deposition kind (ignoring per-path overrides).
     pub fn slot_for_kind(&self, kind: DepositionKind) -> u8 {
         match kind {
             DepositionKind::SupportInterface => self
@@ -417,6 +441,19 @@ impl BambuAms {
                 .unwrap_or(0),
             DepositionKind::Support => self.support_slot.unwrap_or(0),
             _ => 0,
+        }
+    }
+
+    /// Authoritative AMS slot index for a scheduled deposition path, honoring
+    /// support/interface slots and per-path multi-color model slot assignments.
+    pub fn slot_for_path(&self, path: &DepositionPath) -> u8 {
+        match path.kind {
+            DepositionKind::SupportInterface => self
+                .support_interface_slot
+                .or(self.support_slot)
+                .unwrap_or(0),
+            DepositionKind::Support => self.support_slot.unwrap_or(0),
+            _ => path.ams_slot.unwrap_or(0),
         }
     }
 
@@ -458,7 +495,7 @@ impl BambuAms {
         }
         let mut volume = 0.0_f64;
         for path in layer.paths.get(start_path_index..).unwrap_or(&[]) {
-            if self.slot_for_kind(path.kind) != to_slot {
+            if self.slot_for_path(path) != to_slot {
                 continue;
             }
             let eligible = (self.flush_into_infill && path.kind == DepositionKind::SparseFill)
@@ -534,6 +571,22 @@ impl BambuAms {
                 ));
             }
         }
+        if self.occurrence_slots.len() > MAX_AMS_OCCURRENCE_SLOTS {
+            return Err(invalid("Bambu AMS occurrence_slots exceeds limit"));
+        }
+        let mut seen_occurrences = BTreeSet::new();
+        for entry in &self.occurrence_slots {
+            if !seen_occurrences.insert(entry.occurrence_id) {
+                return Err(invalid(
+                    "Bambu AMS occurrence_slots contains duplicate occurrence_id",
+                ));
+            }
+            if usize::from(entry.slot) >= n {
+                return Err(invalid(
+                    "Bambu AMS occurrence slot index exceeds declared slot count",
+                ));
+            }
+        }
         if self.flush_volumes_mm3.len() != n * n {
             return Err(invalid(
                 "Bambu AMS flush_volumes_mm3 must be an N x N matrix",
@@ -580,6 +633,170 @@ impl BambuAms {
             tower.validate(printer)?;
         }
         Ok(())
+    }
+}
+
+impl ManufacturingIntent {
+    /// Assign or clear (`slot == 0`) a Bambu Lab AMS model filament slot for one
+    /// occurrence on the plate, automatically enabling/disabling AMS and placing
+    /// a bed-rooted prime tower clear of `occupied_xy`, the prime line, and bed
+    /// exclusions.
+    pub fn set_bambu_ams_occurrence_slot(
+        &self,
+        occurrence_id: OccurrenceId,
+        slot: u8,
+        occupied_xy: &[([f64; 2], [f64; 2])],
+    ) -> Result<Self, ManufacturingError> {
+        const PALETTE: [[u8; 3]; 4] = [
+            [224, 224, 224],
+            [45, 125, 210],
+            [217, 83, 79],
+            [76, 175, 80],
+        ];
+        self.validate()?;
+        let mut resolved = self.clone();
+        let JobWorkflow::CompleteMarlin { job } = &resolved.printer.workflow else {
+            return Err(invalid(
+                "single-nozzle Bambu AMS requires a complete Bambu single-extruder job",
+            ));
+        };
+        if job.bambu_series().is_none() {
+            return Err(invalid(
+                "single-nozzle Bambu AMS requires a Bambu Lab .gcode.3mf delivery setup",
+            ));
+        }
+        let existing = job.bambu_ams().cloned();
+        let mut assignments = existing
+            .as_ref()
+            .map(|ams| ams.occurrence_slots.clone())
+            .unwrap_or_default();
+        assignments.retain(|entry| entry.occurrence_id != occurrence_id);
+        if slot > 0 {
+            assignments.push(AmsOccurrenceSlot {
+                occurrence_id,
+                slot,
+            });
+        }
+        assignments.sort_by_key(|entry| entry.occurrence_id.get());
+
+        let has_support_ams = existing
+            .as_ref()
+            .is_some_and(|ams| ams.support_slot.is_some() || ams.support_interface_slot.is_some());
+        if assignments.is_empty() && !has_support_ams {
+            let JobWorkflow::CompleteMarlin { job } = &mut resolved.printer.workflow else {
+                unreachable!()
+            };
+            job.disable_bambu_ams();
+            resolved.validate()?;
+            return Ok(resolved);
+        }
+
+        let max_slot = assignments
+            .iter()
+            .map(|e| usize::from(e.slot))
+            .chain(
+                existing
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|a| [a.support_slot, a.support_interface_slot])
+                    .flatten()
+                    .map(usize::from),
+            )
+            .max()
+            .unwrap_or(0);
+        let slot_count = (max_slot + 1)
+            .max(existing.as_ref().map_or(0, |a| a.slots.len()))
+            .max(2);
+        if slot_count > MAX_AMS_SLOTS {
+            return Err(invalid("Bambu AMS supports at most 16 slots"));
+        }
+
+        let primary_family = resolved.material_profile.as_ref().map_or_else(
+            || "pla".to_string(),
+            |p| p.selection.profile.material.polymer_family.clone(),
+        );
+        let primary_colour = resolved
+            .material_profile
+            .as_ref()
+            .and_then(|p| p.selection.display_srgb);
+        let primary_flush_flow = resolved
+            .effective_max_volumetric_flow_mm3_s()
+            .clamp(0.5, 12.0);
+        let slot0 = AmsSlot {
+            polymer_family: primary_family,
+            display_srgb: primary_colour,
+            filament_diameter_mm: resolved.recipe.filament_diameter_mm,
+            nozzle_temperature_c: job.nozzle_temperature_c,
+            first_layer_nozzle_temperature_c: job.first_layer_nozzle_temperature_c,
+            flush_temperature_c: job
+                .nozzle_temperature_c
+                .max(job.first_layer_nozzle_temperature_c),
+            flush_volumetric_speed_mm3_s: primary_flush_flow,
+        };
+        let mut slots = Vec::with_capacity(slot_count);
+        slots.push(slot0.clone());
+        for idx in 1..slot_count {
+            if let Some(prev) = existing.as_ref().and_then(|a| a.slots.get(idx)) {
+                slots.push(prev.clone());
+            } else {
+                let mut copy = slot0.clone();
+                copy.display_srgb = Some(PALETTE[idx % PALETTE.len()]);
+                slots.push(copy);
+            }
+        }
+        let prime_tower = match existing.as_ref().and_then(|a| a.prime_tower) {
+            Some(tower) if tower.validate(&resolved.printer).is_ok() => tower,
+            _ => {
+                let mut obstacles = occupied_xy.to_vec();
+                obstacles.push((
+                    [
+                        job.prime_start_mm[0].min(job.prime_end_mm[0]),
+                        job.prime_start_mm[1].min(job.prime_end_mm[1]),
+                    ],
+                    [
+                        job.prime_start_mm[0].max(job.prime_end_mm[0]),
+                        job.prime_start_mm[1].max(job.prime_end_mm[1]),
+                    ],
+                ));
+                let tower_speed = resolved
+                    .recipe
+                    .print_speed_mm_s
+                    .min(resolved.printer.max_print_feed_mm_s);
+                BambuAms::place_prime_tower(
+                    &resolved.printer,
+                    &obstacles,
+                    [35.0, 35.0],
+                    resolved.recipe.bead_width_mm,
+                    20.0,
+                    tower_speed,
+                    5.0,
+                )
+                .ok_or_else(|| {
+                    invalid("no free build-plate corner fits the AMS prime tower clear of parts and bed exclusions")
+                })?
+            }
+        };
+        let flush_volumes_mm3 = BambuAms::default_flush_matrix(&slots);
+        let ams = BambuAms {
+            slots,
+            support_slot: existing.as_ref().and_then(|a| a.support_slot),
+            support_interface_slot: existing.as_ref().and_then(|a| a.support_interface_slot),
+            occurrence_slots: assignments,
+            flush_volumes_mm3,
+            prime_tower: Some(prime_tower),
+            flush_into_infill: existing
+                .as_ref()
+                .map_or(resolved.recipe.perimeter_count >= 2, |a| {
+                    a.flush_into_infill
+                }),
+            flush_into_support: existing.as_ref().is_none_or(|a| a.flush_into_support),
+        };
+        let JobWorkflow::CompleteMarlin { job } = &mut resolved.printer.workflow else {
+            unreachable!()
+        };
+        job.enable_bambu_ams(ams)?;
+        resolved.validate()?;
+        Ok(resolved)
     }
 }
 
@@ -751,6 +968,7 @@ mod tests {
             slots,
             support_slot: None,
             support_interface_slot: Some(1),
+            occurrence_slots: Vec::new(),
             flush_volumes_mm3: flush,
             prime_tower: Some(tower),
             flush_into_infill: false,

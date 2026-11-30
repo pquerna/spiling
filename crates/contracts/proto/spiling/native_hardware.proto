@@ -221,6 +221,8 @@ message BreakawaySupports {
   double xy_clearance_mm = 2;
   double z_gap_mm = 3;
   double interface_thickness_mm = 4;
+  bool build_plate_only = 5;
+  double overhang_threshold_deg = 6;
 }
 message SupportPolicy {
   oneof policy {
@@ -376,6 +378,10 @@ message AmsPrimeTower {
   double prime_volume_mm3 = 4;
   double print_speed_mm_s = 5;
 }
+message AmsOccurrenceSlot {
+  uint32 occurrence_id = 1;
+  uint32 slot = 2;
+}
 message BambuAms {
   repeated AmsSlot slots = 1;
   optional uint32 support_slot = 2;
@@ -384,6 +390,7 @@ message BambuAms {
   AmsPrimeTower prime_tower = 5;
   bool flush_into_infill = 6;
   bool flush_into_support = 7;
+  repeated AmsOccurrenceSlot occurrence_slots = 8;
 }
 enum BambuSeries {
   BAMBU_SERIES_UNSPECIFIED = 0;

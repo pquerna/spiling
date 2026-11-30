@@ -1221,6 +1221,8 @@ mod tests {
                 xy_clearance_mm: 0.25,
                 z_gap_mm: 0.5,
                 interface_thickness_mm: 0.25,
+                build_plate_only: false,
+                overhang_threshold_deg: 45.0,
             },
         )
         .unwrap()

@@ -578,6 +578,7 @@ enum PathField {
     Exposed,
     Connectors,
     Overhangs,
+    AmsSlot,
 }
 struct PathSeed<'a>(&'a mut SegmentBudget);
 impl<'de> serde::de::DeserializeSeed<'de> for PathSeed<'_> {
@@ -596,6 +597,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for PathSeed<'_> {
                 "exposed",
                 "connectors",
                 "overhangs",
+                "ams_slot",
             ],
             self,
         )
@@ -617,6 +619,7 @@ impl<'de> serde::de::Visitor<'de> for PathSeed<'_> {
         let mut exposed = None;
         let mut connectors = None;
         let mut overhangs = None;
+        let mut ams_slot = None;
         while let Some(field) = map.next_key::<PathField>()? {
             match field {
                 PathField::MaterialDomain => {
@@ -679,6 +682,12 @@ impl<'de> serde::de::Visitor<'de> for PathSeed<'_> {
                     }
                     overhangs = Some(map.next_value_seed(OverhangsSeed(&mut *self.0))?);
                 }
+                PathField::AmsSlot => {
+                    if ams_slot.is_some() {
+                        return Err(serde::de::Error::duplicate_field("ams_slot"));
+                    }
+                    ams_slot = Some(map.next_value()?);
+                }
             }
         }
         let path = DepositionPath {
@@ -698,6 +707,8 @@ impl<'de> serde::de::Visitor<'de> for PathSeed<'_> {
             connectors: connectors.unwrap_or_default(),
             // Omitted when empty: no edges overhang the previous layer.
             overhangs: overhangs.unwrap_or_default(),
+            // Omitted when primary slot 0 or non-AMS.
+            ams_slot: ams_slot.flatten(),
         };
         path.validate_owner().map_err(serde::de::Error::custom)?;
         Ok(path)
@@ -2818,6 +2829,11 @@ pub struct DepositionPath {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<OverhangRun>>", optional)]
     pub overhangs: Vec<OverhangRun>,
+    /// Optional AMS filament slot override (`0..=15`) for multi-color per-occurrence
+    /// model paths. Omitted when primary slot 0 or non-AMS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ams_slot: Option<u8>,
 }
 
 /// Consecutive edges `first..last` (points `first..=last`) of a wall path that
@@ -5123,6 +5139,22 @@ impl NormalizedPrintPlan {
                         "path physical interval exceeds owning layer: physical_z={physical:?}, height={path_height}, layer_z={}",
                         layer.z_mm
                     )));
+                }
+                if let Some(slot) = path.ams_slot {
+                    let ams = match &intent.printer.workflow {
+                        JobWorkflow::CompleteMarlin { job } => job.bambu_ams(),
+                        _ => None,
+                    };
+                    let Some(ams) = ams else {
+                        return Err(invalid(
+                            "path ams_slot override requires an enabled Bambu AMS configuration",
+                        ));
+                    };
+                    if !path.kind.is_model() || usize::from(slot) >= ams.slots.len() {
+                        return Err(invalid(
+                            "path ams_slot must target a model path within declared AMS slot bounds",
+                        ));
+                    }
                 }
                 let process = intent.process_for_path(path)?;
                 let first_speed = if layer.index == 0 {

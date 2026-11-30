@@ -2390,6 +2390,7 @@ fn through_bore_splits_actual_separator_and_replay_refuses_a_forged_hole_crossin
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     });
     assert_reemitted_interface_refuses(forged, &intent);
 }
@@ -2443,6 +2444,8 @@ fn native_process_support_regeneration_keeps_actual_occurrence_row_pitch() {
         xy_clearance_mm: 0.2,
         z_gap_mm: 0.2,
         interface_thickness_mm: 0.8,
+        build_plate_only: false,
+        overhang_threshold_deg: 45.0,
     };
     let bundle = scene.compile(&intent).unwrap();
     let motion = actual_motion(&bundle);
@@ -3264,6 +3267,7 @@ fn actual_motion_inspection_rounding_coincident_travel_and_fixture() {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         },
         DepositionPath {
             material_domain: None,
@@ -3278,6 +3282,7 @@ fn actual_motion_inspection_rounding_coincident_travel_and_fixture() {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         },
     ];
     let recipe = &intent.recipe;

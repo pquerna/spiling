@@ -119,6 +119,7 @@ impl Workbench {
                         crate::viewport::Input {
                             force: None,
                             fastener: None,
+                            gizmo: None,
                             mechanics: None,
                             inspection: if self.rejected_selected { area } else { None },
                             project_id: None,

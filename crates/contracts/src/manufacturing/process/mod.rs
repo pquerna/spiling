@@ -62,6 +62,13 @@ pub enum RetractionPolicy {
         z_hop_style: ZHopStyle,
     },
 }
+/// Default overhang angle from vertical (degrees) above which surfaces demand support.
+pub const DEFAULT_OVERHANG_THRESHOLD_DEG: f64 = 45.0;
+
+fn default_overhang_threshold_deg() -> f64 {
+    DEFAULT_OVERHANG_THRESHOLD_DEG
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SupportPolicy {
@@ -71,6 +78,12 @@ pub enum SupportPolicy {
         xy_clearance_mm: f64,
         z_gap_mm: f64,
         interface_thickness_mm: f64,
+        /// Restrict support roots strictly to the build plate (never root on lower part faces).
+        #[serde(default)]
+        build_plate_only: bool,
+        /// Overhang threshold angle measured from vertical in degrees (`15.0..=80.0`, default `45.0`).
+        #[serde(default = "default_overhang_threshold_deg")]
+        overhang_threshold_deg: f64,
     },
 }
 impl ProcessPolicy {
@@ -164,11 +177,20 @@ impl SupportPolicy {
             xy_clearance_mm,
             z_gap_mm,
             interface_thickness_mm,
+            build_plate_only: _,
+            overhang_threshold_deg,
         } = *self
         {
             positive(&[density, xy_clearance_mm, interface_thickness_mm])?;
             if density > 1.0 || !z_gap_mm.is_finite() || z_gap_mm < 0.0 {
                 return Err(invalid("invalid breakaway support density or Z gap"));
+            }
+            if !overhang_threshold_deg.is_finite()
+                || !(15.0..=80.0).contains(&overhang_threshold_deg)
+            {
+                return Err(invalid(
+                    "breakaway support overhang_threshold_deg must lie in 15..=80 degrees",
+                ));
             }
         }
         Ok(())
@@ -280,6 +302,8 @@ impl super::ManufacturingIntent {
             xy_clearance_mm: self.recipe.bead_width_mm * (2.0 / 3.0),
             z_gap_mm: height,
             interface_thickness_mm: 2.0 * height,
+            build_plate_only: false,
+            overhang_threshold_deg: DEFAULT_OVERHANG_THRESHOLD_DEG,
         };
         policy.validate()?;
         Ok(policy)

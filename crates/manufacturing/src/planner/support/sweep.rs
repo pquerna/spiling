@@ -39,6 +39,8 @@ pub(super) struct Sweep<'a> {
     pub source_z_allowance_mm: f64,
     pub requested: f64,
     pub interface_thickness: f64,
+    pub support_free_boxes: &'a [AabbMm],
+    pub overhang_threshold_deg: f64,
     pub retained: usize,
     pub owned_bytes: usize,
     pub foreign_work: usize,
@@ -738,7 +740,33 @@ impl Sweep<'_> {
                 .is_none_or(|(target, _)| *target != entry.target)
             {
                 let material = &self.sections[span_at(self.sections, entry.target as u32)].material;
-                let bits = raster.outward(&material.0, width / 2.0)?;
+                let mut bits = raster.outward(&material.0, width / 2.0)?;
+                if self.overhang_threshold_deg > DEFAULT_OVERHANG_THRESHOLD_DEG && entry.target > 0
+                {
+                    let prev_material =
+                        &self.sections[span_at(self.sections, entry.target as u32 - 1)].material;
+                    let step_mm = (layers[entry.target].z_mm - layers[entry.target].lower_z_mm)
+                        * self.overhang_threshold_deg.to_radians().tan();
+                    let self_supported = raster.outward(&prev_material.0, step_mm)?;
+                    bits = raster.difference(&bits, &self_supported)?;
+                }
+                if !self.support_free_boxes.is_empty() {
+                    let lower_z = layers[entry.target].lower_z_mm;
+                    let h = (layers[entry.target].z_mm - lower_z).max(self.recipe.layer_height_mm);
+                    let pad = width;
+                    for b in self.support_free_boxes {
+                        if lower_z <= b.max[2] + h + 0.05 && lower_z >= b.min[2] - h - 0.05 {
+                            let rect = super::super::tolerant::polygon(vec![
+                                [b.min[0] - pad, b.min[1] - pad],
+                                [b.max[0] + pad, b.min[1] - pad],
+                                [b.max[0] + pad, b.max[1] + pad],
+                                [b.min[0] - pad, b.max[1] + pad],
+                            ]);
+                            let excl = raster.outward([&rect], 0.0)?;
+                            bits = raster.difference(&bits, &excl)?;
+                        }
+                    }
+                }
                 hold(&bits)?;
                 seed = Some((entry.target, Rc::new(bits)));
             }
@@ -2798,6 +2826,7 @@ mod tests {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         }
     }
 

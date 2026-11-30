@@ -15,6 +15,7 @@ fn path(x: f64) -> DepositionPath {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     }
 }
 
@@ -147,6 +148,8 @@ const VOID_TEST_POLICY: SupportPolicy = SupportPolicy::Breakaway {
     xy_clearance_mm: 0.2,
     z_gap_mm: 0.1,
     interface_thickness_mm: 0.4,
+    build_plate_only: false,
+    overhang_threshold_deg: 45.0,
 };
 
 const VOID_TEST_SCHEDULE: [LayerElevation; 1] = [LayerElevation {
@@ -434,6 +437,8 @@ fn certify_objects(
             xy_clearance_mm: xy_gap,
             z_gap_mm: z_gap,
             interface_thickness_mm: 0.4,
+            build_plate_only: false,
+            overhang_threshold_deg: 45.0,
         },
         &mut spiling_geometry::GeometryWorkBudget::new(1_000_000),
         &mut 0,
@@ -788,6 +793,8 @@ fn pocket_relief_requires_the_full_actual_bead_to_clear_lower_geometry() {
             xy_clearance_mm: 0.2,
             z_gap_mm: 0.1,
             interface_thickness_mm: 0.4,
+            build_plate_only: false,
+            overhang_threshold_deg: 45.0,
         };
         let mut work = spiling_geometry::GeometryWorkBudget::compile();
         let mut scope = crate::planner::support::VoidScope::new(
@@ -879,6 +886,8 @@ fn withdrawal_honours_the_contact_gap_within_profile_tolerance() {
             xy_clearance_mm: 0.2,
             z_gap_mm,
             interface_thickness_mm: 0.4,
+            build_plate_only: false,
+            overhang_threshold_deg: 45.0,
         };
         assert_eq!(
             sweep
@@ -899,6 +908,8 @@ fn withdrawal_checks_retained_arc_beyond_clear_planner_chord() {
         xy_clearance_mm: 0.2,
         z_gap_mm: 0.1,
         interface_thickness_mm: 0.4,
+        build_plate_only: false,
+        overhang_threshold_deg: 45.0,
     };
     let mut object = path(0.95);
     object.kind = DepositionKind::Perimeter;

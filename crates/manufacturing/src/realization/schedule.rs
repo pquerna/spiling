@@ -153,7 +153,7 @@ pub(super) fn apply(
                 };
             let points = &path.points_mm;
             let process = intent.process_for_path(path)?;
-            let ams_slot = bambu_ams.map_or(0u8, |ams| ams.slot_for_kind(path.kind));
+            let ams_slot = bambu_ams.map_or(0u8, |ams| ams.slot_for_path(path));
             let slot_area = bambu_ams.map_or(filament_area, |ams| {
                 ams.slots[usize::from(ams_slot)].filament_area_mm2()
             });
@@ -346,7 +346,7 @@ fn attachment_dependencies(
         {
             let mut layer_slots: u16 = 0;
             for path in &layer.paths {
-                let slot = ams.slot_for_kind(path.kind);
+                let slot = ams.slot_for_path(path);
                 if slot < 16 {
                     layer_slots |= 1u16 << slot;
                 }
@@ -361,7 +361,7 @@ fn attachment_dependencies(
                         .iter()
                         .enumerate()
                         .filter(|(_, p)| {
-                            ams.slot_for_kind(p.kind) == slot_u8
+                            ams.slot_for_path(p) == slot_u8
                                 && ((ams.flush_into_infill && p.kind == DepositionKind::SparseFill)
                                     || (ams.flush_into_support
                                         && p.kind == DepositionKind::Support))
@@ -372,7 +372,7 @@ fn attachment_dependencies(
                         for (idx, path) in layer.paths.iter().enumerate() {
                             if path.owner == Some(DepositionOwner::Wall)
                                 && path.exposed
-                                && ams.slot_for_kind(path.kind) == slot_u8
+                                && ams.slot_for_path(path) == slot_u8
                             {
                                 graph[base + idx].extend_from_slice(&absorbers);
                             }

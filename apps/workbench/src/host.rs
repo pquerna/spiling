@@ -1913,6 +1913,10 @@ impl Actor {
                                 api_key,
                                 ..
                             } => api_key.trim().is_empty(),
+                            spiling_contracts::native::PrinterDeliveryTarget::OctoPrint {
+                                api_key,
+                                ..
+                            } => api_key.trim().is_empty(),
                         };
                         if needs_secret {
                             let secret = tokio::task::spawn_blocking(move || {
@@ -1945,6 +1949,10 @@ impl Actor {
                                     ..
                                 } => *access_code = secret.to_string(),
                                 spiling_contracts::native::PrinterDeliveryTarget::PrusaLink {
+                                    api_key,
+                                    ..
+                                } => *api_key = secret.to_string(),
+                                spiling_contracts::native::PrinterDeliveryTarget::OctoPrint {
                                     api_key,
                                     ..
                                 } => *api_key = secret.to_string(),

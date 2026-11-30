@@ -67,6 +67,9 @@ pub mod path_flags {
     pub const CLOSED: u16 = 1 << 1;
     pub const HAS_PER_POINT_Z: u16 = 1 << 2;
     pub const HAS_PER_EDGE_WIDTH: u16 = 1 << 3;
+    pub const HAS_AMS_SLOT: u16 = 1 << 4;
+    pub const AMS_SLOT_SHIFT: u32 = 8;
+    pub const AMS_SLOT_MASK: u16 = 0x0F00;
 }
 
 /// Deduplicated vertical layer geometry entry (`HeightTable` row).
@@ -134,6 +137,15 @@ impl PlanPathRow {
     #[inline]
     pub fn has_per_edge_width(&self) -> bool {
         (self.flags & path_flags::HAS_PER_EDGE_WIDTH) != 0
+    }
+
+    #[inline]
+    pub fn ams_slot(&self) -> Option<u8> {
+        if (self.flags & path_flags::HAS_AMS_SLOT) != 0 {
+            Some(((self.flags & path_flags::AMS_SLOT_MASK) >> path_flags::AMS_SLOT_SHIFT) as u8)
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -837,6 +849,7 @@ impl PlanArena {
                     arcs: &path.arcs,
                     connectors: &path.connectors,
                     overhangs: &path.overhangs,
+                    ams_slot: path.ams_slot,
                 })
                 .collect();
             builder.push_layer(layer.index, layer.hatch_course, height, &inputs)?;
@@ -1118,6 +1131,7 @@ impl PlanArena {
                     exposed: prow.is_exposed(),
                     connectors: self.path_connectors(prow).to_vec(),
                     overhangs: self.path_overhangs(prow).to_vec(),
+                    ams_slot: prow.ams_slot(),
                 });
             }
             layer.paths = hydrated;
@@ -1139,6 +1153,7 @@ pub struct ArenaPathInput<'a> {
     pub arcs: &'a [ArcRun],
     pub connectors: &'a [ConnectorRun],
     pub overhangs: &'a [OverhangRun],
+    pub ams_slot: Option<u8>,
 }
 
 /// Layer-aligned builder for [`PlanArena`].
@@ -1177,6 +1192,7 @@ struct PendingPath {
     arcs: Vec<ArcRun>,
     connectors: Vec<ConnectorRun>,
     overhangs: Vec<OverhangRun>,
+    ams_slot: Option<u8>,
 }
 
 impl Default for PlanArenaBuilder {
@@ -1285,6 +1301,7 @@ impl PlanArenaBuilder {
                 arcs: p.arcs.to_vec(),
                 connectors: p.connectors.to_vec(),
                 overhangs: p.overhangs.to_vec(),
+                ams_slot: p.ams_slot,
             })
             .collect();
         self.pending_layers.push(PendingLayer {
@@ -1350,6 +1367,13 @@ impl PlanArenaBuilder {
                 let mut flags: u16 = 0;
                 if path.exposed {
                     flags |= path_flags::EXPOSED;
+                }
+                if let Some(slot) = path.ams_slot {
+                    if usize::from(slot) >= super::MAX_AMS_SLOTS {
+                        return Err(invalid("plan arena ams_slot exceeds MAX_AMS_SLOTS"));
+                    }
+                    flags |= path_flags::HAS_AMS_SLOT
+                        | (u16::from(slot & 0x0F) << path_flags::AMS_SLOT_SHIFT);
                 }
                 if path.points_nm.first() == path.points_nm.last() {
                     flags |= path_flags::CLOSED;
@@ -1740,6 +1764,7 @@ mod tests {
                     arcs: &arcs,
                     connectors: &[],
                     overhangs: &ovh,
+                    ams_slot: None,
                 }],
             )
             .unwrap();
@@ -1763,6 +1788,7 @@ mod tests {
                     arcs: &[],
                     connectors: &conns,
                     overhangs: &[],
+                    ams_slot: None,
                 }],
             )
             .unwrap();
@@ -1784,6 +1810,7 @@ mod tests {
                     arcs: &[],
                     connectors: &[],
                     overhangs: &[],
+                    ams_slot: None,
                 }],
             )
             .unwrap();

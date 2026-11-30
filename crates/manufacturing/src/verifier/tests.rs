@@ -293,6 +293,7 @@ pub(super) fn fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
                         exposed: false,
                         connectors: Vec::new(),
                         overhangs: Vec::new(),
+                        ams_slot: None,
                     },
                     DepositionPath {
                         material_domain: None,
@@ -305,6 +306,7 @@ pub(super) fn fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
                         exposed: false,
                         connectors: Vec::new(),
                         overhangs: Vec::new(),
+                        ams_slot: None,
                     },
                 ],
             },
@@ -328,6 +330,7 @@ pub(super) fn fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
                     exposed: false,
                     connectors: Vec::new(),
                     overhangs: Vec::new(),
+                    ams_slot: None,
                 }],
             },
         ],
@@ -400,6 +403,7 @@ fn road_connection_preserves_orthogonal_sparse_bridge_anchors_and_role() {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         };
         plan.layers[0].paths = vec![
             row(
@@ -709,6 +713,7 @@ fn diagonal_numeric_golden_measures_euclidean_length() {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     }];
     refresh_volumes(&intent, &mut plan);
     let program = "G21\nG90\nM82\nG92 E0\nM106 S0\nG0 X1 Y1 Z1 F1200\nG1 X4 Y5 Z1 E1.25 F600\nG1 X4 Y1 Z1 E2.25 F600\nG1 X1 Y1 Z1 E3 F600\n";
@@ -894,6 +899,7 @@ fn zero_length_after_serialization_is_not_positive_deposition() {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     }];
     refresh_volumes(&intent, &mut plan);
     let program =
@@ -946,6 +952,7 @@ fn variable_width_wall_bridge_keeps_rotated_edge_associations_and_bridge_process
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     });
     intent.recipe.seam_policy = SeamPolicy::PreferredBuildDirection { xy: [1.0, 0.0] };
     intent.recipe.process.first_layer_flow_factor = 1.1;
@@ -1002,6 +1009,7 @@ fn minimum_deposition_length_is_the_decoded_xyz6_segment_not_the_raw_edge() {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     });
     let length = distance(
         plan.layers[0].paths[0].points_mm[0],
@@ -1037,6 +1045,7 @@ fn decoded_width_cannot_borrow_the_nominal_width_association() {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     });
     // The nominal 0.45 mm stroke needs E0.007770; E0.008160 inverts to about
     // 0.47 mm, far beyond what E rounding could represent.
@@ -1070,6 +1079,7 @@ fn wall_gradient_checks_widths_across_the_closed_seam() {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     });
     // Both stored interior transitions are below 0.20/mm; only last→first
     // violates it. Emission matching the same bad plan is not independent proof.
@@ -1165,6 +1175,7 @@ fn packed_sink_retains_all_motion_beyond_the_retired_preview_ceiling() {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         };
         330_000
     ];
@@ -1212,6 +1223,7 @@ fn hop_expansion_over_one_hundred_thousand_travels_keeps_exact_replay() {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         };
         40_000
     ];
@@ -1264,6 +1276,7 @@ fn worst_case_hop_estimate_does_not_refuse_a_small_actual_stream() {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         };
         100_000
     ];
@@ -1818,6 +1831,8 @@ fn process_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
         xy_clearance_mm: 0.5,
         z_gap_mm: 0.25,
         interface_thickness_mm: 0.5,
+        build_plate_only: false,
+        overhang_threshold_deg: 45.0,
     };
     intent.recipe.process = ProcessPolicy {
         first_layer_speed_factor: 0.5,
@@ -1855,6 +1870,7 @@ fn process_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         },
         DepositionPath {
             material_domain: None,
@@ -1867,6 +1883,7 @@ fn process_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         },
         DepositionPath {
             material_domain: None,
@@ -1879,6 +1896,7 @@ fn process_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         },
     ];
     plan.layers[0].region_coverage.support_area_mm2 = 4.0;
@@ -1896,6 +1914,7 @@ fn process_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     }];
     refresh_volumes(&intent, &mut plan);
     crate::realization::canonicalize(&mut plan, &intent, &AtomicBool::new(false)).unwrap();
@@ -2213,6 +2232,7 @@ fn preferred_seam_ties_follow_the_previous_actual_contour_endpoint() {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     });
     refresh_volumes(&intent, &mut plan);
     let cancel = AtomicBool::new(false);
@@ -2338,6 +2358,7 @@ fn nearest_seam_and_open_direction_are_useful_and_deterministic() {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     });
     plan.layers[0].paths[1].points_mm = vec![[20.0, 2.0, 1.0], [2.0, 2.0, 1.0]];
     refresh_volumes(&intent, &mut plan);
@@ -2836,6 +2857,7 @@ fn coarse_sparse_dimensions_are_verified_and_packed() {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     };
     plan.layers[0].lower_z_mm = 0.0;
     plan.layers[0].z_mm = 0.1;
@@ -3084,6 +3106,7 @@ fn deferred_sparse_bonds_cover_every_fine_interval_but_never_support_earlier_wal
                 exposed: false,
                 connectors: Vec::new(),
                 overhangs: Vec::new(),
+                ams_slot: None,
             }];
             layer
         })
@@ -3102,6 +3125,7 @@ fn deferred_sparse_bonds_cover_every_fine_interval_but_never_support_earlier_wal
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     });
     plan.sparse_bands = vec![SparseBandDecision {
         landing_aligned: false,
@@ -3277,6 +3301,7 @@ fn emitted_top_skin_touching_fractional_separator_boundary_is_not_longitudinal_o
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         }];
     }
     // The lower separator anchor is actual earlier deposition, not a future
@@ -3292,6 +3317,7 @@ fn emitted_top_skin_touching_fractional_separator_boundary_is_not_longitudinal_o
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     });
     plan.layers[0].paths.push(DepositionPath {
         material_domain: None,
@@ -3304,6 +3330,7 @@ fn emitted_top_skin_touching_fractional_separator_boundary_is_not_longitudinal_o
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     });
     let fine = &mut plan.layers[1];
     fine.paths.extend([
@@ -3320,6 +3347,7 @@ fn emitted_top_skin_touching_fractional_separator_boundary_is_not_longitudinal_o
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         },
         DepositionPath {
             material_domain: None,
@@ -3332,6 +3360,7 @@ fn emitted_top_skin_touching_fractional_separator_boundary_is_not_longitudinal_o
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         },
         DepositionPath {
             material_domain: None,
@@ -3344,6 +3373,7 @@ fn emitted_top_skin_touching_fractional_separator_boundary_is_not_longitudinal_o
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         },
         DepositionPath {
             material_domain: None,
@@ -3356,6 +3386,7 @@ fn emitted_top_skin_touching_fractional_separator_boundary_is_not_longitudinal_o
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         },
     ]);
     fine.region_coverage.process_regions = [0.2, 0.4]
@@ -3533,6 +3564,7 @@ fn minimum_skin_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     }];
     layer.skin_command_fits = vec![SkinCommandFitDomain {
         region_index: 0,
@@ -3857,6 +3889,7 @@ fn mixed_skin_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         })
         .collect();
     let layer = &mut plan.layers[1];
@@ -3875,6 +3908,7 @@ fn mixed_skin_fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     }];
     layer.region_coverage.wall_area_mm2 = 14.0;
     layer.region_coverage.bottom_skin_area_mm2 = 1.2;
@@ -5490,6 +5524,7 @@ fn wall_order_policy_enforces_inner_first_outer_first_and_inner_outer_inner_with
         exposed,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     };
     // Three concentric wall loops around one island plus a nested hole wall pair.
     let base_paths = vec![
@@ -5568,6 +5603,7 @@ fn overhang_walls_slow_down_boost_fan_verify_independently_and_force_inner_first
             exposed,
             connectors: Vec::new(),
             overhangs,
+            ams_slot: None,
         };
     plan.layers[0].paths = vec![rect_loop(1.0, 19.0, 1.0, true, Vec::new())];
     // Layer 1 has an overhanging exposed outer wall (band 2 on edge 1, band 4 on edge 2) plus 2 inners.
@@ -5648,6 +5684,7 @@ fn wipe_while_retracting_sloped_zhop_and_avoid_crossing_walls_verify_independent
         exposed: true,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     };
     // Two interior roads in the left and right arms of the U (along X for layer 0): direct travel crosses the notch!
     let left_arm = DepositionPath {
@@ -5661,6 +5698,7 @@ fn wipe_while_retracting_sloped_zhop_and_avoid_crossing_walls_verify_independent
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     };
     let right_arm = DepositionPath {
         material_domain: None,
@@ -5673,6 +5711,7 @@ fn wipe_while_retracting_sloped_zhop_and_avoid_crossing_walls_verify_independent
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     };
     plan.layers.truncate(1);
     plan.layers[0].paths = vec![u_wall, left_arm, right_arm];
@@ -5738,6 +5777,7 @@ fn scarf_seam_ramps_z_and_conserves_flow_on_smooth_contours_with_tamper_rejectio
         exposed: true,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     };
     plan.layers.truncate(2);
     plan.layers[0].paths = vec![make_loop(0.0, 1.0)];
@@ -5787,6 +5827,7 @@ fn scarf_seam_ramps_z_and_conserves_flow_on_smooth_contours_with_tamper_rejectio
         exposed: true,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     };
     assert_eq!(
         scarf_prefix_edge_count(intent.recipe.scarf_seam, 1, &square),
@@ -5821,6 +5862,7 @@ fn monotonic_top_skin_and_ironing_are_scheduled_and_verified_independently() {
         exposed: true,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     };
     let iron_pass = DepositionPath {
         material_domain: None,
@@ -5833,6 +5875,7 @@ fn monotonic_top_skin_and_ironing_are_scheduled_and_verified_independently() {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     };
     plan.layers.truncate(1);
     // Deliberately place ironing first and exposed TopSkin rows out of Y order.

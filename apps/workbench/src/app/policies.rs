@@ -173,14 +173,44 @@ pub(super) fn fields(ui: &mut egui::Ui, intent: &mut ManufacturingIntent) {
                 SupportPolicy::Disabled
             };
         }
+        let ams_interface_family = match &intent.printer.workflow {
+            JobWorkflow::CompleteMarlin { job } => job.bambu_ams().and_then(|ams| {
+                let slot = ams.support_interface_slot.or(ams.support_slot)?;
+                ams.slots.get(usize::from(slot)).map(|s| s.polymer_family.clone())
+            }),
+            _ => None,
+        };
         if let SupportPolicy::Breakaway {
             density,
             xy_clearance_mm,
             z_gap_mm,
             interface_thickness_mm,
+            build_plate_only,
+            overhang_threshold_deg,
         } = &mut intent.recipe.supports
         {
-            ui.weak("Body and interface · Same material");
+            if let Some(family) = ams_interface_family {
+                ui.weak(format!("Interface · Bambu AMS ({family})"));
+            } else {
+                ui.weak("Body and interface · Same material");
+            }
+            ui.checkbox(build_plate_only, "On build plate only")
+                .on_hover_text(
+                    "Restrict support roots strictly to the build plate (never root on top of lower part faces)",
+                );
+            ui.horizontal(|ui| {
+                ui.label("Overhang threshold");
+                ui.add(
+                    egui::DragValue::new(overhang_threshold_deg)
+                        .speed(1.0)
+                        .range(15.0..=80.0)
+                        .fixed_decimals(0)
+                        .suffix("°"),
+                )
+                .on_hover_text(
+                    "Overhang angle measured from vertical (default 45°; higher tolerates steeper slopes with less support)",
+                );
+            });
             ui.collapsing("Custom support geometry", |ui| {
                 ui::percent(ui, "Body density (%)", density);
                 for (label, value) in [

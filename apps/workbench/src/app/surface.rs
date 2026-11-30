@@ -481,7 +481,7 @@ impl Workbench {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::DragValue::new(&mut self.surface.reinforce_extra_walls)
-                        .range(1..=8)
+                        .range(1..=6)
                         .prefix("+")
                         .suffix(" walls"),
                 );
@@ -519,7 +519,7 @@ impl Workbench {
                     ui.add(
                         egui::DragValue::new(&mut self.surface.bore_exact_offset_mm)
                             .speed(0.01)
-                            .range(-1.0..=1.0)
+                            .range(-0.5..=0.5)
                             .fixed_decimals(3)
                             .suffix(" mm"),
                     );

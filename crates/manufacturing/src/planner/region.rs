@@ -439,6 +439,7 @@ pub(super) fn support_contour_paths(
                 exposed: false,
                 connectors: Vec::new(),
                 overhangs: Vec::new(),
+                ams_slot: None,
             });
         }
     }
@@ -1787,6 +1788,7 @@ fn push_path(
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     });
     Ok(())
 }

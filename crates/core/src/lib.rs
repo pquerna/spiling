@@ -1470,6 +1470,9 @@ impl Project {
                         },
                     );
                 }
+                print_layouts::prune_intent_occurrences(&mut snapshot.manufacturing_intent, |id| {
+                    id != occurrence_id
+                });
             }
             Edit::SetHardware { capture } => {
                 if let Some(c) = &capture {

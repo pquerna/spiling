@@ -119,6 +119,7 @@ pub enum LanDeliveryProtocol {
     BambuLanFtpsMqtt,
     KlipperMoonrakerHttp,
     PrusaLinkHttp,
+    OctoPrintHttp,
 }
 
 /// Transport delivery outcome for an explicit LAN print submission.
@@ -234,6 +235,30 @@ impl PrusaLinkTarget {
         }
         if !matches!(self.storage.as_str(), "usb" | "local") {
             return Err(invalid("PrusaLink storage must be \"usb\" or \"local\""));
+        }
+        Ok(())
+    }
+}
+
+/// Explicit OctoPrint LAN HTTP(S) upload endpoint (`POST /api/files/local`).
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OctoPrintTarget {
+    /// OctoPrint LAN IP address (RFC 1918 / ULA / link-local / loopback) or `.local` hostname.
+    pub host: String,
+    /// OctoPrint HTTP(S) port (typically 80, 443, or 5000).
+    pub port: u16,
+    /// Select and start printing immediately after upload (`select=true&print=true`).
+    pub start_print: bool,
+    /// Connect over HTTPS (TLS) instead of plain HTTP.
+    pub use_tls: bool,
+}
+
+impl OctoPrintTarget {
+    pub fn validate(&self) -> Result<(), ManufacturingError> {
+        validate_lan_host(&self.host)?;
+        if self.port == 0 {
+            return Err(invalid("OctoPrint port must be non-zero"));
         }
         Ok(())
     }

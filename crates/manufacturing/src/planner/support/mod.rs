@@ -4,7 +4,7 @@
 use super::{SectionSpan, boolean_budget, region, span_at};
 use crate::{check_cancel, error};
 use geo::{BooleanOps, BoundingRect, Contains, Distance, Euclidean, MultiPolygon, Polygon};
-use spiling_contracts::manufacturing::*;
+use spiling_contracts::{geometry::AabbMm, manufacturing::*};
 use std::{
     rc::Rc,
     sync::{Arc, atomic::AtomicBool},
@@ -766,6 +766,7 @@ pub(super) struct SupportInput<'a> {
     pub(super) recipe: &'a PlanarPrintRecipe,
     pub(super) nominal_height_mm: f64,
     pub(super) source_z_allowance_mm: f64,
+    pub(super) support_free_boxes: &'a [AabbMm],
 }
 
 #[derive(Default)]
@@ -930,6 +931,7 @@ pub(super) fn realize(
             recipe,
             nominal_height_mm,
             source_z_allowance_mm,
+            support_free_boxes,
         } = *input;
         native_points = native_points.saturating_add(trace.section_pieces.len());
         native_owned_bytes = native_owned_bytes.saturating_add(vec_bytes(&trace.section_pieces));
@@ -1366,6 +1368,65 @@ pub(super) fn realize(
                         worst_unanchored_bounds_mm: admission.worst_unanchored_bounds_mm,
                     });
                 }
+            } else if index > 0
+                && let SupportPolicy::Breakaway {
+                    overhang_threshold_deg,
+                    ..
+                } = recipe.supports
+                && overhang_threshold_deg < DEFAULT_OVERHANG_THRESHOLD_DEG
+            {
+                use geo::{Distance, Euclidean};
+                let step_limit_mm =
+                    (layer.z_mm - layer.lower_z_mm) * overhang_threshold_deg.to_radians().tan();
+                let prev_material = &sections[span_at(sections, index as u32 - 1)].material;
+                let mut worst_path: Option<(usize, usize, f64)> = None;
+                for (path_idx, path) in layer.paths.iter().enumerate() {
+                    if path.owner != Some(DepositionOwner::Wall)
+                        || !path.exposed
+                        || path.points_mm.len() < 2
+                    {
+                        continue;
+                    }
+                    for (pt_idx, pt) in path.points_mm.iter().enumerate() {
+                        let pt_geo = geo::Point::new(pt[0], pt[1]);
+                        let d = prev_material
+                            .0
+                            .iter()
+                            .map(|poly| Euclidean.distance(&pt_geo, poly))
+                            .fold(f64::INFINITY, f64::min);
+                        if d > step_limit_mm + 1e-4
+                            && worst_path.is_none_or(|(_, _, prev)| d > prev)
+                        {
+                            worst_path = Some((path_idx, pt_idx, d));
+                        }
+                    }
+                }
+                if let Some((path_idx, pt_idx, overhang_mm)) = worst_path {
+                    let last_pt = (pt_idx + 1).min(layer.paths[path_idx].points_mm.len() - 1);
+                    let first_pt = last_pt.saturating_sub(1);
+                    let live = native_owned_bytes
+                        + payload.refresh(index, layer)
+                        + vec_bytes(&joined_layers)
+                        + vec_bytes(&demands)
+                        + vec_bytes(&original_bridge_roles)
+                        + anchors.retained_bytes()
+                        + vec_bytes(&admission.bridges)
+                        + vec_bytes(&admission.unanchored);
+                    reserve_owned(&mut demands, 1, live)?;
+                    demands.push(Demand {
+                        target: index,
+                        failure: strokes::Failure {
+                            path: path_idx,
+                            first: first_pt,
+                            last: last_pt,
+                            start: 0.0,
+                            end: 1.0,
+                            span: overhang_mm,
+                        },
+                        worst_unanchored_mm: overhang_mm,
+                        worst_unanchored_bounds_mm: None,
+                    });
+                }
             }
             let live = native_owned_bytes
                 + payload.refresh(index, layer)
@@ -1395,6 +1456,8 @@ pub(super) fn realize(
             xy_clearance_mm,
             z_gap_mm,
             interface_thickness_mm,
+            build_plate_only,
+            overhang_threshold_deg,
         } = recipe.supports
         else {
             unreachable!("disabled support demand refused above")
@@ -1527,86 +1590,93 @@ pub(super) fn realize(
         let mut roots = Vec::new();
         let mut root_landings = Vec::new();
         let mut landing_bytes = 0usize;
-        for object_layer in (0..layers.len().saturating_sub(1)).rev() {
-            if sections[span_at(sections, object_layer as u32)].end as usize != object_layer + 1 {
-                continue;
-            }
-            let below = &sections[span_at(sections, object_layer as u32)].material;
-            let above = &sections[span_at(sections, object_layer as u32 + 1)].material;
-            if Arc::ptr_eq(below, above) {
-                continue;
-            }
-            charge_boolean(below, above, &mut work, foreign_work, cancel)?;
-            let landing = landing_output(below.difference(above.as_ref()))?;
-            if landing.0.is_empty() {
-                continue;
-            }
-            let mut object_top = f64::NEG_INFINITY;
-            for path in layers[object_layer]
-                .paths
-                .iter()
-                .filter(|path| path.kind.is_model())
-            {
-                super::native::charge_support_clearance(&mut work, cancel)?;
-                object_top = object_top.max(
-                    program_coordinates::project_xyz6_bead_height_mm(
-                        path.physical_z_mm[1],
-                        path.height_mm(),
-                    )?[1],
-                );
-            }
-            if !object_top.is_finite() {
-                continue;
-            }
-            for (first_support_layer, layer) in layers.iter().enumerate().skip(object_layer + 1) {
-                super::native::charge_support_clearance(&mut work, cancel)?;
-                let floor =
-                    program_coordinates::project_xyz6_bead_height_mm(layer.z_mm, layer.height_mm)?
-                        [0];
-                if program_coordinates::enclosed_vertical_gap_mm(floor, object_top)? >= z_gap_mm {
-                    // Support may root on this top up to the bead-width
-                    // separation band: on a slope a cell first clears the
-                    // rising surface beside it some layers higher.
-                    let mut last_support_layer = first_support_layer;
-                    for (next, upper) in layers.iter().enumerate().skip(first_support_layer + 1) {
-                        super::native::charge_support_clearance(&mut work, cancel)?;
-                        let floor = program_coordinates::project_xyz6_bead_height_mm(
-                            upper.z_mm,
-                            upper.height_mm,
-                        )?[0];
-                        if !established::within_part_root_separation(
-                            floor, object_top, z_gap_mm, recipe,
-                        )? {
-                            break;
+        if !build_plate_only {
+            for object_layer in (0..layers.len().saturating_sub(1)).rev() {
+                if sections[span_at(sections, object_layer as u32)].end as usize != object_layer + 1
+                {
+                    continue;
+                }
+                let below = &sections[span_at(sections, object_layer as u32)].material;
+                let above = &sections[span_at(sections, object_layer as u32 + 1)].material;
+                if Arc::ptr_eq(below, above) {
+                    continue;
+                }
+                charge_boolean(below, above, &mut work, foreign_work, cancel)?;
+                let landing = landing_output(below.difference(above.as_ref()))?;
+                if landing.0.is_empty() {
+                    continue;
+                }
+                let mut object_top = f64::NEG_INFINITY;
+                for path in layers[object_layer]
+                    .paths
+                    .iter()
+                    .filter(|path| path.kind.is_model())
+                {
+                    super::native::charge_support_clearance(&mut work, cancel)?;
+                    object_top = object_top.max(
+                        program_coordinates::project_xyz6_bead_height_mm(
+                            path.physical_z_mm[1],
+                            path.height_mm(),
+                        )?[1],
+                    );
+                }
+                if !object_top.is_finite() {
+                    continue;
+                }
+                for (first_support_layer, layer) in layers.iter().enumerate().skip(object_layer + 1)
+                {
+                    super::native::charge_support_clearance(&mut work, cancel)?;
+                    let floor = program_coordinates::project_xyz6_bead_height_mm(
+                        layer.z_mm,
+                        layer.height_mm,
+                    )?[0];
+                    if program_coordinates::enclosed_vertical_gap_mm(floor, object_top)? >= z_gap_mm
+                    {
+                        // Support may root on this top up to the bead-width
+                        // separation band: on a slope a cell first clears the
+                        // rising surface beside it some layers higher.
+                        let mut last_support_layer = first_support_layer;
+                        for (next, upper) in layers.iter().enumerate().skip(first_support_layer + 1)
+                        {
+                            super::native::charge_support_clearance(&mut work, cancel)?;
+                            let floor = program_coordinates::project_xyz6_bead_height_mm(
+                                upper.z_mm,
+                                upper.height_mm,
+                            )?[0];
+                            if !established::within_part_root_separation(
+                                floor, object_top, z_gap_mm, recipe,
+                            )? {
+                                break;
+                            }
+                            last_support_layer = next;
                         }
-                        last_support_layer = next;
+                        let live_bytes = owned_bytes
+                            .saturating_add(vec_bytes(&roots))
+                            .saturating_add(vec_bytes(&root_landings))
+                            .saturating_add(landing_bytes)
+                            .saturating_add(landing.bytes);
+                        reserve_owned(&mut roots, 1, live_bytes)?;
+                        reserve_owned(
+                            &mut root_landings,
+                            1,
+                            live_bytes.saturating_add(vec_bytes(&roots)),
+                        )?;
+                        retained = retained.checked_add(landing.units).ok_or_else(|| {
+                            error(
+                                ManufacturingErrorCode::ResourceLimit,
+                                "part landing geometry accounting overflow",
+                            )
+                        })?;
+                        landing_bytes = landing_bytes.saturating_add(landing.bytes);
+                        roots.push(Root::Part {
+                            object_layer,
+                            first_support_layer,
+                            last_support_layer,
+                            landing: root_landings.len(),
+                        });
+                        root_landings.push(landing);
+                        break;
                     }
-                    let live_bytes = owned_bytes
-                        .saturating_add(vec_bytes(&roots))
-                        .saturating_add(vec_bytes(&root_landings))
-                        .saturating_add(landing_bytes)
-                        .saturating_add(landing.bytes);
-                    reserve_owned(&mut roots, 1, live_bytes)?;
-                    reserve_owned(
-                        &mut root_landings,
-                        1,
-                        live_bytes.saturating_add(vec_bytes(&roots)),
-                    )?;
-                    retained = retained.checked_add(landing.units).ok_or_else(|| {
-                        error(
-                            ManufacturingErrorCode::ResourceLimit,
-                            "part landing geometry accounting overflow",
-                        )
-                    })?;
-                    landing_bytes = landing_bytes.saturating_add(landing.bytes);
-                    roots.push(Root::Part {
-                        object_layer,
-                        first_support_layer,
-                        last_support_layer,
-                        landing: root_landings.len(),
-                    });
-                    root_landings.push(landing);
-                    break;
                 }
             }
         }
@@ -1755,6 +1825,8 @@ pub(super) fn realize(
             source_z_allowance_mm,
             requested: xy_clearance_mm,
             interface_thickness: interface_thickness_mm,
+            support_free_boxes,
+            overhang_threshold_deg,
             retained,
             owned_bytes,
             foreign_work,
@@ -4317,6 +4389,8 @@ mod tests {
                         xy_clearance_mm: 0.2,
                         z_gap_mm: 0.2,
                         interface_thickness_mm: 0.4,
+                        build_plate_only: false,
+                        overhang_threshold_deg: 45.0,
                     }
                 };
                 let schedule: Vec<_> = (0..=target as u32)
@@ -4358,6 +4432,7 @@ mod tests {
                             exposed: false,
                             connectors: Vec::new(),
                             overhangs: Vec::new(),
+                            ams_slot: None,
                         }],
                         region_coverage: super::super::empty_coverage(1.0),
                         skin_command_fits: Vec::new(),
@@ -4393,6 +4468,7 @@ mod tests {
                         recipe: &recipe,
                         nominal_height_mm: 0.2,
                         source_z_allowance_mm: 0.0,
+                        support_free_boxes: &[],
                     },
                     &mut (target + 1),
                     &cancel,
@@ -4459,6 +4535,7 @@ mod tests {
                 exposed: false,
                 connectors: Vec::new(),
                 overhangs: Vec::new(),
+                ams_slot: None,
             };
             let mut layers: Vec<_> = (0..5)
                 .map(|index| {
@@ -4743,6 +4820,7 @@ mod tests {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         }
     }
 
@@ -5138,6 +5216,7 @@ mod tests {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         });
         for nested in [false, true] {
             let required = vec![
@@ -5262,6 +5341,7 @@ mod tests {
                     exposed: false,
                     connectors: Vec::new(),
                     overhangs: Vec::new(),
+                    ams_slot: None,
                 })
                 .collect();
             let mut candidate = RasterCandidate {
@@ -5375,6 +5455,7 @@ mod tests {
                     exposed: false,
                     connectors: Vec::new(),
                     overhangs: Vec::new(),
+                    ams_slot: None,
                 })
             });
             for (left_end, right_start, connected) in [
@@ -5486,6 +5567,7 @@ mod tests {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         });
         for (reorientation, missing_anchor, limit) in [
             (false, false, 6.0),
@@ -5580,6 +5662,7 @@ mod tests {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         });
         let layer = region::HatchLayer {
             roof: None,
@@ -5916,6 +5999,7 @@ mod tests {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         }];
         let polygon = |points: Vec<(f64, f64)>| Polygon::new(geo::LineString::from(points), vec![]);
         for tip in [2.0, 2.0 - 0.00000001] {

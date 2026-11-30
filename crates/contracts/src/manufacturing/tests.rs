@@ -481,6 +481,8 @@ fn mechanical_capture_preserves_loaded_tool_flow_and_process_envelopes() {
                     xy_clearance_mm: 0.5,
                     z_gap_mm: 0.2,
                     interface_thickness_mm: 0.4,
+                    build_plate_only: false,
+                    overhang_threshold_deg: 45.0,
                 };
             }
             5 => {
@@ -1935,6 +1937,7 @@ fn plan() -> NormalizedPrintPlan {
                 exposed: false,
                 connectors: Vec::new(),
                 overhangs: Vec::new(),
+                ams_slot: None,
             }],
         }],
     }
@@ -2230,6 +2233,8 @@ fn profiles_reject_nonfinite_ranges_capabilities_flow_and_duplicate_components()
         xy_clearance_mm: 0.5,
         z_gap_mm: 0.2,
         interface_thickness_mm: 0.4,
+        build_plate_only: false,
+        overhang_threshold_deg: 45.0,
     };
     assert!(changed.validate().is_err());
     changed = valid.clone();
@@ -2392,6 +2397,8 @@ fn ordinary_axis_uses_scheduled_index_and_excludes_bridge_support_and_perimeters
         xy_clearance_mm: 0.3,
         z_gap_mm: 0.2,
         interface_thickness_mm: 0.2,
+        build_plate_only: false,
+        overhang_threshold_deg: 45.0,
     };
     let mut scheduled = segmented_plan(&[&[1], &[1]]);
     let first = &mut scheduled.layers[0];
@@ -2432,6 +2439,7 @@ fn ordinary_axis_uses_scheduled_index_and_excludes_bridge_support_and_perimeters
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         });
         if matches!(
             kind,
@@ -2800,6 +2808,7 @@ fn segmented_plan(segment_counts: &[&[usize]]) -> NormalizedPrintPlan {
                         exposed: false,
                         connectors: Vec::new(),
                         overhangs: Vec::new(),
+                        ams_slot: None,
                     })
                     .collect(),
             }
@@ -3081,6 +3090,8 @@ fn true_layer_height_and_support_ownership_are_not_nominal_grid_aliases() {
         xy_clearance_mm: 0.4,
         z_gap_mm: 0.15,
         interface_thickness_mm: 0.2,
+        build_plate_only: false,
+        overhang_threshold_deg: 45.0,
     };
     let mut mixed = plan();
     mixed.layers[0].paths.push(DepositionPath {
@@ -3094,6 +3105,7 @@ fn true_layer_height_and_support_ownership_are_not_nominal_grid_aliases() {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     });
     mixed.layers[0].region_coverage.support_area_mm2 = 1.0;
     mixed.layers[0]
@@ -3245,6 +3257,8 @@ fn durable_contact_gaps_enforce_minimum_and_real_interface_context() {
         xy_clearance_mm: 0.3,
         z_gap_mm: 0.25,
         interface_thickness_mm: 0.2,
+        build_plate_only: false,
+        overhang_threshold_deg: 45.0,
     };
     let mut scheduled = plan();
     scheduled.layers[0].z_mm = 5.25;
@@ -3315,6 +3329,8 @@ fn durable_contact_gaps_enforce_minimum_and_real_interface_context() {
         xy_clearance_mm: 0.3,
         z_gap_mm: 0.2,
         interface_thickness_mm: 0.2,
+        build_plate_only: false,
+        overhang_threshold_deg: 45.0,
     };
     admitted.validate(&data).unwrap();
     if let SupportPolicy::Breakaway { z_gap_mm, .. } = &mut data.recipe.supports {
@@ -3889,6 +3905,7 @@ fn separator_accounting_is_distinct_and_actual_centerlines_are_bijective() {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     });
     planned.validate(&intent()).unwrap();
     assert_eq!(
@@ -4052,6 +4069,7 @@ fn separator_bundle_requires_explicit_permission_and_consistent_source_binding()
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     });
     captured.verification.deposition_segments += 1;
     let rebind = |bundle: &mut ManufacturingBundle| {
@@ -4358,6 +4376,7 @@ fn varying_width_path() -> DepositionPath {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     }
 }
 
@@ -4751,6 +4770,8 @@ fn web_roof_requires_sparse_single_tool_object_material() {
         xy_clearance_mm: 0.5,
         z_gap_mm: 0.2,
         interface_thickness_mm: 0.4,
+        build_plate_only: false,
+        overhang_threshold_deg: 45.0,
     };
     bad.printer.capabilities.generated_supports = true;
     bad.validate().unwrap();
@@ -4902,6 +4923,7 @@ fn arc_wall(points: usize, radius: f64) -> DepositionPath {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     }
 }
 

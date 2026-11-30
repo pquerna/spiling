@@ -179,6 +179,7 @@ pub(super) fn hatch(
                     connectors: Vec::new(),
                     exposed: false,
                     overhangs: Vec::new(),
+                    ams_slot: None,
                 });
                 Ok(())
             };

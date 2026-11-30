@@ -269,6 +269,7 @@ pub(super) fn plan(
             exposed,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         });
     }
     // A section thinner than the minimum feature everywhere has no bead;

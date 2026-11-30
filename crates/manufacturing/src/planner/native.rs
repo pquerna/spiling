@@ -1877,6 +1877,7 @@ mod actual_deposition_tests {
                 }, },
                 paths: vec![DepositionPath {
                     material_domain: None,
+                    ams_slot: None,
                     kind,
                     owner: match kind { DepositionKind::BottomSkin => Some(spiling_contracts::manufacturing::DepositionOwner::MandatorySkin { skin: spiling_contracts::manufacturing::ProcessSkinKind::BottomSkin }), DepositionKind::TopSkin => Some(spiling_contracts::manufacturing::DepositionOwner::MandatorySkin { skin: spiling_contracts::manufacturing::ProcessSkinKind::TopSkin }), _ => None },
                     width: spiling_contracts::manufacturing::WidthProfile::Constant { width_mm: 0.5 },
@@ -1967,6 +1968,8 @@ mod actual_deposition_tests {
                         xy_clearance_mm: 0.2,
                         z_gap_mm: required,
                         interface_thickness_mm: 0.4,
+                        build_plate_only: false,
+                        overhang_threshold_deg: 45.0,
                     },
                     &mut spiling_geometry::GeometryWorkBudget::new(10_000),
                     &mut 0,

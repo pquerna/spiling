@@ -23,6 +23,7 @@ fn stroke(
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     }
 }
 

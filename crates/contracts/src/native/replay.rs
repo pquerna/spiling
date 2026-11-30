@@ -369,6 +369,7 @@ mod tests {
                 ],
                 support_slot: None,
                 support_interface_slot: Some(1),
+                occurrence_slots: Vec::new(),
                 flush_volumes_mm3: vec![0.0, 500.0, 500.0, 0.0],
                 prime_tower: Some(AmsPrimeTower {
                     origin_xy_mm: [10.0, 200.0],

@@ -29,6 +29,7 @@ fn scene(skin: ProcessSkinKind, axis: region::HatchAxis, hole: bool) -> Scene {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     };
     let mut previous = DepositionPath {
         material_domain: None,
@@ -41,6 +42,7 @@ fn scene(skin: ProcessSkinKind, axis: region::HatchAxis, hole: bool) -> Scene {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     };
     let mut contact = DepositionPath {
         material_domain: None,
@@ -53,6 +55,7 @@ fn scene(skin: ProcessSkinKind, axis: region::HatchAxis, hole: bool) -> Scene {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     };
     let mut fill = polygon![
         (x: 1.1, y: -2.0), (x: 4.0, y: -2.0),

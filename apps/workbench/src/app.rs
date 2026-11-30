@@ -1288,11 +1288,25 @@ impl eframe::App for Workbench {
                                     });
                                     return;
                                 }
+                                let mut gizmo_canvas = self
+                                    .occurrence
+                                    .filter(|_| {
+                                        current
+                                            && !self.state.busy
+                                            && layout_preview.is_none()
+                                            && self
+                                                .state
+                                                .project
+                                                .as_ref()
+                                                .is_some_and(|p| !p.read_only)
+                                    })
+                                    .map(crate::viewport::gizmo::Canvas::new);
                                 picked = self.viewport.show(
                                     ui,
                                     crate::viewport::Input {
                                         force: force_canvas.as_mut(),
                                         fastener: fastener_canvas.as_mut(),
+                                        gizmo: gizmo_canvas.as_mut(),
                                         mechanics: mechanics.clone(),
                                         inspection: inspection.clone(),
                                         project_id: self
@@ -1344,6 +1358,18 @@ impl eframe::App for Workbench {
                                     },
                                     frame,
                                 );
+                                if let Some(pose) = gizmo_canvas.and_then(|c| c.committed)
+                                    && let (Some(scene), Some(project), Some(occ_id)) =
+                                        (&self.state.display, &self.state.project, self.occurrence)
+                                {
+                                    self.queued_geometry = Some(GeometryCommand::SetInstancePose {
+                                        session_id: scene.summary.session_id.clone(),
+                                        base_revision: scene.summary.revision,
+                                        project_revision: project.revision,
+                                        occurrence_id: occ_id,
+                                        pose,
+                                    });
+                                }
                             },
                         );
                         if let Some(review) = &review {

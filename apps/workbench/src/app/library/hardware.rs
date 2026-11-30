@@ -606,6 +606,7 @@ impl Workbench {
                         route.family,
                         ConnectionFamily::Moonraker
                             | ConnectionFamily::PrusaLink
+                            | ConnectionFamily::OctoPrint
                             | ConnectionFamily::BambuDeveloperLan
                     ) {
                         ui.weak("Available in Review → Send to LAN printer. Saved credentials stay in the local credential store.");
@@ -673,6 +674,7 @@ impl Workbench {
                     family,
                     ConnectionFamily::Moonraker
                         | ConnectionFamily::PrusaLink
+                        | ConnectionFamily::OctoPrint
                         | ConnectionFamily::BambuDeveloperLan
                 ) {
                     ui.weak(match family {
@@ -681,6 +683,9 @@ impl Workbench {
                         }
                         ConnectionFamily::PrusaLink => {
                             "Endpoint example: 192.168.1.70 or https://mk4s.local (save your PrusaLink API key as the credential below after saving)."
+                        }
+                        ConnectionFamily::OctoPrint => {
+                            "Endpoint example: 192.168.1.80:5000 or https://octopi.local (save your OctoPrint API key as the credential below after saving)."
                         }
                         _ => {
                             "Endpoint example: 192.168.1.60 or 192.168.1.60:990. Put the printer serial number in Expected device identity and save the LAN access code as the credential."
@@ -994,7 +999,7 @@ fn connection_label(family: ConnectionFamily) -> &'static str {
         ConnectionFamily::BambuConnect => "Bambu Connect (not supported)",
         ConnectionFamily::BambuDeveloperLan => "Bambu developer LAN",
         ConnectionFamily::Moonraker => "Klipper / Moonraker",
-        ConnectionFamily::OctoPrint => "OctoPrint (not supported)",
+        ConnectionFamily::OctoPrint => "OctoPrint",
         ConnectionFamily::PrusaLink => "PrusaLink",
         ConnectionFamily::DevelopmentSimulator => "Development simulator (not production)",
     }

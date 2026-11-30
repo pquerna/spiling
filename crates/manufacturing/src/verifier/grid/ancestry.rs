@@ -1423,6 +1423,7 @@ mod tests {
                     arcs: Vec::new(),
                     connectors: Vec::new(),
                     overhangs: Vec::new(),
+                    ams_slot: None,
                 });
             }
             layers.push(layer);

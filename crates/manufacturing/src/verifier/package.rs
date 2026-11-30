@@ -547,7 +547,7 @@ pub fn verify_bambu_package(
             let has_switch = {
                 let mut cur = active;
                 layer.paths.iter().any(|p| {
-                    let s = cfg.slot_for_kind(p.kind);
+                    let s = cfg.slot_for_path(p);
                     let changed = s != cur;
                     cur = s;
                     changed
@@ -557,7 +557,7 @@ pub fn verify_bambu_package(
                 used.push(active);
             }
             for path in &layer.paths {
-                let slot = cfg.slot_for_kind(path.kind);
+                let slot = cfg.slot_for_path(path);
                 if !used.contains(&slot) {
                     used.push(slot);
                 }

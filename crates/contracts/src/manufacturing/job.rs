@@ -238,6 +238,23 @@ impl SingleExtruderJob {
             .insert(unload_at, LifecycleStep::AmsUnload);
         Ok(())
     }
+    /// Mutable reference to the configured Bambu AMS block, if enabled.
+    pub fn bambu_ams_mut(&mut self) -> Option<&mut BambuAms> {
+        let DeliveryPackage::BambuGcode3mf { ams, .. } = self.delivery.as_mut()?;
+        ams.as_mut()
+    }
+    /// Disable Bambu AMS and strip its `AmsLoad` / `AmsUnload` lifecycle steps.
+    pub fn disable_bambu_ams(&mut self) {
+        if let Some(DeliveryPackage::BambuGcode3mf { ams, .. }) = &mut self.delivery {
+            *ams = None;
+        }
+        self.lifecycle
+            .start
+            .retain(|s| !matches!(s, LifecycleStep::AmsLoad { .. }));
+        self.lifecycle
+            .end
+            .retain(|s| !matches!(s, LifecycleStep::AmsUnload));
+    }
     pub fn validate_declaration(&self) -> Result<(), ManufacturingError> {
         label(&self.machine_id)?;
         // Names the declared firmware; the program dialect is the printer's

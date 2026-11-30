@@ -11,7 +11,8 @@
 //! - `BoreFit` -> targeted vertical-bore radial compensation in `compensation.rs`
 //! - `CosmeticNoSeam` -> opposite-side seam direction in `schedule.rs` + `verifier`
 //! - `IronTop` -> targeted horizontal top-skin ironing in `exposure.rs`
-//! - `SupportFree` -> explicit refusal when a marked face requires breakaway support
+//! - `SupportFree` -> excludes support seeds touching the marked face box
+//!   while honestly reporting any resulting unheld overhang in Review.
 //! - `Reinforce` -> extra perimeter wall loops
 
 use crate::error;

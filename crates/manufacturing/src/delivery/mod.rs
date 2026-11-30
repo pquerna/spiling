@@ -151,7 +151,7 @@ fn layer_filament_lists(
         let has_switch = {
             let mut cur = active;
             layer.paths.iter().any(|p| {
-                let s = ams.slot_for_kind(p.kind);
+                let s = ams.slot_for_path(p);
                 let changed = s != cur;
                 cur = s;
                 changed
@@ -161,7 +161,7 @@ fn layer_filament_lists(
             used.push(active);
         }
         for path in &layer.paths {
-            let slot = ams.slot_for_kind(path.kind);
+            let slot = ams.slot_for_path(path);
             if !used.contains(&slot) {
                 used.push(slot);
             }

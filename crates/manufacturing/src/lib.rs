@@ -11,10 +11,11 @@ mod material;
 mod selection;
 mod timing;
 pub use material::{
-    ams_slot_from_selection, configure_bambu_ams_support_interface, create_default_intent,
-    create_material_intent, create_requested_intent, create_requested_intent_for_plate,
-    filament_selection, generic_selection, resolve_material_profile, resolve_tool_material_profile,
-    review_materials,
+    ams_slot_from_selection, configure_bambu_ams_occurrence_slots,
+    configure_bambu_ams_support_interface, create_default_intent, create_material_intent,
+    create_requested_intent, create_requested_intent_for_plate, filament_selection,
+    generic_selection, resolve_material_profile, resolve_tool_material_profile, review_materials,
+    set_bambu_ams_occurrence_slot,
 };
 pub use spiling_contracts::manufacturing::{QualityPreset, SupportChoice};
 pub mod planner;

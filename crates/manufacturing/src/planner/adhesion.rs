@@ -80,6 +80,7 @@ pub(super) fn plan(
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     };
     let mut added = Vec::new();
 

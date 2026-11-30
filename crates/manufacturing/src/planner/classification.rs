@@ -3477,6 +3477,7 @@ impl ClassifiedRegions {
                                     exposed: false,
                                     connectors: Vec::new(),
                                     overhangs: Vec::new(),
+                                    ams_slot: None,
                                 }],
                                 whole_rows: Vec::new(),
                                 process_interfaces: Vec::new(),
@@ -5335,6 +5336,7 @@ mod ownership_tests {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         });
         let mut workspace = super::super::support::AnchorWorkspace::default();
         let mut work = 0;
@@ -5441,6 +5443,7 @@ mod skin_bridge_tests {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         }
     }
 
@@ -5571,6 +5574,7 @@ mod skin_bridge_tests {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         })
         .to_vec();
         previous.push(DepositionPath {
@@ -5587,6 +5591,7 @@ mod skin_bridge_tests {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         });
         let required = vec![DepositionPath {
             material_domain: None,
@@ -5602,6 +5607,7 @@ mod skin_bridge_tests {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         }];
         let mut workspace = AnchorWorkspace::default();
         let mut work = 0;
@@ -5761,6 +5767,7 @@ mod split_skin_tests {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         };
         let layer = region::HatchLayer {
             roof: None,
@@ -5969,6 +5976,7 @@ mod split_skin_tests {
                         exposed: false,
                         connectors: Vec::new(),
                         overhangs: Vec::new(),
+                        ams_slot: None,
                     }
                 };
                 let mut previous = vec![

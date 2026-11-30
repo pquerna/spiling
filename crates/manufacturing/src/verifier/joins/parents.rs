@@ -644,6 +644,7 @@ mod tests {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         };
         let base = MaterialConstructionRole::FunctionalBase;
         let region = MaterialConstructionRole::FunctionalRegion;

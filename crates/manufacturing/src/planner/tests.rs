@@ -41,6 +41,7 @@ fn image_contact_floor_separates_native_anchor_bootstrap_from_real_contact_deman
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     };
     let previous = stroke(0.3, [4.399999, 4.6], DepositionKind::Perimeter);
     let contact = stroke(-0.5, [4.1, 4.399999], DepositionKind::SupportInterface);
@@ -1010,6 +1011,7 @@ fn deposited_footprint_holes_and_sparse_void_are_real_anchor_gaps() {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         },
         DepositionPath {
             material_domain: None,
@@ -1022,6 +1024,7 @@ fn deposited_footprint_holes_and_sparse_void_are_real_anchor_gaps() {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         },
     ];
     let gaps = query
@@ -1055,6 +1058,7 @@ fn deposited_footprint_holes_and_sparse_void_are_real_anchor_gaps() {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     }];
     let gaps = query
         .gaps(
@@ -1130,6 +1134,7 @@ fn exact_deposited_capsules_keep_curved_caps_and_bounded_work() {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     }];
     let gaps = query
         .gaps(
@@ -1197,6 +1202,7 @@ fn support_raster_wall_center_entry_has_positive_previous_bead_overlap() {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     });
     let tangent = query
         .gaps(
@@ -1250,6 +1256,7 @@ fn lower_interface_capsules_do_not_forge_direct_previous_layer_anchors() {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     }];
     let contact = [DepositionPath {
         material_domain: None,
@@ -1262,6 +1269,7 @@ fn lower_interface_capsules_do_not_forge_direct_previous_layer_anchors() {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     }];
     let mut query = super::support::AnchorWorkspace::default();
     let cancel = AtomicBool::new(false);

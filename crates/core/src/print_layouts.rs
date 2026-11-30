@@ -212,6 +212,8 @@ pub(crate) fn apply(
                     )
                 }) {
                     layout.manufacturing_intent = None;
+                } else {
+                    prune_intent_occurrences(&mut layout.manufacturing_intent, |_| false);
                 }
             }
             snapshot.focused_layout = layout.layout_id.clone();
@@ -361,10 +363,52 @@ pub(crate) fn apply(
                     .expect("checked source part");
                 snapshot.layouts[b].occurrences.insert(id, row);
             }
+            let remaining = snapshot.layouts[a]
+                .occurrences
+                .keys()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>();
+            prune_intent_occurrences(&mut snapshot.layouts[a].manufacturing_intent, |id| {
+                remaining.contains(&id)
+            });
             snapshot.focused_layout = original_focus;
         }
     }
     Ok(())
+}
+
+pub(crate) fn prune_intent_occurrences(
+    intent: &mut Option<Arc<spiling_contracts::manufacturing::ManufacturingIntent>>,
+    keep: impl Fn(OccurrenceId) -> bool,
+) {
+    let Some(existing) = intent.as_ref() else {
+        return;
+    };
+    let stale_rules = existing
+        .recipe
+        .face_rules
+        .iter()
+        .any(|r| !keep(r.occurrence_id));
+    let stale_ams = match &existing.printer.workflow {
+        spiling_contracts::manufacturing::JobWorkflow::CompleteMarlin { job } => job
+            .bambu_ams()
+            .is_some_and(|ams| ams.occurrence_slots.iter().any(|s| !keep(s.occurrence_id))),
+        _ => false,
+    };
+    if !stale_rules && !stale_ams {
+        return;
+    }
+    let Some(mut_intent) = intent.as_mut() else {
+        return;
+    };
+    let owned = Arc::make_mut(mut_intent);
+    owned.recipe.face_rules.retain(|r| keep(r.occurrence_id));
+    if let spiling_contracts::manufacturing::JobWorkflow::CompleteMarlin { job } =
+        &mut owned.printer.workflow
+        && let Some(ams) = job.bambu_ams_mut()
+    {
+        ams.occurrence_slots.retain(|s| keep(s.occurrence_id));
+    }
 }
 fn prune(snapshot: &mut Snapshot) {
     let used: std::collections::BTreeSet<_> = snapshot

@@ -93,6 +93,7 @@ fn support_path(points: &[[f64; 2]], bottom: f64, top: f64, shift: f64) -> Depos
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     }
 }
 

@@ -384,6 +384,7 @@ pub(super) fn plan_top_ironing(
                     arcs: Vec::new(),
                     connectors: Vec::new(),
                     overhangs: Vec::new(),
+                    ams_slot: None,
                 });
             }
             v += iron.spacing_mm;

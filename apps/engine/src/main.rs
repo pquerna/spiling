@@ -1119,6 +1119,27 @@ impl manufacturing_server::Manufacturing for Service {
                             timeout,
                         )
                     }
+                    PrinterDeliveryTarget::OctoPrint { target, api_key } => {
+                        let program_bytes = asset.program.to_vec().map_err(|error| {
+                            spiling_contracts::manufacturing::ManufacturingError::new(
+                                spiling_contracts::manufacturing::ManufacturingErrorCode::Io,
+                                format!("could not decode program stream for LAN delivery: {error}"),
+                            )
+                        })?;
+                        let sub = prepare_octoprint_submission(
+                            &target,
+                            &inspection.report,
+                            &cmd.filename,
+                            &program_bytes,
+                        )?;
+                        if cancel_blocking.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Err(spiling_contracts::manufacturing::ManufacturingError::new(
+                                spiling_contracts::manufacturing::ManufacturingErrorCode::Cancelled,
+                                "LAN printer delivery cancelled before transmission",
+                            ));
+                        }
+                        execute_octoprint_submission(&target, &sub, &api_key, timeout)
+                    }
                 };
                 receipt.validate()?;
                 Ok(receipt)

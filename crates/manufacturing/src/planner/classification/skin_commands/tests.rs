@@ -54,6 +54,7 @@ fn paths() -> Vec<DepositionPath> {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     }]
 }
 fn select(domain: &SkinCommandFitDomain, paths: &[DepositionPath]) -> Option<[[f64; 3]; 2]> {
@@ -180,6 +181,7 @@ fn minimum_skin_cannot_leave_a_positive_subminimum_regional_remainder() {
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     });
     assert!(select(&domain(), &paths).is_none());
     let mut alternate = domain();
@@ -267,6 +269,7 @@ fn minimum_skin_searches_shorter_permitted_lengths_to_preserve_regional_material
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     });
     let fitted = select(&domain, &paths).unwrap();
     assert!(fitted[0][0] <= 0.0 && fitted[1][0] >= 0.010);
@@ -290,6 +293,7 @@ fn regional_reservation_consumes_complete_actual_stroke_without_a_zero_command_t
         exposed: false,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     });
     let original = [
         project_xyz6_point_mm(paths[1].points_mm[0]).unwrap(),

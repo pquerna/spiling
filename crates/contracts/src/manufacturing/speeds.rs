@@ -558,6 +558,7 @@ mod tests {
                 last: 3,
                 band: 3,
             }],
+            ams_slot: None,
         };
         path.validate_overhangs().unwrap();
         path.rotate_closed(2).unwrap();

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: OSL-3.0
 
 //! Deterministic process resolution before native planning. Catalogs are inert.
-use spiling_contracts::manufacturing::*;
+use spiling_contracts::{geometry::OccurrenceId, manufacturing::*};
 mod review;
 pub use review::review_materials;
 
@@ -834,6 +834,7 @@ pub fn configure_bambu_ams_support_interface(
         slots,
         support_slot: None,
         support_interface_slot: Some(1),
+        occurrence_slots: Vec::new(),
         flush_volumes_mm3,
         prime_tower: Some(prime_tower),
         // Auto-enable flush-into-infill on multi-perimeter opaque parts (>= 2 walls)
@@ -852,6 +853,234 @@ pub fn configure_bambu_ams_support_interface(
     job.enable_bambu_ams(ams)?;
     resolved.validate()?;
     Ok(resolved)
+}
+
+const DEFAULT_AMS_PALETTE_SRGB: [[u8; 3]; 4] = [
+    [224, 224, 224],
+    [45, 125, 210],
+    [217, 83, 79],
+    [76, 175, 80],
+];
+
+fn primary_ams_slot(resolved: &ManufacturingIntent, job: &SingleExtruderJob) -> AmsSlot {
+    let primary_family = resolved.material_profile.as_ref().map_or_else(
+        || "pla".to_string(),
+        |p| p.selection.profile.material.polymer_family.clone(),
+    );
+    let primary_colour = resolved
+        .material_profile
+        .as_ref()
+        .and_then(|p| p.selection.display_srgb);
+    let primary_flush_flow = resolved
+        .effective_max_volumetric_flow_mm3_s()
+        .clamp(0.5, 12.0);
+    AmsSlot {
+        polymer_family: primary_family,
+        display_srgb: primary_colour,
+        filament_diameter_mm: resolved.recipe.filament_diameter_mm,
+        nozzle_temperature_c: job.nozzle_temperature_c,
+        first_layer_nozzle_temperature_c: job.first_layer_nozzle_temperature_c,
+        flush_temperature_c: job
+            .nozzle_temperature_c
+            .max(job.first_layer_nozzle_temperature_c),
+        flush_volumetric_speed_mm3_s: primary_flush_flow,
+    }
+}
+
+fn place_default_prime_tower(
+    resolved: &ManufacturingIntent,
+    job: &SingleExtruderJob,
+    occupied_xy: &[([f64; 2], [f64; 2])],
+) -> Result<AmsPrimeTower, ManufacturingError> {
+    let mut obstacles = occupied_xy.to_vec();
+    obstacles.push((
+        [
+            job.prime_start_mm[0].min(job.prime_end_mm[0]),
+            job.prime_start_mm[1].min(job.prime_end_mm[1]),
+        ],
+        [
+            job.prime_start_mm[0].max(job.prime_end_mm[0]),
+            job.prime_start_mm[1].max(job.prime_end_mm[1]),
+        ],
+    ));
+    let tower_speed = resolved
+        .recipe
+        .print_speed_mm_s
+        .min(resolved.printer.max_print_feed_mm_s);
+    BambuAms::place_prime_tower(
+        &resolved.printer,
+        &obstacles,
+        [35.0, 35.0],
+        resolved.recipe.bead_width_mm,
+        20.0,
+        tower_speed,
+        5.0,
+    )
+    .ok_or_else(|| {
+        ManufacturingError::new(
+            ManufacturingErrorCode::InvalidSpecification,
+            "no free build-plate corner fits the AMS prime tower clear of parts and bed exclusions",
+        )
+    })
+}
+
+/// Configure per-occurrence multi-color Bambu Lab AMS model filament slots.
+///
+/// `extra_slots` supplies explicit material definitions for slots `1..=K` when
+/// provided; any slot index referenced by `assignments` beyond `extra_slots`
+/// inherits the primary job's polymer and thermal bounds with a distinct display
+/// colour. Preserves any existing `support_slot` / `support_interface_slot` and
+/// automatically places a prime tower clear of `occupied_xy`.
+pub fn configure_bambu_ams_occurrence_slots(
+    current: &ManufacturingIntent,
+    extra_slots: &[MaterialProfileSelection],
+    assignments: &[AmsOccurrenceSlot],
+    occupied_xy: &[([f64; 2], [f64; 2])],
+) -> Result<ManufacturingIntent, ManufacturingError> {
+    current.validate()?;
+    let mut resolved = current.clone();
+    let JobWorkflow::CompleteMarlin { job } = &resolved.printer.workflow else {
+        return Err(ManufacturingError::new(
+            ManufacturingErrorCode::UnsupportedCapability,
+            "single-nozzle Bambu AMS requires a complete Bambu single-extruder job",
+        ));
+    };
+    if job.bambu_series().is_none() {
+        return Err(ManufacturingError::new(
+            ManufacturingErrorCode::UnsupportedCapability,
+            "single-nozzle Bambu AMS requires a Bambu Lab .gcode.3mf delivery setup",
+        ));
+    }
+    let existing = job.bambu_ams().cloned();
+    let max_assigned_slot = assignments
+        .iter()
+        .map(|entry| usize::from(entry.slot))
+        .max()
+        .unwrap_or(0);
+    let max_support_slot = existing
+        .as_ref()
+        .and_then(|ams| {
+            [ams.support_slot, ams.support_interface_slot]
+                .into_iter()
+                .flatten()
+                .map(usize::from)
+                .max()
+        })
+        .unwrap_or(0);
+    let required_slots = (max_assigned_slot.max(max_support_slot) + 1)
+        .max(1 + extra_slots.len())
+        .max(existing.as_ref().map_or(0, |ams| ams.slots.len()));
+    let has_non_primary_occurrence = assignments.iter().any(|entry| entry.slot > 0);
+    let has_support_ams = existing
+        .as_ref()
+        .is_some_and(|ams| ams.support_slot.is_some() || ams.support_interface_slot.is_some());
+
+    if !has_non_primary_occurrence && !has_support_ams && extra_slots.is_empty() {
+        let JobWorkflow::CompleteMarlin { job } = &mut resolved.printer.workflow else {
+            unreachable!()
+        };
+        job.disable_bambu_ams();
+        resolved.validate()?;
+        return Ok(resolved);
+    }
+
+    let slot_count = required_slots.max(2);
+    if slot_count > MAX_AMS_SLOTS {
+        return Err(ManufacturingError::new(
+            ManufacturingErrorCode::InvalidSpecification,
+            format!("Bambu AMS supports at most {MAX_AMS_SLOTS} slots"),
+        ));
+    }
+    let slot0 = primary_ams_slot(&resolved, job);
+    let mut slots = Vec::with_capacity(slot_count);
+    slots.push(slot0.clone());
+    for idx in 1..slot_count {
+        if let Some(sel) = extra_slots.get(idx - 1) {
+            slots.push(ams_slot_from_selection(sel.clone(), &resolved.printer)?);
+        } else if let Some(prev) = existing.as_ref().and_then(|ams| ams.slots.get(idx)) {
+            slots.push(prev.clone());
+        } else {
+            let mut copy = slot0.clone();
+            copy.display_srgb =
+                Some(DEFAULT_AMS_PALETTE_SRGB[idx % DEFAULT_AMS_PALETTE_SRGB.len()]);
+            slots.push(copy);
+        }
+    }
+    let prime_tower = match existing.as_ref().and_then(|ams| ams.prime_tower) {
+        Some(tower) if tower.validate(&resolved.printer).is_ok() => tower,
+        _ => place_default_prime_tower(&resolved, job, occupied_xy)?,
+    };
+    let mut cleaned: Vec<AmsOccurrenceSlot> = assignments
+        .iter()
+        .copied()
+        .filter(|entry| entry.slot > 0)
+        .collect();
+    cleaned.sort_by_key(|entry| entry.occurrence_id.get());
+    cleaned.dedup_by_key(|entry| entry.occurrence_id);
+
+    let flush_volumes_mm3 = BambuAms::default_flush_matrix(&slots);
+    let ams = BambuAms {
+        slots,
+        support_slot: existing.as_ref().and_then(|a| a.support_slot),
+        support_interface_slot: existing.as_ref().and_then(|a| a.support_interface_slot),
+        occurrence_slots: cleaned,
+        flush_volumes_mm3,
+        prime_tower: Some(prime_tower),
+        flush_into_infill: existing
+            .as_ref()
+            .map_or(resolved.recipe.perimeter_count >= 2, |a| {
+                a.flush_into_infill
+            }),
+        flush_into_support: existing.as_ref().is_none_or(|a| a.flush_into_support),
+    };
+    let JobWorkflow::CompleteMarlin { job } = &mut resolved.printer.workflow else {
+        unreachable!()
+    };
+    job.enable_bambu_ams(ams)?;
+    resolved.validate()?;
+    Ok(resolved)
+}
+
+/// Assign or clear the Bambu AMS model filament slot for a single occurrence.
+pub fn set_bambu_ams_occurrence_slot(
+    current: &ManufacturingIntent,
+    occurrence_id: OccurrenceId,
+    slot: u8,
+    slot_selection: Option<MaterialProfileSelection>,
+    occupied_xy: &[([f64; 2], [f64; 2])],
+) -> Result<ManufacturingIntent, ManufacturingError> {
+    let mut assignments: Vec<AmsOccurrenceSlot> = match &current.printer.workflow {
+        JobWorkflow::CompleteMarlin { job } => job
+            .bambu_ams()
+            .map(|ams| ams.occurrence_slots.clone())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    assignments.retain(|entry| entry.occurrence_id != occurrence_id);
+    if slot > 0 {
+        assignments.push(AmsOccurrenceSlot {
+            occurrence_id,
+            slot,
+        });
+    }
+    let mut updated =
+        configure_bambu_ams_occurrence_slots(current, &[], &assignments, occupied_xy)?;
+    if let Some(selection) = slot_selection
+        && slot > 0
+    {
+        let ams_slot = ams_slot_from_selection(selection, &updated.printer)?;
+        let JobWorkflow::CompleteMarlin { job } = &mut updated.printer.workflow else {
+            unreachable!()
+        };
+        if let Some(ams) = job.bambu_ams_mut()
+            && usize::from(slot) < ams.slots.len()
+        {
+            ams.slots[usize::from(slot)] = ams_slot;
+            ams.flush_volumes_mm3 = BambuAms::default_flush_matrix(&ams.slots);
+        }
+        updated.validate()?;
+    }
+    Ok(updated)
 }
 
 #[cfg(test)]

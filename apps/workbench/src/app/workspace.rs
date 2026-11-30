@@ -401,6 +401,78 @@ impl Workbench {
                         });
                     }
                 });
+                if let (Some(project), Some(hello)) = (&self.state.project, &self.state.hello)
+                    && let Some(intent_arc) = &self.state.manufacturing.intent
+                    && matches!(
+                        &intent_arc.printer.workflow,
+                        spiling_contracts::manufacturing::JobWorkflow::CompleteMarlin { job }
+                            if job.bambu_series().is_some()
+                    )
+                {
+                    let (current_slot, slot_count) = match &intent_arc.printer.workflow {
+                        spiling_contracts::manufacturing::JobWorkflow::CompleteMarlin { job } => {
+                            if let Some(ams) = job.bambu_ams() {
+                                (
+                                    ams.slot_for_occurrence(occurrence.occurrence_id),
+                                    ams.slots.len().clamp(4, 16),
+                                )
+                            } else {
+                                (0u8, 4usize)
+                            }
+                        }
+                        _ => (0u8, 4usize),
+                    };
+                    let mut chosen = current_slot;
+                    ui.horizontal(|ui| {
+                        ui.label("AMS filament slot");
+                        egui::ComboBox::from_id_salt("occurrence-ams-slot")
+                            .selected_text(if chosen == 0 {
+                                "Slot 1 (Primary)".to_owned()
+                            } else {
+                                format!("Slot {}", usize::from(chosen) + 1)
+                            })
+                            .show_ui(ui, |ui| {
+                                for idx in 0..slot_count {
+                                    let slot_u8 = idx as u8;
+                                    let text = if idx == 0 {
+                                        "Slot 1 (Primary)".to_owned()
+                                    } else {
+                                        format!("Slot {}", idx + 1)
+                                    };
+                                    ui.selectable_value(&mut chosen, slot_u8, text);
+                                }
+                            });
+                    });
+                    if chosen != current_slot {
+                        let occupied_xy: Vec<([f64; 2], [f64; 2])> = scene
+                            .occurrences
+                            .iter()
+                            .filter_map(|o| {
+                                let b = scene.occurrence_bounds(o)?;
+                                Some(([b.min[0], b.min[1]], [b.max[0], b.max[1]]))
+                            })
+                            .collect();
+                        match intent_arc.set_bambu_ams_occurrence_slot(
+                            occurrence.occurrence_id,
+                            chosen,
+                            &occupied_xy,
+                        ) {
+                            Ok(updated) => {
+                                self.queued_manufacturing = Some(
+                                    spiling_contracts::manufacturing::ManufacturingCommand::SetIntent {
+                                        layout_id: project.layout_id.clone(),
+                                        session_id: hello.session_id.clone(),
+                                        base_revision: project.revision,
+                                        intent: std::sync::Arc::new(updated),
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                self.local_problem = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
             },
         );
         if let Some(inspection) = &self.state.inspection

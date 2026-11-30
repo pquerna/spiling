@@ -1942,6 +1942,7 @@ fn emit(
     *segments += additional;
     paths.push(DepositionPath {
         material_domain: None,
+        ams_slot: None,
         kind: DepositionKind::SparseFill,
         width: WidthProfile::Constant { width_mm: width },
         physical_z_mm,
@@ -2527,6 +2528,7 @@ mod tests {
     fn road(points: &[[f64; 2]], z: f64, kind: DepositionKind) -> DepositionPath {
         DepositionPath {
             material_domain: None,
+            ams_slot: None,
             kind,
             width: WidthProfile::Constant { width_mm: 0.45 },
             physical_z_mm: [z - 0.2, z],

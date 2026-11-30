@@ -22,6 +22,10 @@ pub enum PrinterDeliveryTarget {
         target: PrusaLinkTarget,
         api_key: String,
     },
+    OctoPrint {
+        target: OctoPrintTarget,
+        api_key: String,
+    },
 }
 
 fn validate_api_key(label: &str, key: &str) -> Result<(), String> {
@@ -115,6 +119,21 @@ impl TryFrom<rpc::SendToPrinterRequest> for SendToPrinterCommand {
                     api_key: p.api_key,
                 }
             }
+            rpc::send_to_printer_request::Target::OctoPrint(o) => {
+                let port = u16::try_from(o.port).map_err(|_| "OctoPrint port out of u16 range")?;
+                validate_api_key("OctoPrint", &o.api_key)?;
+                let target = OctoPrintTarget {
+                    host: o.host,
+                    port,
+                    start_print: o.start_print,
+                    use_tls: o.use_tls,
+                };
+                target.validate().map_err(|e| e.to_string())?;
+                PrinterDeliveryTarget::OctoPrint {
+                    target,
+                    api_key: o.api_key,
+                }
+            }
         };
         if value.filename.trim().is_empty() || value.filename.len() > 128 {
             return Err("delivery filename must be 1..=128 characters".into());
@@ -185,6 +204,17 @@ impl TryFrom<SendToPrinterCommand> for rpc::SendToPrinterRequest {
                     api_key,
                 })
             }
+            PrinterDeliveryTarget::OctoPrint { target: o, api_key } => {
+                o.validate().map_err(|e| e.to_string())?;
+                validate_api_key("OctoPrint", &api_key)?;
+                rpc::send_to_printer_request::Target::OctoPrint(rpc::OctoPrintDeliveryTarget {
+                    host: o.host,
+                    port: u32::from(o.port),
+                    start_print: o.start_print,
+                    use_tls: o.use_tls,
+                    api_key,
+                })
+            }
         };
         Ok(Self {
             parent: format!("sessions/{}", value.session_id.as_str()),
@@ -211,6 +241,7 @@ impl TryFrom<rpc::SubmissionReceipt> for SubmissionReceipt {
                 LanDeliveryProtocol::KlipperMoonrakerHttp
             }
             rpc::LanDeliveryProtocol::PrusaLinkHttp => LanDeliveryProtocol::PrusaLinkHttp,
+            rpc::LanDeliveryProtocol::OctoPrintHttp => LanDeliveryProtocol::OctoPrintHttp,
         };
         let outcome = match rpc::SubmissionOutcome::try_from(value.outcome)
             .map_err(|_| "unknown submission outcome")?
@@ -254,6 +285,9 @@ impl TryFrom<SubmissionReceipt> for rpc::SubmissionReceipt {
                 }
                 LanDeliveryProtocol::PrusaLinkHttp => {
                     rpc::LanDeliveryProtocol::PrusaLinkHttp as i32
+                }
+                LanDeliveryProtocol::OctoPrintHttp => {
+                    rpc::LanDeliveryProtocol::OctoPrintHttp as i32
                 }
             },
             outcome: match value.outcome {

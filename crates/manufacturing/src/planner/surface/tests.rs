@@ -361,6 +361,7 @@ fn actual_first_wall_diagnostics_detect_displaced_lobes_with_identical_extrema()
                     exposed: false,
                     connectors: Vec::new(),
                     overhangs: Vec::new(),
+                    ams_slot: None,
                 });
                 boundary += 1;
             }

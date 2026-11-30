@@ -664,6 +664,7 @@ enum LanDeliveryProtocol {
   LAN_DELIVERY_PROTOCOL_BAMBU_LAN_FTPS_MQTT = 1;
   LAN_DELIVERY_PROTOCOL_KLIPPER_MOONRAKER_HTTP = 2;
   LAN_DELIVERY_PROTOCOL_PRUSA_LINK_HTTP = 3;
+  LAN_DELIVERY_PROTOCOL_OCTO_PRINT_HTTP = 4;
 }
 enum SubmissionOutcome {
   SUBMISSION_OUTCOME_UNSPECIFIED = 0;
@@ -699,6 +700,13 @@ message PrusaLinkDeliveryTarget {
   bool use_tls = 5;
   string api_key = 6;
 }
+message OctoPrintDeliveryTarget {
+  string host = 1;
+  uint32 port = 2;
+  bool start_print = 3;
+  bool use_tls = 4;
+  string api_key = 5;
+}
 message SendToPrinterRequest {
   string parent = 1;
   string layout_id = 2;
@@ -709,6 +717,7 @@ message SendToPrinterRequest {
     MoonrakerDeliveryTarget moonraker = 6;
     BambuLanDeliveryTarget bambu_lan = 7;
     PrusaLinkDeliveryTarget prusa_link = 8;
+    OctoPrintDeliveryTarget octo_print = 9;
   }
 }
 message SubmissionReceipt {

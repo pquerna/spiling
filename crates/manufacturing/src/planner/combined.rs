@@ -928,6 +928,7 @@ fn align_to_landing(
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         });
     }
     Ok(result)

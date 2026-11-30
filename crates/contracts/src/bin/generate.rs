@@ -477,6 +477,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Declarations::visit::<BambuLanTarget>,
         Declarations::visit::<MoonrakerTarget>,
         Declarations::visit::<PrusaLinkTarget>,
+        Declarations::visit::<OctoPrintTarget>,
+        Declarations::visit::<AmsOccurrenceSlot>,
         Declarations::visit::<SubmissionReceipt>,
         Declarations::visit::<OrientationGoal>,
         Declarations::visit::<OrientationProposal>,

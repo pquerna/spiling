@@ -900,6 +900,7 @@ mod tests {
                 slots,
                 support_slot: None,
                 support_interface_slot: Some(1),
+                occurrence_slots: Vec::new(),
                 flush_volumes_mm3: flush,
                 prime_tower: None,
                 flush_into_infill: false,

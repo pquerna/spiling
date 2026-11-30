@@ -296,6 +296,7 @@ pub(super) fn construct(
                 exposed: false,
                 connectors: Vec::new(),
                 overhangs: Vec::new(),
+                ams_slot: None,
             });
         }
     }

@@ -20,6 +20,8 @@ export type AdhesionSummary = { skirt_paths: number, skirt_loops_outside_envelop
  */
 brim_islands: number, brim_paths: number, brim_loops_outside_envelope: number, };
 
+export type AmsOccurrenceSlot = { occurrence_id: OccurrenceId, slot: number, };
+
 export type AmsPrimeTower = {
 /**
  * Minimum XY corner on the build plate (mm).
@@ -200,6 +202,11 @@ support_slot?: number,
  * Optional dedicated AMS slot for support interface paths (`DepositionKind::SupportInterface`).
  */
 support_interface_slot?: number,
+/**
+ * Optional per-occurrence model filament slot assignments. Occurrences not
+ * listed default to slot 0 (primary job material).
+ */
+occurrence_slots?: Array<AmsOccurrenceSlot>,
 /**
  * Row-major `N × N` flush volume matrix (mm³): entry `from * N + to` is the
  * minimum chute flush volume when switching from slot `from` to slot `to`.
@@ -448,7 +455,12 @@ connectors?: Array<ConnectorRun>,
  * overhangs the previous layer's material, driving graduated overhang speed
  * slowdown, overhang cooling fan boost, and inner-first wall precedence.
  */
-overhangs?: Array<OverhangRun>, };
+overhangs?: Array<OverhangRun>,
+/**
+ * Optional AMS filament slot override (`0..=15`) for multi-color per-occurrence
+ * model paths. Omitted when primary slot 0 or non-AMS.
+ */
+ams_slot?: number, };
 
 export type DiaphragmPolygonMm = { outer: Array<[number, number]>, holes: Array<Array<[number, number]>>, };
 
@@ -716,7 +728,7 @@ export type JobWorkflow = { "kind": "diagnostic_body_only" } | { "kind": "comple
 
 export type KernelIdentity = { name: string, version: string, revision: string, };
 
-export type LanDeliveryProtocol = "bambu_lan_ftps_mqtt" | "klipper_moonraker_http" | "prusa_link_http";
+export type LanDeliveryProtocol = "bambu_lan_ftps_mqtt" | "klipper_moonraker_http" | "prusa_link_http" | "octo_print_http";
 
 export type LayerCycle = { slots: Array<OpticalSlot>, phase_slot: number, origin_z_mm: number, };
 
@@ -1152,6 +1164,24 @@ export type OccurrenceMaterialAssignment = { occurrence_id: OccurrenceId,
 tool_id: string | null, interior: InteriorToolBinding | null, material: OccurrenceMaterial, work_envelope_mm: AabbMm, };
 
 export type OccurrenceRecord = { occurrence_id: OccurrenceId, definition_id: DefinitionId, pose: RigidPoseMm, };
+
+export type OctoPrintTarget = {
+/**
+ * OctoPrint LAN IP address (RFC 1918 / ULA / link-local / loopback) or `.local` hostname.
+ */
+host: string,
+/**
+ * OctoPrint HTTP(S) port (typically 80, 443, or 5000).
+ */
+port: number,
+/**
+ * Select and start printing immediately after upload (`select=true&print=true`).
+ */
+start_print: boolean,
+/**
+ * Connect over HTTPS (TLS) instead of plain HTTP.
+ */
+use_tls: boolean, };
 
 export type OperationView = { name: string, done: boolean, state_version: string, state: string, create_time: string | null, update_time: string | null, end_time: string | null, phase: string, completed_units: number, total_units: number, input_revision: string, outputs: Array<ArtifactView>, error_code: number | null, error_message: string | null, };
 
@@ -1802,7 +1832,15 @@ export type SupportChoice = "automatic" | "off";
 
 export type SupportClearanceScope = "continuous_target_outer_occupancy";
 
-export type SupportPolicy = { "kind": "disabled" } | { "kind": "breakaway", density: number, xy_clearance_mm: number, z_gap_mm: number, interface_thickness_mm: number, };
+export type SupportPolicy = { "kind": "disabled" } | { "kind": "breakaway", density: number, xy_clearance_mm: number, z_gap_mm: number, interface_thickness_mm: number,
+/**
+ * Restrict support roots strictly to the build plate (never root on lower part faces).
+ */
+build_plate_only: boolean,
+/**
+ * Overhang threshold angle measured from vertical in degrees (`15.0..=80.0`, default `45.0`).
+ */
+overhang_threshold_deg: number, };
 
 export type SurfaceColorConstruction = { occurrence_id: OccurrenceId, definition_id: DefinitionId, source_hash: SourceHash, faces: Array<SurfaceColorFace>, shell: OccurrenceMaterial, white_material_id: string, optical_origin: OpticalConstructionOrigin | null, };
 

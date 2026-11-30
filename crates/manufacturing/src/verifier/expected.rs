@@ -571,7 +571,7 @@ impl<'a> Expected<'a> {
         let pwm = speeds::path_fan_pwm(policy, speed_role, layer, fan_blend);
         let mut n = 0;
         if let Some(ams) = self.bambu_ams {
-            let needed = ams.slot_for_kind(p.kind);
+            let needed = ams.slot_for_path(p);
             if needed != self.ams_active_slot {
                 self.prefix[n] = Some(Action::AmsSwitch {
                     from: self.ams_active_slot,

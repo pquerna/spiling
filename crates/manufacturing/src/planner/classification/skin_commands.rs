@@ -1008,6 +1008,7 @@ fn reserve_regional_material(
                 exposed: false,
                 connectors: Vec::new(),
                 overhangs: Vec::new(),
+                ams_slot: None,
             };
             remainder.points_mm[low_index][along] = fitted_span[1];
             paths.push(remainder);

@@ -162,6 +162,11 @@ enum Operation {
     Infill(Option<SparseInfillPolicy>, Option<f64>),
     AddFaceRule(SemanticFaceRule),
     ClearFaceRules,
+    AmsOccurrenceSlot(OccurrenceId, u8),
+    SupportTuning {
+        build_plate_only: Option<bool>,
+        overhang_threshold_deg: Option<f64>,
+    },
     EvaluateAlternative(Arc<ManufacturingIntent>),
     EvaluateOption(SourceHash),
     ListOptions,
@@ -1166,6 +1171,68 @@ pub fn parse(
                     filename,
                 });
             }
+            Some("--send-octoprint") => {
+                let raw = text(&mut args, "--send-octoprint <[http(s)://]host[:port]>")?;
+                let (use_tls, rest, default_port) = if let Some(r) = raw.strip_prefix("https://") {
+                    (true, r.trim_end_matches('/'), 443u16)
+                } else if let Some(r) = raw.strip_prefix("http://") {
+                    (false, r.trim_end_matches('/'), 80u16)
+                } else {
+                    (false, raw.trim_end_matches('/'), 80u16)
+                };
+                let (host, port) = if let Some((h, p)) = rest.rsplit_once(':') {
+                    (h.to_owned(), p.parse::<u16>()?)
+                } else {
+                    (rest.to_owned(), default_port)
+                };
+                let target = OctoPrintTarget {
+                    host,
+                    port,
+                    start_print: send_start_print,
+                    use_tls,
+                };
+                target.validate()?;
+                let filename = send_filename
+                    .clone()
+                    .unwrap_or_else(|| "spiling-plate.gcode".to_owned());
+                operations.push(Operation::SendToPrinter {
+                    target: spiling_contracts::native::PrinterDeliveryTarget::OctoPrint {
+                        target,
+                        api_key: String::new(),
+                    },
+                    filename,
+                });
+            }
+            Some("--ams-slot") => {
+                let spec = text(&mut args, "--ams-slot <occ:slot>")?;
+                let (occ_s, slot_s) = spec
+                    .split_once(':')
+                    .ok_or("--ams-slot expects <occurrence_id:slot>")?;
+                let occ = OccurrenceId::new(occ_s.parse::<u32>()?)?;
+                let slot = slot_s.parse::<u8>()?;
+                if usize::from(slot) >= MAX_AMS_SLOTS {
+                    return Err(format!("--ams-slot index must be in 0..{MAX_AMS_SLOTS}").into());
+                }
+                operations.push(Operation::AmsOccurrenceSlot(occ, slot));
+            }
+            Some("--support-build-plate-only") => {
+                operations.push(Operation::SupportTuning {
+                    build_plate_only: Some(true),
+                    overhang_threshold_deg: None,
+                });
+            }
+            Some("--support-overhang-angle") => {
+                let deg: f64 = text(&mut args, "--support-overhang-angle <15..=80>")?.parse()?;
+                if !deg.is_finite() || !(15.0..=80.0).contains(&deg) {
+                    return Err(
+                        "--support-overhang-angle must be a finite angle in 15..=80 degrees".into(),
+                    );
+                }
+                operations.push(Operation::SupportTuning {
+                    build_plate_only: None,
+                    overhang_threshold_deg: Some(deg),
+                });
+            }
             Some("--send-bambu-lan") => {
                 let spec = text(&mut args, "--send-bambu-lan <host:serial>")?;
                 let (host, serial) = spec
@@ -1363,6 +1430,19 @@ pub fn parse(
                         .or_else(|| env::var("SPILING_PRUSALINK_API_KEY").ok())
                         .ok_or(
                             "--send-prusalink requires --api-key <key|env:VAR> or SPILING_PRUSALINK_API_KEY",
+                        )?;
+                    *api_key = key;
+                }
+                spiling_contracts::native::PrinterDeliveryTarget::OctoPrint {
+                    target: o,
+                    api_key,
+                } => {
+                    o.start_print = send_start_print;
+                    let key = moonraker_api_key
+                        .clone()
+                        .or_else(|| env::var("SPILING_OCTOPRINT_API_KEY").ok())
+                        .ok_or(
+                            "--send-octoprint requires --api-key <key|env:VAR> or SPILING_OCTOPRINT_API_KEY",
                         )?;
                     *api_key = key;
                 }
@@ -3300,6 +3380,118 @@ async fn execute(
                     _ => return Err("unexpected clear-face-rules response".into()),
                 }
             }
+            Operation::AmsOccurrenceSlot(occ, slot) => {
+                label = "ams_slot";
+                let (intent, base_revision) = match client
+                    .manufacturing(ManufacturingCommand::Get {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status {
+                        intent: Some(intent),
+                        info,
+                        ..
+                    } => (intent, info.revision),
+                    ManufacturingResponse::Status { intent: None, .. } => {
+                        return Err("--ams-slot requires --material or --intent first".into());
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected manufacturing status response".into()),
+                };
+                let updated = intent.set_bambu_ams_occurrence_slot(occ, slot, &[])?;
+                match client
+                    .manufacturing(ManufacturingCommand::SetIntent {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                        base_revision,
+                        intent: Arc::new(updated),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status { .. } => {
+                        history.push(serde_json::json!({
+                            "step": "ams_slot",
+                            "occurrence_id": occ.get(),
+                            "slot": slot,
+                        }));
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected ams-slot update response".into()),
+                }
+            }
+            Operation::SupportTuning {
+                build_plate_only,
+                overhang_threshold_deg,
+            } => {
+                label = "support_tuning";
+                let (intent, base_revision) = match client
+                    .manufacturing(ManufacturingCommand::Get {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status {
+                        intent: Some(intent),
+                        info,
+                        ..
+                    } => (intent, info.revision),
+                    ManufacturingResponse::Status { intent: None, .. } => {
+                        return Err(
+                            "support tuning flags require --material or --intent first".into()
+                        );
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected manufacturing status response".into()),
+                };
+                let mut intent = Arc::unwrap_or_clone(intent);
+                if matches!(intent.recipe.supports, SupportPolicy::Disabled) {
+                    intent.recipe.supports = intent.automatic_support_policy()?;
+                }
+                if let SupportPolicy::Breakaway {
+                    build_plate_only: bpo,
+                    overhang_threshold_deg: angle,
+                    ..
+                } = &mut intent.recipe.supports
+                {
+                    if let Some(v) = build_plate_only {
+                        *bpo = v;
+                    }
+                    if let Some(deg) = overhang_threshold_deg {
+                        *angle = deg;
+                    }
+                }
+                intent.validate()?;
+                match client
+                    .manufacturing(ManufacturingCommand::SetIntent {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                        base_revision,
+                        intent: Arc::new(intent),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status { .. } => {
+                        history.push(serde_json::json!({
+                            "step": "support_tuning",
+                            "build_plate_only": build_plate_only,
+                            "overhang_threshold_deg": overhang_threshold_deg,
+                        }));
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected support-tuning update response".into()),
+                }
+            }
             Operation::Intent(intent) => {
                 label = "intent";
                 let base_revision = info(client).await?.revision;
@@ -5234,6 +5426,59 @@ mod tests {
                 && target.use_tls
                 && target.start_print
                 && api_key == "prusa-key-99"
+        )));
+
+        // OctoPrint LAN delivery, AMS occurrence slot, and support tuning flags.
+        let octo = parse_args(&[
+            "open",
+            "part.spil",
+            "--ams-slot",
+            "2:1",
+            "--support-build-plate-only",
+            "--support-overhang-angle",
+            "55",
+            "--api-key",
+            "octo-key-42",
+            "--start-print",
+            "--send-octoprint",
+            "http://octopi.local:5000",
+        ])
+        .unwrap()
+        .unwrap();
+        let Command::Project { workflow, .. } = octo.command else {
+            panic!("project expected");
+        };
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::AmsOccurrenceSlot(occ, 1) if occ.get() == 2
+        )));
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::SupportTuning {
+                build_plate_only: Some(true),
+                overhang_threshold_deg: None
+            }
+        )));
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::SupportTuning {
+                build_plate_only: None,
+                overhang_threshold_deg: Some(deg)
+            } if (*deg - 55.0).abs() < 1e-9
+        )));
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::SendToPrinter {
+                target: spiling_contracts::native::PrinterDeliveryTarget::OctoPrint {
+                    target,
+                    api_key,
+                },
+                ..
+            } if target.host == "octopi.local"
+                && target.port == 5000
+                && !target.use_tls
+                && target.start_print
+                && api_key == "octo-key-42"
         )));
 
         // Reject malformed goals, load axes, face rules, missing Bambu serial, and non-LAN public IPs.

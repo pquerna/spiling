@@ -148,6 +148,8 @@ fn intent(supports: bool) -> ManufacturingIntent {
             xy_clearance_mm: 0.2,
             z_gap_mm: 0.2,
             interface_thickness_mm: 0.8,
+            build_plate_only: false,
+            overhang_threshold_deg: 45.0,
         }
     } else {
         SupportPolicy::Disabled
@@ -1723,6 +1725,8 @@ fn native_cantilever_clearance_is_reported_and_floating_gap_limits_are_explicit(
         xy_clearance_mm: 10.0,
         z_gap_mm: 0.2,
         interface_thickness_mm: 0.8,
+        build_plate_only: false,
+        overhang_threshold_deg: 45.0,
     };
     let bundle = compile(scene.input(&enabled), &AtomicBool::new(false)).unwrap();
     assert!(
@@ -1743,6 +1747,8 @@ fn native_cantilever_clearance_is_reported_and_floating_gap_limits_are_explicit(
         xy_clearance_mm: 0.2,
         z_gap_mm: 3.0,
         interface_thickness_mm: 0.8,
+        build_plate_only: false,
+        overhang_threshold_deg: 45.0,
     };
     assert!(compile(floating.input(&enabled), &AtomicBool::new(false)).is_err());
 }
@@ -3274,6 +3280,8 @@ fn steep_image_support_succeeds_from_real_bed_corridor_and_lower_image_rebuild_b
             xy_clearance_mm: 0.2,
             z_gap_mm: 0.2,
             interface_thickness_mm: 0.8,
+            build_plate_only: false,
+            overhang_threshold_deg: 45.0,
         };
         let bundle = compile(scene.input(&enabled), &cancel).unwrap();
         assert!(
@@ -5245,6 +5253,7 @@ fn an_unanchored_wall_is_carried_by_support_never_split() {
                     exposed: false,
                     connectors: Vec::new(),
                     overhangs: Vec::new(),
+                    ams_slot: None,
                 }];
                 layer
             })
@@ -5275,6 +5284,7 @@ fn an_unanchored_wall_is_carried_by_support_never_split() {
                 recipe,
                 nominal_height_mm: intent.select_layer_height().unwrap().height_mm,
                 source_z_allowance_mm: 0.0,
+                support_free_boxes: &[],
             },
             &mut schedule.len(),
             &cancel,
@@ -6347,7 +6357,8 @@ fn semantic_face_rules_bore_fit_cosmetic_no_seam_iron_top_reinforce_and_support_
         "BoreFit::Clearance must enlarge the vertical bore opening"
     );
 
-    // SupportFree on a cantilevered underside requiring support must refuse explicitly.
+    // SupportFree on a cantilevered underside excludes support under that face
+    // without failing compilation, and honestly reports the resulting unheld overhang.
     let cant_scene = NativeScene::new(BOX, &[RigidPoseMm::IDENTITY, translated(10.0, 0.0, 8.0)]);
     let cant_occ = cant_scene.occurrences[1].occurrence_id;
     let cant_def = cant_scene.definitions.values().next().unwrap();
@@ -6368,9 +6379,38 @@ fn semantic_face_rules_bore_fit_cosmetic_no_seam_iron_top_reinforce_and_support_
         face_id: bottom_face.face_id.clone(),
         kind: FaceRuleKind::SupportFree,
     }];
-    let err = compile(cant_scene.input(&sf_intent), &cancel)
-        .expect_err("SupportFree rule on unsupported cantilever underside must refuse explicitly");
-    assert_eq!(err.code, ManufacturingErrorCode::UnsupportedGeometry);
+    let sf_bundle = compile(cant_scene.input(&sf_intent), &cancel)
+        .expect("SupportFree rule must exclude support under the marked face without failing");
+    assert!(
+        crate::verify_bundle(&sf_bundle, &cancel).unwrap().verified,
+        "plan with SupportFree exclusion must independently verify"
+    );
+    let any_support_under_face = sf_bundle.bundle.plan.layers.iter().any(|layer| {
+        layer.z_mm <= 8.05
+            && layer.z_mm >= 6.5
+            && layer.paths.iter().any(|p| {
+                matches!(
+                    p.kind,
+                    DepositionKind::Support | DepositionKind::SupportInterface
+                ) && p
+                    .points_mm
+                    .iter()
+                    .any(|pt| pt[0] >= 10.0 && pt[0] <= 30.0 && pt[1] >= 0.0 && pt[1] <= 12.0)
+            })
+    });
+    assert!(
+        !any_support_under_face,
+        "SupportFree must exclude all support/interface beads under the marked face"
+    );
+    assert!(
+        sf_bundle
+            .bundle
+            .plan
+            .layers
+            .iter()
+            .any(|layer| layer.region_coverage.unsupported_overhang_mm > 0.0),
+        "SupportFree exclusion must still report the resulting unheld overhang honestly"
+    );
 
     // Localization checks on a multi-occurrence plate (box-mm.step is 20x12x8 mm):
     // Occ 0 at (0, 0, 0) [z=0..8], Occ 1 at (40, 0, 0) [z=0..8], Occ 2 at (40, 0, 8) [z=8..16].
@@ -6564,5 +6604,138 @@ fn semantic_face_rules_bore_fit_cosmetic_no_seam_iron_top_reinforce_and_support_
         crate::verify_bundle(&safe_sf_bundle, &cancel)
             .unwrap()
             .verified
+    );
+}
+
+#[test]
+fn multi_color_bambu_ams_occurrence_slots_emit_and_verify_independently() {
+    use spiling_contracts::hardware::{ProjectHardwareCapture, builtin_catalog};
+    let cancel = AtomicBool::new(false);
+    // Two separated boxes on a Bambu Lab A1 plate, assigned to AMS slot 0 and slot 1.
+    let scene = NativeScene::new(
+        BOX,
+        &[translated(60.0, 60.0, 0.0), translated(120.0, 60.0, 0.0)],
+    );
+    let occ1 = scene.occurrences[1].occurrence_id;
+    let catalog = builtin_catalog().unwrap();
+    let setup = catalog.find_setup("bambulab.a1.04").unwrap().clone();
+    let plate = catalog
+        .plates
+        .iter()
+        .find(|p| p.mounting_interface == setup.model.mounting_interface)
+        .unwrap()
+        .clone();
+    let face = plate.faces[0].key.clone();
+    let selection = crate::generic_selection(&setup, "PLA").unwrap();
+    let hardware = Arc::new(ProjectHardwareCapture {
+        setup,
+        plate,
+        face,
+        accessories: Vec::new(),
+    });
+    let occupied_xy = [([60.0, 60.0], [80.0, 72.0]), ([120.0, 60.0], [140.0, 72.0])];
+    let base = crate::create_default_intent(
+        hardware,
+        selection,
+        crate::QualityPreset::Standard,
+        crate::SupportChoice::Off,
+    )
+    .unwrap();
+    let intent = crate::set_bambu_ams_occurrence_slot(&base, occ1, 1, None, &occupied_xy)
+        .expect("configuring multi-color AMS slot 1 on occurrence 1 must succeed");
+    let compiled = compile(scene.input(&intent), &cancel).expect("multi-color AMS compile");
+    let report = crate::verify_bundle(&compiled, &cancel).expect("multi-color AMS verify");
+    assert!(report.verified, "multi-color AMS program must verify");
+    let ams_report = report
+        .ams
+        .as_ref()
+        .expect("verified Bambu AMS job must include independent AMS report");
+    assert!(
+        ams_report.change_count > 0,
+        "multi-color plate must execute mid-print M620/M621 AMS switches"
+    );
+    assert!(
+        ams_report.slots.len() >= 2
+            && ams_report.slots[0].used_for_object
+            && ams_report.slots[1].used_for_object
+            && ams_report.slots[0].model_filament_length_mm > 0.0
+            && ams_report.slots[1].model_filament_length_mm > 0.0,
+        "both slot 0 and slot 1 must have verified model extrusion: {:?}",
+        ams_report.slots
+    );
+}
+
+#[test]
+fn build_plate_only_restricts_support_roots_to_bed_and_verifies() {
+    let cancel = AtomicBool::new(false);
+    // Build a stepped part where an upper overhang sits directly above a wide lower shelf:
+    // Occ 0: wide base (0..20, 0..12, z=0..8), Occ 1: narrow pillar (0..20, 0..12, z=8..16 shifted X=-10 so only x=0..10 overlaps? Better:
+    // Occ 0 at (0,0,0) [x=0..20, z=0..8], Occ 1 at (0,0,8) [x=0..20, z=8..16], Occ 2 at (0,0,16) [x=0..20, z=16..24] —
+    // Place Occ 0 at (0,0,0), Occ 1 at (20,0,0) -> wide bed base x=0..40, z=0..8;
+    // Occ 2 at (0,0,8) -> pillar x=0..20, z=8..16;
+    // Occ 3 at (15,0,16) -> overhang over Occ 1's top at z=8 (x=20..35, z=16..24).
+    let scene = NativeScene::new(
+        BOX,
+        &[
+            translated(0.0, 0.0, 0.0),
+            translated(20.0, 0.0, 0.0),
+            translated(0.0, 0.0, 8.0),
+            translated(15.0, 0.0, 16.0),
+        ],
+    );
+    let mut part_rooted_intent = intent(true);
+    let part_rooted = compile(scene.input(&part_rooted_intent), &cancel).unwrap();
+    assert!(
+        crate::verify_bundle(&part_rooted, &cancel)
+            .unwrap()
+            .verified
+    );
+    let part_rooted_support_paths: usize = part_rooted
+        .bundle
+        .plan
+        .layers
+        .iter()
+        .filter(|l| l.z_mm > 8.1 && l.z_mm < 16.0)
+        .flat_map(|l| &l.paths)
+        .filter(|p| {
+            matches!(
+                p.kind,
+                DepositionKind::Support | DepositionKind::SupportInterface
+            ) && p.points_mm.iter().any(|pt| pt[0] > 21.0 && pt[0] < 34.0)
+        })
+        .count();
+    assert!(
+        part_rooted_support_paths > 0,
+        "default supports should root on the lower shelf (z=8..16)"
+    );
+
+    if let SupportPolicy::Breakaway {
+        build_plate_only, ..
+    } = &mut part_rooted_intent.recipe.supports
+    {
+        *build_plate_only = true;
+    }
+    let bed_only = compile(scene.input(&part_rooted_intent), &cancel).unwrap();
+    assert!(
+        crate::verify_bundle(&bed_only, &cancel).unwrap().verified,
+        "build_plate_only plan must pass independent verifier enforcement"
+    );
+    let bed_only_part_rooted_paths: usize = bed_only
+        .bundle
+        .plan
+        .layers
+        .iter()
+        .filter(|l| l.z_mm > 8.1 && l.z_mm < 16.0)
+        .flat_map(|l| &l.paths)
+        .filter(|p| {
+            matches!(
+                p.kind,
+                DepositionKind::Support | DepositionKind::SupportInterface
+            ) && p.points_mm.iter().any(|pt| pt[0] > 21.0 && pt[0] < 34.0)
+        })
+        .count();
+    assert_eq!(
+        bed_only_part_rooted_paths, 0,
+        "build_plate_only must produce zero part-rooted support above the lower shelf"
     );
 }

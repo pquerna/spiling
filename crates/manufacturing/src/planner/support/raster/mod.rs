@@ -599,6 +599,7 @@ fn wall_piece(
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         });
     }
     Ok(())
@@ -1106,6 +1107,7 @@ pub(super) fn retain_anchored_skipping<'a>(
                 exposed: path.exposed,
                 connectors: Vec::new(),
                 overhangs: Vec::new(),
+                ams_slot: None,
             };
             anchors.set_budget(candidate_budget(
                 paths,
@@ -1308,6 +1310,7 @@ fn run_fragment(path: &DepositionPath, first: usize, last: usize, width_mm: f64)
         exposed: path.exposed,
         connectors: Vec::new(),
         overhangs: Vec::new(),
+        ams_slot: None,
     }
 }
 

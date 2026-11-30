@@ -410,7 +410,7 @@ fn lower_arcs(
                     JobWorkflow::CompleteMarlin { job } => job.bambu_ams(),
                     _ => None,
                 };
-                let slot = bambu_ams.map_or(0u8, |ams| ams.slot_for_kind(path.kind));
+                let slot = bambu_ams.map_or(0u8, |ams| ams.slot_for_path(path));
                 let area = bambu_ams.map_or_else(
                     || filament_area(intent.recipe.filament_diameter_mm),
                     |ams| ams.slots[usize::from(slot)].filament_area_mm2(),
@@ -618,7 +618,7 @@ pub(crate) fn stream(
                     continue;
                 }
                 if let Some(ams) = bambu_ams {
-                    let needed = ams.slot_for_kind(path.kind);
+                    let needed = ams.slot_for_path(path);
                     if needed != active_tool {
                         let absorbing_volume_mm3 =
                             ams.absorbing_volume_mm3(layer, path_index, needed);

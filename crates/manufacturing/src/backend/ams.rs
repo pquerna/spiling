@@ -77,7 +77,7 @@ pub(crate) fn last_change_layer(plan: &NormalizedPrintPlan, ams: &BambuAms) -> O
     let mut last = None;
     for layer in &plan.layers {
         for path in &layer.paths {
-            let slot = ams.slot_for_kind(path.kind);
+            let slot = ams.slot_for_path(path);
             if slot != active {
                 active = slot;
                 last = Some(layer.index);
@@ -91,7 +91,7 @@ pub(crate) fn last_change_layer(plan: &NormalizedPrintPlan, ams: &BambuAms) -> O
 pub(crate) fn layer_has_switch(layer: &PrintLayer, ams: &BambuAms, active_slot: u8) -> bool {
     let mut active = active_slot;
     for path in &layer.paths {
-        let slot = ams.slot_for_kind(path.kind);
+        let slot = ams.slot_for_path(path);
         if slot != active {
             return true;
         }
@@ -228,7 +228,7 @@ pub(crate) fn validate_ams_plan(
         let area = bead_area(tower.bead_width_mm, h);
         let mut switches = 0usize;
         for path in &layer.paths {
-            let slot = ams.slot_for_kind(path.kind);
+            let slot = ams.slot_for_path(path);
             if slot != active {
                 active = slot;
                 switches += 1;
@@ -584,7 +584,7 @@ pub(crate) fn estimate_ams_additions(
         let mut frame_printed = !has_switch && layer.index <= last_change;
         let mut next_row = 0usize;
         for (path_index, path) in layer.paths.iter().enumerate() {
-            let to = ams.slot_for_kind(path.kind);
+            let to = ams.slot_for_path(path);
             if to != active {
                 let absorbing = ams.absorbing_volume_mm3(layer, path_index, to);
                 let flush_len = ams.effective_flush_length_mm(active, to, absorbing);

@@ -189,6 +189,79 @@ fn effective_wall_perimeters(
     }
 }
 
+/// Tag model deposition paths with their owning occurrence's AMS filament slot
+/// (`Some(slot)` when `slot > 0`), using the already-compensated per-occurrence
+/// `process_domains` in `sections`.
+fn tag_ams_occurrence_slots(
+    layers: &mut [PrintLayer],
+    sections: &[SectionSpan],
+    occ_slots: &[AmsOccurrenceSlot],
+    recipe: &PlanarPrintRecipe,
+) {
+    use geo::{Contains, Distance, Euclidean};
+    let tol = recipe.bead_width_mm.max(0.25);
+    let slot_for_domain = |domain: &ProcessDomain| -> u8 {
+        domain
+            .coverage
+            .contributions
+            .iter()
+            .filter_map(|c| {
+                occ_slots
+                    .iter()
+                    .find(|entry| entry.occurrence_id == c.occurrence_id)
+                    .map(|entry| entry.slot)
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    for layer in layers {
+        let domains = &sections[span_at(sections, layer.index)].process_domains;
+        if domains.is_empty() {
+            continue;
+        }
+        let domain_slots: Vec<(u8, &MultiPolygon<f64>)> = domains
+            .iter()
+            .map(|d| (slot_for_domain(d), d.material.as_ref()))
+            .collect();
+        if !domain_slots.iter().any(|(slot, _)| *slot > 0) {
+            continue;
+        }
+        for path in &mut layer.paths {
+            if !path.kind.is_model() || path.points_mm.is_empty() {
+                continue;
+            }
+            let sample = if path.points_mm.len() >= 2 {
+                let mid = path.points_mm.len() / 2;
+                let a = path.points_mm[mid - 1];
+                let b = path.points_mm[mid];
+                geo::Point::new((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5)
+            } else {
+                let p = path.points_mm[0];
+                geo::Point::new(p[0], p[1])
+            };
+            let matched = domain_slots
+                .iter()
+                .find(|(_, poly)| poly.contains(&sample))
+                .map(|(slot, _)| *slot)
+                .or_else(|| {
+                    domain_slots
+                        .iter()
+                        .filter_map(|(slot, poly)| {
+                            let d = Euclidean.distance(&sample, *poly);
+                            (d <= tol).then_some((*slot, d))
+                        })
+                        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+                        .map(|(slot, _)| slot)
+                });
+            if let Some(slot) = matched
+                && slot > 0
+            {
+                path.ams_slot = Some(slot);
+            }
+        }
+    }
+}
+
 /// The only production input to emission. The planner seals the realized
 /// paths and the exact intent they were admitted against together.
 pub(crate) struct PreparedPlan<'a> {
@@ -607,6 +680,28 @@ fn admit_schedule<'model>(
     let mut count = schedule.partition_point(|layer| layer.z <= terminal_z) as u32;
     let mut occurrences = input.occurrences.iter().collect::<Vec<_>>();
     occurrences.sort_by_key(|o| o.occurrence_id);
+    let bambu_ams_occ_slots: Option<&[AmsOccurrenceSlot]> = match &input.intent.printer.workflow {
+        JobWorkflow::CompleteMarlin { job } => job.bambu_ams().and_then(|ams| {
+            (!ams.occurrence_slots.is_empty()).then_some(ams.occurrence_slots.as_slice())
+        }),
+        _ => None,
+    };
+    if let Some(occ_slots) = bambu_ams_occ_slots {
+        for entry in occ_slots {
+            if !occurrences
+                .iter()
+                .any(|o| o.occurrence_id == entry.occurrence_id)
+            {
+                return Err(error(
+                    ManufacturingErrorCode::InvalidSpecification,
+                    format!(
+                        "AMS occurrence slot references unknown occurrence {}",
+                        entry.occurrence_id.get()
+                    ),
+                ));
+            }
+        }
+    }
     // M is sectioned once per certified native material slab. D has its own identity and
     // can change at every refined layer inside that same slab.
     let NativeScheduleCapture {
@@ -2551,6 +2646,7 @@ fn admit_schedule<'model>(
                     exposed: path.exposed,
                     connectors: Vec::new(),
                     overhangs: Vec::new(),
+                    ams_slot: None,
                 });
             }
             let mut coverage = coverage.clone();
@@ -2716,6 +2812,7 @@ fn admit_schedule<'model>(
                     .values()
                     .map(|model| model.support_margin())
                     .fold(0.0, f64::max),
+                support_free_boxes: &resolved_face_rules.support_free_boxes,
             },
             classifications: &classifications,
             phase_by_layer: &phase_by_layer,
@@ -2835,32 +2932,13 @@ fn admit_schedule<'model>(
             &resolved_face_rules.iron_top_boxes,
             cancel,
         )?;
-        if !resolved_face_rules.support_free_boxes.is_empty() {
-            let pad = recipe.bead_width_mm;
-            for b in &resolved_face_rules.support_free_boxes {
-                let underside_z = b.min[2];
-                let conflict = layers.iter().any(|layer| {
-                    layer.z_mm <= b.max[2] + 0.05
-                        && layer.z_mm >= underside_z - 2.0 * recipe.layer_height_mm - 0.5
-                        && layer.paths.iter().any(|p| {
-                            p.kind == DepositionKind::SupportInterface
-                                && p.points_mm.iter().any(|pt| {
-                                    pt[0] >= b.min[0] - pad
-                                        && pt[0] <= b.max[0] + pad
-                                        && pt[1] >= b.min[1] - pad
-                                        && pt[1] <= b.max[1] + pad
-                                })
-                        })
-                });
-                if conflict {
-                    return Err(error(
-                        ManufacturingErrorCode::UnsupportedGeometry,
-                        format!(
-                            "support-free face rule at z = {underside_z:.2} mm conflicts with required overhang support; reorient part or remove the SupportFree rule"
-                        ),
-                    ));
-                }
-            }
+        // `SupportFree` face rules exclude support seeds during `support_stage`;
+        // any resulting unheld overhang is retained and reported honestly on
+        // `layer.region_coverage.unsupported_overhang_mm`.
+        if let Some(occ_slots) = bambu_ams_occ_slots
+            && occ_slots.iter().any(|entry| entry.slot > 0)
+        {
+            tag_ams_occurrence_slots(&mut layers, &sections, occ_slots, recipe);
         }
         timing.mark("tail_exposed_top");
         support::object_volumes(&mut layers, input.intent)?;

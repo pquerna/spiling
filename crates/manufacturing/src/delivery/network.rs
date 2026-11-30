@@ -19,8 +19,8 @@ use sha2::{Digest, Sha256};
 use spiling_contracts::geometry::SourceHash;
 use spiling_contracts::manufacturing::*;
 pub use spiling_contracts::manufacturing::{
-    BambuLanTarget, LanDeliveryProtocol, MoonrakerTarget, PrusaLinkTarget, SubmissionOutcome,
-    SubmissionReceipt, validate_lan_host, validate_lan_ip,
+    BambuLanTarget, LanDeliveryProtocol, MoonrakerTarget, OctoPrintTarget, PrusaLinkTarget,
+    SubmissionOutcome, SubmissionReceipt, validate_lan_host, validate_lan_ip,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -58,6 +58,18 @@ pub struct MoonrakerSubmission {
 pub struct PrusaLinkSubmission {
     pub upload_url: String,
     pub request_path: String,
+    pub filename: String,
+    pub payload_md5: String,
+    pub payload_sha256: SourceHash,
+    pub payload_bytes: usize,
+}
+
+/// Prepared OctoPrint HTTP(S) `POST /api/files/local` multipart upload request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OctoPrintSubmission {
+    pub upload_url: String,
+    pub content_type: String,
+    pub body: Vec<u8>,
     pub filename: String,
     pub payload_md5: String,
     pub payload_sha256: SourceHash,
@@ -562,6 +574,172 @@ pub fn execute_prusalink_submission(
             stream,
             &headers,
             gcode_bytes,
+            target.start_print,
+            &make_receipt,
+        )
+    }
+}
+
+/// Build an explicit OctoPrint LAN `POST /api/files/local` multipart upload
+/// request from an independently verified G-code program and verification report.
+pub fn prepare_octoprint_submission(
+    target: &OctoPrintTarget,
+    verification: &VerificationReport,
+    filename: &str,
+    gcode_bytes: &[u8],
+) -> Result<OctoPrintSubmission, ManufacturingError> {
+    target.validate()?;
+    if !verification.verified {
+        return Err(error(
+            ManufacturingErrorCode::VerificationFailed,
+            "cannot deliver an unverified manufacturing program to OctoPrint",
+        ));
+    }
+    let filename = sanitize_filename(filename, ".gcode")?;
+    if gcode_bytes.is_empty() {
+        return Err(error(
+            ManufacturingErrorCode::InvalidSpecification,
+            "cannot deliver an empty G-code program",
+        ));
+    }
+    let payload_md5 = md5_hex(gcode_bytes);
+    let payload_sha256 = SourceHash::from_bytes(gcode_bytes);
+    let boundary = format!("----SpilingOcto{}", &payload_md5[..16]);
+    let mut body = Vec::with_capacity(gcode_bytes.len() + 512);
+    let push = |buf: &mut Vec<u8>, text: &str| buf.extend_from_slice(text.as_bytes());
+    push(&mut body, &format!("--{boundary}\r\n"));
+    push(
+        &mut body,
+        &format!(
+            "Content-Disposition: form-data; name=\"select\"\r\n\r\n{}\r\n",
+            if target.start_print { "true" } else { "false" }
+        ),
+    );
+    push(&mut body, &format!("--{boundary}\r\n"));
+    push(
+        &mut body,
+        &format!(
+            "Content-Disposition: form-data; name=\"print\"\r\n\r\n{}\r\n",
+            if target.start_print { "true" } else { "false" }
+        ),
+    );
+    push(&mut body, &format!("--{boundary}\r\n"));
+    push(
+        &mut body,
+        &format!(
+            "Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        ),
+    );
+    body.extend_from_slice(gcode_bytes);
+    push(&mut body, &format!("\r\n--{boundary}--\r\n"));
+    let scheme = if target.use_tls { "https" } else { "http" };
+    Ok(OctoPrintSubmission {
+        upload_url: format!("{scheme}://{}:{}/api/files/local", target.host, target.port),
+        content_type: format!("multipart/form-data; boundary={boundary}"),
+        body,
+        filename,
+        payload_md5,
+        payload_sha256,
+        payload_bytes: gcode_bytes.len(),
+    })
+}
+
+/// Execute a prepared OctoPrint HTTP/1.1 (or HTTPS) multipart `POST /api/files/local`
+/// upload over the LAN using `X-Api-Key`.
+pub fn execute_octoprint_submission(
+    target: &OctoPrintTarget,
+    sub: &OctoPrintSubmission,
+    api_key: &str,
+    timeout: Duration,
+) -> SubmissionReceipt {
+    let make_receipt =
+        |outcome: SubmissionOutcome, print_started: bool, status: String| SubmissionReceipt {
+            protocol: LanDeliveryProtocol::OctoPrintHttp,
+            outcome,
+            endpoint: sub.upload_url.clone(),
+            filename: sub.filename.clone(),
+            artifact_sha256: sub.payload_sha256.clone(),
+            artifact_md5: sub.payload_md5.clone(),
+            payload_bytes: sub.payload_bytes as u64,
+            submitted_at_unix_s: now_unix_s(),
+            print_started,
+            replay_on_restart: false,
+            transport_status: status,
+        };
+
+    if api_key.trim().is_empty() || api_key.len() > 256 || api_key.chars().any(char::is_control) {
+        return make_receipt(
+            SubmissionOutcome::Refused,
+            false,
+            "OctoPrint API key must be 1..=256 non-control characters".into(),
+        );
+    }
+
+    let addr = match resolve_lan_addr(&target.host, target.port) {
+        Ok(addr) => addr,
+        Err(err) => return make_receipt(SubmissionOutcome::Refused, false, err.message),
+    };
+
+    let host_header = if target.host.contains(':') && !target.host.starts_with('[') {
+        format!("[{}]:{}", target.host, target.port)
+    } else {
+        format!("{}:{}", target.host, target.port)
+    };
+    let headers = format!(
+        "POST /api/files/local HTTP/1.1\r\n\
+         Host: {host_header}\r\n\
+         User-Agent: Spiling/0.1\r\n\
+         X-Api-Key: {api_key}\r\n\
+         Content-Type: {}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        sub.content_type,
+        sub.body.len(),
+    );
+
+    if target.use_tls {
+        let tls_cfg = match lan_tls_config(None) {
+            Ok(c) => c,
+            Err(err) => return make_receipt(SubmissionOutcome::Refused, false, err),
+        };
+        let server_name = match tls_server_name(&target.host, addr.ip()) {
+            Ok(s) => s,
+            Err(err) => return make_receipt(SubmissionOutcome::Refused, false, err),
+        };
+        let stream = match open_tls_stream(addr, server_name, tls_cfg, timeout) {
+            Ok(s) => s,
+            Err(err) => {
+                return make_receipt(
+                    SubmissionOutcome::Refused,
+                    false,
+                    format!("OctoPrint HTTPS connection failed: {err}"),
+                );
+            }
+        };
+        send_moonraker_http(
+            stream,
+            &headers,
+            &sub.body,
+            target.start_print,
+            &make_receipt,
+        )
+    } else {
+        let stream = match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(s) => s,
+            Err(err) => {
+                return make_receipt(
+                    SubmissionOutcome::Refused,
+                    false,
+                    format!("OctoPrint connection failed: {err}"),
+                );
+            }
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        send_moonraker_http(
+            stream,
+            &headers,
+            &sub.body,
             target.start_print,
             &make_receipt,
         )
@@ -1655,5 +1833,67 @@ mod tests {
         let _ = bad_thread.join();
         assert_eq!(receipt.outcome, SubmissionOutcome::Refused);
         assert!(receipt.transport_status.contains("TLS"));
+    }
+
+    #[test]
+    fn octoprint_http_and_https_transport_handles_confirmed_refused_and_uncertain() {
+        use std::thread;
+
+        let report = verified_report();
+        let gcode = b"; octoprint test\nG28\nG1 X10 Y10 E0.5\n";
+
+        // 1. Plain HTTP 201 Created with X-Api-Key and select/print multipart fields.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            sock.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+            req
+        });
+        let target = OctoPrintTarget {
+            host: "127.0.0.1".into(),
+            port,
+            start_print: true,
+            use_tls: false,
+        };
+        let sub = prepare_octoprint_submission(&target, &report, "bracket.gcode", gcode).unwrap();
+        let receipt =
+            execute_octoprint_submission(&target, &sub, "octo-secret-key", Duration::from_secs(5));
+        let received = server.join().unwrap();
+        assert_eq!(receipt.protocol, LanDeliveryProtocol::OctoPrintHttp);
+        assert_eq!(receipt.outcome, SubmissionOutcome::Confirmed);
+        assert!(receipt.print_started);
+        assert!(!receipt.replay_on_restart);
+        assert!(received.starts_with("POST /api/files/local HTTP/1.1"));
+        assert!(received.contains("X-Api-Key: octo-secret-key"));
+        assert!(received.contains("name=\"print\"\r\n\r\ntrue"));
+        assert!(received.contains("filename=\"bracket.gcode\""));
+
+        // 2. HTTP 403 Forbidden is strictly Refused.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf);
+            sock.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        let target = OctoPrintTarget {
+            host: "127.0.0.1".into(),
+            port,
+            start_print: false,
+            use_tls: false,
+        };
+        let sub = prepare_octoprint_submission(&target, &report, "part.gcode", gcode).unwrap();
+        let receipt =
+            execute_octoprint_submission(&target, &sub, "wrong-key", Duration::from_secs(5));
+        let _ = server.join();
+        assert_eq!(receipt.outcome, SubmissionOutcome::Refused);
+        assert!(!receipt.print_started);
     }
 }

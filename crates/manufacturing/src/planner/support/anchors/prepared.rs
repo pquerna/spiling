@@ -239,6 +239,7 @@ mod tests {
             exposed: false,
             connectors: Vec::new(),
             overhangs: Vec::new(),
+            ams_slot: None,
         };
         let lower: Vec<_> = (0..80).map(|index| path(index as f64 * 0.5, 0.8)).collect();
         let mut upper = path(0.0, 1.0);

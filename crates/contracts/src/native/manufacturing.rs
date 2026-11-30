@@ -773,6 +773,12 @@ impl TryFrom<rpc::SupportPolicy> for SupportPolicy {
                     xy_clearance_mm: p.xy_clearance_mm,
                     z_gap_mm: p.z_gap_mm,
                     interface_thickness_mm: p.interface_thickness_mm,
+                    build_plate_only: p.build_plate_only,
+                    overhang_threshold_deg: if p.overhang_threshold_deg == 0.0 {
+                        DEFAULT_OVERHANG_THRESHOLD_DEG
+                    } else {
+                        p.overhang_threshold_deg
+                    },
                 },
             },
             Self::validate,
@@ -792,11 +798,15 @@ impl TryFrom<SupportPolicy> for rpc::SupportPolicy {
                     xy_clearance_mm,
                     z_gap_mm,
                     interface_thickness_mm,
+                    build_plate_only,
+                    overhang_threshold_deg,
                 } => Policy::Breakaway(rpc::BreakawaySupports {
                     density,
                     xy_clearance_mm,
                     z_gap_mm,
                     interface_thickness_mm,
+                    build_plate_only,
+                    overhang_threshold_deg,
                 }),
             }),
         })
@@ -1311,6 +1321,18 @@ fn ams_from_rpc(value: rpc::BambuAms) -> Result<BambuAms, String> {
         v.map(|s| u8::try_from(s).map_err(|_| format!("AMS {what} exceeds u8")))
             .transpose()
     };
+    let occurrence_slots = value
+        .occurrence_slots
+        .into_iter()
+        .map(|entry| {
+            let slot = u8::try_from(entry.slot)
+                .map_err(|_| "AMS occurrence slot exceeds u8".to_string())?;
+            Ok(AmsOccurrenceSlot {
+                occurrence_id: OccurrenceId::new(entry.occurrence_id).map_err(|e| e.to_string())?,
+                slot,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let ams = BambuAms {
         slots: value
             .slots
@@ -1319,6 +1341,7 @@ fn ams_from_rpc(value: rpc::BambuAms) -> Result<BambuAms, String> {
             .collect::<Result<_, _>>()?,
         support_slot: slot_opt(value.support_slot, "support_slot")?,
         support_interface_slot: slot_opt(value.support_interface_slot, "support_interface_slot")?,
+        occurrence_slots,
         flush_volumes_mm3: value.flush_volumes_mm3,
         prime_tower: value.prime_tower.map(ams_tower_from_rpc).transpose()?,
         flush_into_infill: value.flush_into_infill,
@@ -1332,6 +1355,14 @@ fn ams_to_rpc(value: BambuAms) -> rpc::BambuAms {
         slots: value.slots.into_iter().map(ams_slot_to_rpc).collect(),
         support_slot: value.support_slot.map(u32::from),
         support_interface_slot: value.support_interface_slot.map(u32::from),
+        occurrence_slots: value
+            .occurrence_slots
+            .into_iter()
+            .map(|entry| rpc::AmsOccurrenceSlot {
+                occurrence_id: entry.occurrence_id.get(),
+                slot: u32::from(entry.slot),
+            })
+            .collect(),
         flush_volumes_mm3: value.flush_volumes_mm3,
         prime_tower: value.prime_tower.map(ams_tower_to_rpc),
         flush_into_infill: value.flush_into_infill,

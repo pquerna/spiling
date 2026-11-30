@@ -122,6 +122,16 @@ impl LanDeliveryForm {
                     self.filename = "spiling-plate.gcode".into();
                 }
             }
+            ConnectionFamily::OctoPrint => {
+                let (host, port, use_tls) = parse_lan_endpoint(&route.endpoint, 80);
+                self.protocol = 3;
+                self.host = host;
+                self.port = port.to_string();
+                self.use_tls = use_tls;
+                if self.filename.is_empty() || self.filename.ends_with(".gcode.3mf") {
+                    self.filename = "spiling-plate.gcode".into();
+                }
+            }
             _ => {}
         }
     }
@@ -619,7 +629,7 @@ impl Workbench {
     ) {
         use spiling_contracts::hardware::ConnectionFamily;
         use spiling_contracts::manufacturing::{
-            BambuLanTarget, MoonrakerTarget, PrusaLinkTarget, SubmissionOutcome,
+            BambuLanTarget, MoonrakerTarget, OctoPrintTarget, PrusaLinkTarget, SubmissionOutcome,
         };
         use spiling_contracts::native::{PrinterDeliveryTarget, SendToPrinterCommand};
         let Some(hello) = self.state.hello.clone() else {
@@ -640,6 +650,7 @@ impl Workbench {
                             r.family,
                             ConnectionFamily::Moonraker
                                 | ConnectionFamily::PrusaLink
+                                | ConnectionFamily::OctoPrint
                                 | ConnectionFamily::BambuDeveloperLan
                         )
                     })
@@ -654,6 +665,7 @@ impl Workbench {
                         let proto = match r.family {
                             ConnectionFamily::Moonraker => "Moonraker",
                             ConnectionFamily::PrusaLink => "PrusaLink",
+                            ConnectionFamily::OctoPrint => "OctoPrint",
                             ConnectionFamily::BambuDeveloperLan => "Bambu LAN",
                             _ => "LAN",
                         };
@@ -761,6 +773,7 @@ impl Workbench {
                     .selected_text(match f.protocol {
                         0 => "Klipper / Moonraker (HTTP/HTTPS)",
                         2 => "PrusaLink (HTTP/HTTPS)",
+                        3 => "OctoPrint (HTTP/HTTPS)",
                         _ => "Bambu Lab LAN (FTPS + MQTTS)",
                     })
                     .show_ui(ui, |ui| {
@@ -770,13 +783,14 @@ impl Workbench {
                             "Klipper / Moonraker (HTTP/HTTPS)",
                         );
                         ui.selectable_value(&mut f.protocol, 2, "PrusaLink (HTTP/HTTPS)");
+                        ui.selectable_value(&mut f.protocol, 3, "OctoPrint (HTTP/HTTPS)");
                         ui.selectable_value(&mut f.protocol, 1, "Bambu Lab LAN (FTPS + MQTTS)");
                     });
                 if f.protocol != prev_proto {
                     f.selected_route_id = None;
                     f.port = match f.protocol {
                         0 => if f.use_tls { "443" } else { "7125" }.into(),
-                        2 => if f.use_tls { "443" } else { "80" }.into(),
+                        2 | 3 => if f.use_tls { "443" } else { "80" }.into(),
                         _ => "990".into(),
                     };
                     f.filename = if f.protocol == 1 {
@@ -793,7 +807,7 @@ impl Workbench {
                     ui.label(if f.protocol == 1 { "FTPS port" } else { "Port" });
                     ui.text_edit_singleline(&mut f.port);
                 });
-                if f.protocol == 0 || f.protocol == 2 {
+                if matches!(f.protocol, 0 | 2 | 3) {
                     let prev_tls = f.use_tls;
                     ui.checkbox(&mut f.use_tls, "Use HTTPS (TLS)");
                     if f.use_tls != prev_tls {
@@ -820,6 +834,8 @@ impl Workbench {
                                     "Using saved My Hardware key (leave blank)"
                                 } else if f.protocol == 2 {
                                     "Required PrusaLink X-Api-Key"
+                                } else if f.protocol == 3 {
+                                    "Required OctoPrint X-Api-Key"
                                 } else {
                                     "Optional (X-Api-Key)"
                                 }),
@@ -883,6 +899,15 @@ impl Workbench {
                                         } else {
                                             "usb".into()
                                         },
+                                        start_print: f.start_print,
+                                        use_tls: f.use_tls,
+                                    },
+                                    api_key: f.api_key.clone(),
+                                },
+                                3 => PrinterDeliveryTarget::OctoPrint {
+                                    target: OctoPrintTarget {
+                                        host: f.host.trim().to_owned(),
+                                        port,
                                         start_print: f.start_print,
                                         use_tls: f.use_tls,
                                     },
@@ -1395,18 +1420,51 @@ impl Workbench {
                         }
                     });
                 if descriptor.info.tool_epoch_count > 0 {
+                    let ams_slots = self
+                        .state
+                        .manufacturing
+                        .intent
+                        .as_deref()
+                        .and_then(|intent| match &intent.printer.workflow {
+                            spiling_contracts::manufacturing::JobWorkflow::CompleteMarlin {
+                                job,
+                            } => job.bambu_ams().map(|ams| ams.slots.len()),
+                            _ => None,
+                        });
+                    let tool_count = ams_slots.unwrap_or(2).min(16) as u32;
+                    let tool_label = |tool: u32| {
+                        if ams_slots.is_some() {
+                            format!("AMS Slot {}", tool + 1)
+                        } else {
+                            format!("Tool {tool}")
+                        }
+                    };
                     egui::ComboBox::from_id_salt("replay-tool")
-                        .selected_text(
-                            view.tool
-                                .map_or_else(|| "All tools".into(), |tool| format!("Tool {tool}")),
-                        )
+                        .selected_text(view.tool.map_or_else(
+                            || {
+                                if ams_slots.is_some() {
+                                    "All AMS slots".into()
+                                } else {
+                                    "All tools".into()
+                                }
+                            },
+                            tool_label,
+                        ))
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut view.tool, None, "All tools");
-                            for tool in 0..2 {
+                            ui.selectable_value(
+                                &mut view.tool,
+                                None,
+                                if ams_slots.is_some() {
+                                    "All AMS slots"
+                                } else {
+                                    "All tools"
+                                },
+                            );
+                            for tool in 0..tool_count {
                                 ui.selectable_value(
                                     &mut view.tool,
                                     Some(tool),
-                                    format!("Tool {tool}"),
+                                    tool_label(tool),
                                 );
                             }
                         });
@@ -1785,6 +1843,7 @@ mod goal_draft_tests {
                         exposed: false,
                         connectors: Vec::new(),
                         overhangs: Vec::new(),
+                        ams_slot: None,
                     });
                 }
                 let display = inspection_display();
