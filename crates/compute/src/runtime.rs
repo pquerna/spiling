@@ -6,7 +6,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, atomic::AtomicBool};
 use std::time::Duration;
 
 use cubecl::prelude::Client;
-use cubecl::wgpu::{RuntimeOptions, Vulkan, WgpuBackend, WgpuDevice, WgpuDeviceKind};
+use cubecl::wgpu::{
+    Dx12, Metal, RuntimeOptions, Vulkan, WgpuBackend, WgpuDevice, WgpuDeviceKind, WgpuInitError,
+    WgpuSetup,
+};
 use cubecl_environment::stream::Stream;
 
 use crate::{
@@ -201,7 +204,7 @@ fn initialize(settings: ComputeSettings) -> Result<Context, ComputeError> {
         };
         status.validate().map_err(ComputeError::Initialization)?;
         let want_cpu_helper = settings.default_backend == ComputeBackend::Auto
-            && default.description.backend == ComputeBackend::Vulkan
+            && default.description.backend != ComputeBackend::Cpu
             && default.description.hardware_accelerated;
         let helper = Arc::new(OnceLock::new());
         let mut leaders = vec![vec![false; default.streams.len()]];
@@ -255,6 +258,80 @@ fn initialize(settings: ComputeSettings) -> Result<Context, ComputeError> {
     })
 }
 
+fn wgpu_candidates(requested: ComputeBackend) -> &'static [ComputeBackend] {
+    match requested {
+        ComputeBackend::Cpu => &[],
+        ComputeBackend::Vulkan => &[ComputeBackend::Vulkan],
+        ComputeBackend::Metal => &[ComputeBackend::Metal],
+        ComputeBackend::Dx12 => &[ComputeBackend::Dx12],
+        ComputeBackend::Auto => {
+            #[cfg(target_os = "macos")]
+            {
+                &[ComputeBackend::Metal, ComputeBackend::Vulkan]
+            }
+            #[cfg(target_os = "windows")]
+            {
+                &[ComputeBackend::Vulkan, ComputeBackend::Dx12]
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                &[ComputeBackend::Vulkan]
+            }
+        }
+    }
+}
+
+fn wgpu_backend(api: ComputeBackend) -> WgpuBackend {
+    match api {
+        ComputeBackend::Vulkan => WgpuBackend::Vulkan,
+        ComputeBackend::Metal => WgpuBackend::Metal,
+        ComputeBackend::Dx12 => WgpuBackend::Dx12,
+        ComputeBackend::Auto | ComputeBackend::Cpu => {
+            unreachable!("only GPU backends map to a wgpu graphics API")
+        }
+    }
+}
+
+fn device_for_api(
+    api: ComputeBackend,
+    kind: WgpuDeviceKind,
+) -> Result<cubecl::Device, cubecl::device::DeviceUnavailable> {
+    match api {
+        ComputeBackend::Vulkan => cubecl::Device::vulkan(kind),
+        ComputeBackend::Metal => cubecl::Device::metal_msl(kind),
+        ComputeBackend::Dx12 => cubecl::Device::dx12(kind),
+        ComputeBackend::Auto | ComputeBackend::Cpu => {
+            unreachable!("only GPU backends map to a wgpu device")
+        }
+    }
+}
+
+fn try_init_wgpu(
+    api: ComputeBackend,
+    device: &WgpuDevice,
+    options: RuntimeOptions,
+) -> Result<WgpuSetup, WgpuInitError> {
+    match api {
+        ComputeBackend::Vulkan => cubecl::wgpu::try_init_setup::<Vulkan>(device, options),
+        ComputeBackend::Metal => cubecl::wgpu::try_init_setup::<Metal>(device, options),
+        ComputeBackend::Dx12 => cubecl::wgpu::try_init_setup::<Dx12>(device, options),
+        ComputeBackend::Auto | ComputeBackend::Cpu => {
+            unreachable!("only GPU backends initialize a wgpu setup")
+        }
+    }
+}
+
+fn unavailable_gpu_message(backend: ComputeBackend) -> &'static str {
+    match backend {
+        ComputeBackend::Vulkan => "no Vulkan adapter is available",
+        ComputeBackend::Metal => "no Metal adapter is available",
+        ComputeBackend::Dx12 => "no DirectX 12 adapter is available",
+        ComputeBackend::Auto | ComputeBackend::Cpu => {
+            unreachable!("unavailable GPU error only applies to explicit GPU backends")
+        }
+    }
+}
+
 fn resolve(
     backend: ComputeBackend,
     previous: Option<&ResolvedDevice>,
@@ -269,39 +346,42 @@ fn resolve(
         WgpuDeviceKind::Other(0),
         WgpuDeviceKind::Cpu,
     ];
+    let explicit_gpu = matches!(
+        backend,
+        ComputeBackend::Vulkan | ComputeBackend::Metal | ComputeBackend::Dx12
+    );
+    let candidates = wgpu_candidates(backend);
     let mut selected_setup = None;
-    if backend != ComputeBackend::Cpu {
-        let choices = hardware.into_iter().chain(software.into_iter().take(
-            if backend == ComputeBackend::Vulkan {
-                3
-            } else {
-                0
-            },
-        ));
-        for kind in choices {
-            if let Some(previous) = previous
-                && previous.description.backend == ComputeBackend::Vulkan
-                && previous.description.hardware_accelerated
-                    == matches!(
-                        kind,
-                        WgpuDeviceKind::DiscreteGpu(_) | WgpuDeviceKind::IntegratedGpu(_)
-                    )
-                && cubecl::Device::vulkan(kind.clone()).is_ok()
-            {
-                return Ok(previous.clone());
-            }
-            let device = WgpuDevice::new(kind).on(WgpuBackend::Vulkan);
-            let options = RuntimeOptions::with_tasks_max(Some(1))
-                .map_err(|error| ComputeError::Initialization(bounded_message(error)))?;
-            if let Ok(setup) = cubecl::wgpu::try_init_setup::<Vulkan>(&device, options) {
-                selected_setup = Some((device, setup));
-                break;
+    if !candidates.is_empty() {
+        let choices = hardware
+            .into_iter()
+            .chain(software.into_iter().take(if explicit_gpu { 3 } else { 0 }));
+        'probe: for kind in choices {
+            for &api in candidates {
+                if let Some(previous) = previous
+                    && previous.description.backend == api
+                    && previous.description.hardware_accelerated
+                        == matches!(
+                            kind,
+                            WgpuDeviceKind::DiscreteGpu(_) | WgpuDeviceKind::IntegratedGpu(_)
+                        )
+                    && device_for_api(api, kind.clone()).is_ok()
+                {
+                    return Ok(previous.clone());
+                }
+                let device = WgpuDevice::new(kind.clone()).on(wgpu_backend(api));
+                let options = RuntimeOptions::with_tasks_max(Some(1))
+                    .map_err(|error| ComputeError::Initialization(bounded_message(error)))?;
+                if let Ok(setup) = try_init_wgpu(api, &device, options) {
+                    selected_setup = Some((api, device, setup));
+                    break 'probe;
+                }
             }
         }
     }
-    if backend == ComputeBackend::Vulkan && selected_setup.is_none() {
+    if explicit_gpu && selected_setup.is_none() {
         return Err(ComputeError::Initialization(
-            "no Vulkan adapter is available".into(),
+            unavailable_gpu_message(backend).into(),
         ));
     }
     if selected_setup.is_none()
@@ -310,7 +390,7 @@ fn resolve(
     {
         return Ok(previous.clone());
     }
-    let resolved = if let Some((device, setup)) = selected_setup {
+    let resolved = if let Some((api, device, setup)) = selected_setup {
         let info = setup.adapter.get_info();
         let hardware_accelerated = matches!(
             info.device_type,
@@ -322,7 +402,7 @@ fn resolve(
             client: cubecl::Device::Wgpu(device).client(),
             streams: (0..slots).map(|_| Stream::new()).collect(),
             description: ComputeDevice {
-                backend: ComputeBackend::Vulkan,
+                backend: api,
                 name: device_name(&info.name),
                 hardware_accelerated,
             },
@@ -1706,5 +1786,61 @@ mod tests {
         .unwrap();
         assert!(device, "exclusive work ran on the free device");
         lock_pending(&context).unwrap().leaders[0][0] = false;
+    }
+
+    #[test]
+    fn wgpu_candidate_order_matches_platform_and_explicit_requests() {
+        assert_eq!(wgpu_candidates(ComputeBackend::Cpu), &[]);
+        assert_eq!(
+            wgpu_candidates(ComputeBackend::Vulkan),
+            &[ComputeBackend::Vulkan]
+        );
+        assert_eq!(
+            wgpu_candidates(ComputeBackend::Metal),
+            &[ComputeBackend::Metal]
+        );
+        assert_eq!(
+            wgpu_candidates(ComputeBackend::Dx12),
+            &[ComputeBackend::Dx12]
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            wgpu_candidates(ComputeBackend::Auto),
+            &[ComputeBackend::Metal, ComputeBackend::Vulkan]
+        );
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            wgpu_candidates(ComputeBackend::Auto),
+            &[ComputeBackend::Vulkan, ComputeBackend::Dx12]
+        );
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        assert_eq!(
+            wgpu_candidates(ComputeBackend::Auto),
+            &[ComputeBackend::Vulkan]
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn explicit_metal_refuses_cleanly_on_non_macos() {
+        let error = resolve(ComputeBackend::Metal, None, false)
+            .err()
+            .expect("Metal must not silently fall back to CPU on non-macOS");
+        assert_eq!(
+            error,
+            ComputeError::Initialization("no Metal adapter is available".into())
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn explicit_dx12_refuses_cleanly_on_non_windows() {
+        let error = resolve(ComputeBackend::Dx12, None, false)
+            .err()
+            .expect("DirectX 12 must not silently fall back to CPU on non-Windows");
+        assert_eq!(
+            error,
+            ComputeError::Initialization("no DirectX 12 adapter is available".into())
+        );
     }
 }

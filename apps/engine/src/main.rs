@@ -1507,6 +1507,10 @@ mod transport_tests {
         assert_eq!(settings.default_backend, ComputeBackend::Vulkan);
         assert_eq!(settings.fea_backend, None);
         let settings =
+            super::parse_compute_settings(Some("metal".into()), Some("dx12".into())).unwrap();
+        assert_eq!(settings.default_backend, ComputeBackend::Metal);
+        assert_eq!(settings.fea_backend, Some(ComputeBackend::Dx12));
+        let settings =
             super::parse_compute_settings(Some("cpu".into()), Some("auto".into())).unwrap();
         assert_eq!(settings.fea_backend, Some(ComputeBackend::Auto));
         assert!(super::parse_compute_settings(Some("inherit".into()), None).is_err());

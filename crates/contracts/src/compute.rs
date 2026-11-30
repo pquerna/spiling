@@ -11,16 +11,20 @@ pub enum ComputeBackend {
     Auto,
     Cpu,
     Vulkan,
+    Metal,
+    Dx12,
 }
 
 impl ComputeBackend {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::Cpu, Self::Vulkan];
+    pub const ALL: [Self; 5] = [Self::Auto, Self::Cpu, Self::Vulkan, Self::Metal, Self::Dx12];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Cpu => "cpu",
             Self::Vulkan => "vulkan",
+            Self::Metal => "metal",
+            Self::Dx12 => "dx12",
         }
     }
 
@@ -94,6 +98,8 @@ impl TryFrom<i32> for ComputeBackend {
             Ok(crate::rpc::ComputeBackend::Auto) => Ok(Self::Auto),
             Ok(crate::rpc::ComputeBackend::Cpu) => Ok(Self::Cpu),
             Ok(crate::rpc::ComputeBackend::Vulkan) => Ok(Self::Vulkan),
+            Ok(crate::rpc::ComputeBackend::Metal) => Ok(Self::Metal),
+            Ok(crate::rpc::ComputeBackend::Dx12) => Ok(Self::Dx12),
             _ => Err("missing or unknown compute backend".into()),
         }
     }
@@ -105,6 +111,8 @@ impl From<ComputeBackend> for crate::rpc::ComputeBackend {
             ComputeBackend::Auto => Self::Auto,
             ComputeBackend::Cpu => Self::Cpu,
             ComputeBackend::Vulkan => Self::Vulkan,
+            ComputeBackend::Metal => Self::Metal,
+            ComputeBackend::Dx12 => Self::Dx12,
         }
     }
 }
@@ -224,5 +232,28 @@ mod tests {
         let mut unspecified = wire;
         unspecified.settings.as_mut().unwrap().fea_backend = Some(0);
         assert!(ComputeStatus::try_from(unspecified).is_err());
+
+        for backend in [
+            ComputeBackend::Vulkan,
+            ComputeBackend::Metal,
+            ComputeBackend::Dx12,
+        ] {
+            assert_eq!(ComputeBackend::parse(backend.as_str()).unwrap(), backend);
+            let gpu = ComputeDevice {
+                backend,
+                name: format!("Test {}", backend.as_str()),
+                hardware_accelerated: true,
+            };
+            let gpu_status = ComputeStatus {
+                settings: ComputeSettings {
+                    default_backend: backend,
+                    fea_backend: Some(backend),
+                },
+                default_device: gpu.clone(),
+                fea_device: gpu,
+            };
+            let wire = crate::rpc::ComputeStatus::try_from(&gpu_status).unwrap();
+            assert_eq!(ComputeStatus::try_from(wire).unwrap(), gpu_status);
+        }
     }
 }

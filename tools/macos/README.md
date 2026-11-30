@@ -33,8 +33,8 @@ bundle. A dev bundle permits dirty source and is not a distributable package;
 `cargo xtask package` retains clean-source release/notices/source-archive requirements.
 
 The current CubeCL CPU backend provisions Tracel LLVM automatically on a native
-Mac. Metal is enabled for **workbench rendering**. Compute currently uses Vulkan
-when available or the CubeCL CPU backend; native Metal compute is not implemented.
+Mac. Metal is enabled for **workbench rendering** and **CubeCL compute** (via
+`cubecl/metal` / `wgpu-msl`, preferred by `Auto` before Vulkan and CPU).
 No feature removes CPU geometry/planning to make a cross-build easier.
 
 Native build/bundle commands use Rust directly and do not require Node or pnpm.

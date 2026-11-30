@@ -317,7 +317,7 @@ export type ColorNamingRequest = { mode: ColorNamingMode, colors: Array<[number,
 
 export type ColorNamingResponse = { algorithm_version: number, mode: ColorNamingMode, colors: Array<NamedColor>, };
 
-export type ComputeBackend = "auto" | "cpu" | "vulkan";
+export type ComputeBackend = "auto" | "cpu" | "vulkan" | "metal" | "dx12";
 
 export type ComputeDevice = { backend: ComputeBackend, name: string, hardware_accelerated: boolean, };
 

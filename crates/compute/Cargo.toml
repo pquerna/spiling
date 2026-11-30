@@ -13,3 +13,6 @@ repository.workspace = true
 spiling-contracts.workspace = true
 cubecl.workspace = true
 cubecl-environment = { version = "=0.11.3", default-features = false, features = ["std"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cubecl = { workspace = true, features = ["metal"] }

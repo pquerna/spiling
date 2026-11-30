@@ -9,6 +9,8 @@ fn label(backend: ComputeBackend) -> &'static str {
         ComputeBackend::Auto => "Automatic",
         ComputeBackend::Cpu => "CPU · LLVM SIMD",
         ComputeBackend::Vulkan => "Vulkan",
+        ComputeBackend::Metal => "Metal",
+        ComputeBackend::Dx12 => "DirectX 12",
     }
 }
 
@@ -35,7 +37,7 @@ impl Workbench {
                             );
                         }
                     });
-                ui.weak("Automatic prefers a hardware Vulkan device, otherwise CPU. It is a device policy, not a benchmark result.");
+                ui.weak("Automatic prefers a hardware GPU (Metal on macOS, Vulkan/DirectX 12 on Windows, Vulkan on Linux), otherwise CPU. It is a device policy, not a benchmark result.");
                 ui.add_space(12.0);
                 ui.label("FEA / Analyze backend · future feature");
                 egui::ComboBox::from_id_salt("compute-fea")

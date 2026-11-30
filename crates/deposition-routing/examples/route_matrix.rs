@@ -12,11 +12,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "case\tsplit\talgorithm\tstatus\ttravel_mm\tstarts\tdeposition_mm\tselections\tmotion_lower_bound_s\tmachine_time_s\tstarts_bound\ttravel_bound_mm\twork\tplanning_us"
     );
     // Machine-local accelerator policy, recorded so receipts name their device.
-    let backend = match std::env::var("SPILING_COMPUTE_BACKEND").as_deref() {
-        Ok("auto") => spiling_contracts::compute::ComputeBackend::Auto,
-        Ok("vulkan") => spiling_contracts::compute::ComputeBackend::Vulkan,
-        Ok("cpu") | Err(_) => spiling_contracts::compute::ComputeBackend::Cpu,
-        Ok(_) => return Err("SPILING_COMPUTE_BACKEND must be auto, cpu or vulkan".into()),
+    let backend = match std::env::var("SPILING_COMPUTE_BACKEND") {
+        Ok(value) => spiling_contracts::compute::ComputeBackend::parse(&value)
+            .map_err(|_| "SPILING_COMPUTE_BACKEND must be auto, cpu, vulkan, metal or dx12")?,
+        Err(std::env::VarError::NotPresent) => spiling_contracts::compute::ComputeBackend::Cpu,
+        Err(error) => return Err(error.into()),
     };
     let status = spiling_compute::configure(spiling_contracts::compute::ComputeSettings {
         default_backend: backend,

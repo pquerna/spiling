@@ -26,21 +26,188 @@ use std::os::{
     },
 };
 
+#[cfg(windows)]
+use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
+
+#[cfg(windows)]
+mod win32 {
+    use super::*;
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, HANDLE},
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, GetFileInformationByHandle, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        },
+    };
+
+    pub(super) const ERROR_LOCK_VIOLATION: i32 = 33;
+
+    pub(super) struct WinFileInfo {
+        pub identity: Identity,
+        pub attributes: u32,
+        pub links: u32,
+    }
+
+    pub(super) fn file_info(file: &File) -> Result<WinFileInfo> {
+        let mut info = BY_HANDLE_FILE_INFORMATION {
+            dwFileAttributes: 0,
+            ftCreationTime: FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            },
+            ftLastAccessTime: FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            },
+            ftLastWriteTime: FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            },
+            dwVolumeSerialNumber: 0,
+            nFileSizeHigh: 0,
+            nFileSizeLow: 0,
+            nNumberOfLinks: 0,
+            nFileIndexHigh: 0,
+            nFileIndexLow: 0,
+        };
+        // SAFETY: `file` holds a live OS handle and `info` is a valid mutable
+        // stack-allocated Win32 output struct borrowed only for this call.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+        Ok(WinFileInfo {
+            identity: Identity {
+                volume_serial: info.dwVolumeSerialNumber,
+                file_index,
+            },
+            attributes: info.dwFileAttributes,
+            links: info.nNumberOfLinks,
+        })
+    }
+
+    /// Open a minimal metadata-only handle (`access_mode(0)`) without following
+    /// symlinks/junctions and with full sharing so live SQLite handles are never blocked.
+    pub(super) fn path_info(path: &Path) -> Result<WinFileInfo> {
+        let file = OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        file_info(&file)
+    }
+
+    /// Open a directory ancestor without following reparse points and without
+    /// delete sharing, preventing directory renames or substitutions while held.
+    pub(super) fn hold_directory(path: &Path) -> Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = file.metadata()?;
+        let info = file_info(&file)?;
+        if !meta.is_dir()
+            || meta.file_type().is_symlink()
+            || (info.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err(invalid("attached path ancestor cannot be a reparse point"));
+        }
+        Ok(file)
+    }
+
+    pub(super) fn is_reparse(attributes: u32) -> bool {
+        (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+
+    pub(super) fn open_no_reparse_flags() -> u32 {
+        FILE_FLAG_OPEN_REPARSE_POINT
+    }
+
+    pub(super) fn read_share_flags() -> u32 {
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    }
+
+    /// Atomically move `source` to `target` on the same volume, failing with
+    /// `AlreadyExists` if `target` exists (`MOVEFILE_REPLACE_EXISTING` omitted).
+    pub(super) fn move_exclusive(source: &Path, target: &Path) -> Result<()> {
+        let mut src: Vec<u16> = source.as_os_str().encode_wide().collect();
+        if src.contains(&0) {
+            return Err(invalid("NUL in stage path"));
+        }
+        src.push(0);
+        let mut dst: Vec<u16> = target.as_os_str().encode_wide().collect();
+        if dst.contains(&0) {
+            return Err(invalid("NUL in destination path"));
+        }
+        dst.push(0);
+        // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 buffers live
+        // for the duration of the synchronous Win32 call.
+        let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Identity {
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(windows)]
+    volume_serial: u32,
+    #[cfg(windows)]
+    file_index: u64,
 }
 
 impl Identity {
+    #[cfg(unix)]
     pub fn of(metadata: &Metadata) -> Self {
         Self {
-            #[cfg(unix)]
             device: metadata.dev(),
-            #[cfg(unix)]
             inode: metadata.ino(),
+        }
+    }
+
+    pub fn of_file(file: &File) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self::of(&file.metadata()?))
+        }
+        #[cfg(windows)]
+        {
+            Ok(win32::file_info(file)?.identity)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file;
+            Err(Error::Unsupported(
+                "guarded PTAC filesystem identity is not qualified on this platform".into(),
+            ))
+        }
+    }
+
+    pub fn of_path(path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self::of(&fs::symlink_metadata(path)?))
+        }
+        #[cfg(windows)]
+        {
+            Ok(win32::path_info(path)?.identity)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            Err(Error::Unsupported(
+                "guarded PTAC filesystem identity is not qualified on this platform".into(),
+            ))
         }
     }
 }
@@ -53,12 +220,55 @@ pub(crate) struct Parent {
 
 impl Parent {
     pub fn open(path: &Path) -> Result<Arc<Self>> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = path;
-            return Err(Error::Unsupported(
+            Err(Error::Unsupported(
                 "guarded PTAC filesystem access is not qualified on this platform".into(),
-            ));
+            ))
+        }
+        #[cfg(windows)]
+        {
+            let absolute = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::env::current_dir()?.join(path)
+            };
+            let mut root = PathBuf::new();
+            let mut has_prefix = false;
+            let mut has_root = false;
+            let mut normals: Vec<&std::ffi::OsStr> = Vec::new();
+            for component in absolute.components() {
+                match component {
+                    Component::Prefix(prefix) => {
+                        root.push(prefix.as_os_str());
+                        has_prefix = true;
+                    }
+                    Component::RootDir => {
+                        root.push(component.as_os_str());
+                        has_root = true;
+                    }
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        normals.pop();
+                    }
+                    Component::Normal(name) => normals.push(name),
+                }
+            }
+            if !has_prefix || !has_root {
+                return Err(invalid("invalid Windows native path prefix"));
+            }
+            let mut traversed = root.clone();
+            let mut chain = Vec::with_capacity(normals.len() + 1);
+            chain.push((traversed.clone(), win32::hold_directory(&traversed)?));
+            for name in normals {
+                traversed.push(name);
+                chain.push((traversed.clone(), win32::hold_directory(&traversed)?));
+            }
+            Ok(Arc::new(Self {
+                path: traversed,
+                chain,
+            }))
         }
         #[cfg(unix)]
         {
@@ -113,9 +323,14 @@ impl Parent {
     pub fn check(&self) -> Result<()> {
         for (path, handle) in &self.chain {
             let metadata = fs::symlink_metadata(path)?;
+            #[cfg(windows)]
+            let reparse = win32::is_reparse(win32::path_info(path)?.attributes);
+            #[cfg(not(windows))]
+            let reparse = false;
             if !metadata.is_dir()
                 || metadata.file_type().is_symlink()
-                || Identity::of(&metadata) != Identity::of(&handle.metadata()?)
+                || reparse
+                || Identity::of_path(path)? != Identity::of_file(handle)?
             {
                 return Err(invalid("attached path ancestor was substituted"));
             }
@@ -124,6 +339,7 @@ impl Parent {
     }
     pub fn sync(&self) -> Result<()> {
         self.check()?;
+        #[cfg(unix)]
         self.chain
             .last()
             .ok_or_else(|| invalid("missing parent handle"))?
@@ -138,23 +354,26 @@ impl Parent {
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
         options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        #[cfg(windows)]
+        options.custom_flags(win32::open_no_reparse_flags());
         let file = options.open(&path)?;
-        regular(&file.metadata()?, 4096)?;
-        if Identity::of(&fs::symlink_metadata(&path)?) != Identity::of(&file.metadata()?) {
+        let handle_id = regular_file(&file, 4096)?;
+        if Identity::of_path(&path)? != handle_id {
             return Err(invalid("writer lease was substituted"));
         }
         fs2::FileExt::try_lock_exclusive(&file).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                Error::Locked
-            } else {
-                error.into()
-            }
+            #[cfg(windows)]
+            let locked = error.kind() == std::io::ErrorKind::WouldBlock
+                || error.raw_os_error() == Some(win32::ERROR_LOCK_VIOLATION);
+            #[cfg(not(windows))]
+            let locked = error.kind() == std::io::ErrorKind::WouldBlock;
+            if locked { Error::Locked } else { error.into() }
         })?;
         Ok(file)
     }
 }
 
-fn regular(metadata: &Metadata, maximum: u64) -> Result<()> {
+fn regular_metadata(metadata: &Metadata, maximum: u64) -> Result<()> {
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Err(invalid("expected regular non-symlink file"));
     }
@@ -166,6 +385,60 @@ fn regular(metadata: &Metadata, maximum: u64) -> Result<()> {
         return Err(crate::limit("physical file/sidecar bytes"));
     }
     Ok(())
+}
+
+fn regular_file(file: &File, maximum: u64) -> Result<Identity> {
+    let metadata = file.metadata()?;
+    regular_metadata(&metadata, maximum)?;
+    #[cfg(unix)]
+    {
+        Ok(Identity::of(&metadata))
+    }
+    #[cfg(windows)]
+    {
+        let info = win32::file_info(file)?;
+        if win32::is_reparse(info.attributes) {
+            return Err(invalid("expected regular non-symlink file"));
+        }
+        if info.links != 1 {
+            return Err(invalid("hard-linked PTAC file/sidecar is forbidden"));
+        }
+        Ok(info.identity)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(Error::Unsupported(
+            "guarded PTAC filesystem access is not qualified on this platform".into(),
+        ))
+    }
+}
+
+fn regular_path(path: &Path, metadata: &Metadata, maximum: u64) -> Result<Identity> {
+    regular_metadata(metadata, maximum)?;
+    #[cfg(unix)]
+    {
+        let _ = path;
+        Ok(Identity::of(metadata))
+    }
+    #[cfg(windows)]
+    {
+        let info = win32::path_info(path)?;
+        if win32::is_reparse(info.attributes) {
+            return Err(invalid("expected regular non-symlink file"));
+        }
+        if info.links != 1 {
+            return Err(invalid("hard-linked PTAC file/sidecar is forbidden"));
+        }
+        Ok(info.identity)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(Error::Unsupported(
+            "guarded PTAC filesystem access is not qualified on this platform".into(),
+        ))
+    }
 }
 
 #[derive(Debug)]
@@ -237,6 +510,10 @@ impl Location {
             options.read(true);
             #[cfg(unix)]
             options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            #[cfg(windows)]
+            options
+                .share_mode(win32::read_share_flags())
+                .custom_flags(win32::open_no_reparse_flags());
             let mut file = options.open(&path)?;
             let mut header = [0u8; 100];
             file.read_exact(&mut header)?;
@@ -251,7 +528,7 @@ impl Location {
                     "not the current Spiling PTAC container".into(),
                 ));
             }
-            if Some(Identity::of(&file.metadata()?))
+            if Some(Identity::of_file(&file)?)
                 != *location
                     .identity
                     .lock()
@@ -273,12 +550,11 @@ impl Location {
         self.parent.check()?;
         match fs::symlink_metadata(&self.path) {
             Ok(metadata) => {
-                regular(&metadata, MAX_DATABASE_BYTES)?;
+                let actual = regular_path(&self.path, &metadata, MAX_DATABASE_BYTES)?;
                 let mut identity = self
                     .identity
                     .lock()
                     .map_err(|_| invalid("identity poisoned"))?;
-                let actual = Identity::of(&metadata);
                 if identity
                     .as_ref()
                     .is_some_and(|expected| expected != &actual)
@@ -296,12 +572,11 @@ impl Location {
         self.parent.check()?;
         match fs::symlink_metadata(&self.journal) {
             Ok(metadata) => {
-                regular(&metadata, MAX_JOURNAL_BYTES)?;
+                let actual = regular_path(&self.journal, &metadata, MAX_JOURNAL_BYTES)?;
                 let mut identity = self
                     .journal_identity
                     .lock()
                     .map_err(|_| invalid("journal identity poisoned"))?;
-                let actual = Identity::of(&metadata);
                 if identity
                     .as_ref()
                     .is_some_and(|expected| expected != &actual)
@@ -335,9 +610,10 @@ impl Location {
         self.parent.lease(&lease)
     }
     pub fn check_lease(&self, lease: &File) -> Result<()> {
-        let metadata = fs::symlink_metadata(companion(&self.path, ".lock"))?;
-        regular(&metadata, 4096)?;
-        if Identity::of(&metadata) != Identity::of(&lease.metadata()?) {
+        let lease_path = companion(&self.path, ".lock");
+        let metadata = fs::symlink_metadata(&lease_path)?;
+        let path_id = regular_path(&lease_path, &metadata, 4096)?;
+        if path_id != Identity::of_file(lease)? {
             return Err(invalid("writer lease was substituted"));
         }
         Ok(())
@@ -348,14 +624,18 @@ impl Location {
         options.read(true);
         #[cfg(unix)]
         options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        #[cfg(windows)]
+        options
+            .share_mode(win32::read_share_flags())
+            .custom_flags(win32::open_no_reparse_flags());
         let mut file = match options.open(&self.journal) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
         };
+        let handle_id = regular_file(&file, MAX_JOURNAL_BYTES)?;
         let metadata = file.metadata()?;
-        regular(&metadata, MAX_JOURNAL_BYTES)?;
-        if Some(Identity::of(&metadata))
+        if Some(handle_id)
             != *self
                 .journal_identity
                 .lock()
@@ -421,8 +701,10 @@ struct OwnedDirectory {
 
 impl OwnedDirectory {
     fn unchanged(&self) -> bool {
-        fs::symlink_metadata(&self.path)
-            .is_ok_and(|metadata| metadata.is_dir() && Identity::of(&metadata) == self.identity)
+        fs::symlink_metadata(&self.path).is_ok_and(|metadata| {
+            metadata.is_dir()
+                && Identity::of_path(&self.path).is_ok_and(|actual| actual == self.identity)
+        })
     }
 }
 
@@ -442,7 +724,7 @@ impl Stage {
             .join(format!(".spiling-stage-{}", uuid::Uuid::new_v4()));
         let scratch = Scratch::reserve(parent, &directory)?;
         fs::create_dir(&directory)?;
-        let identity = Identity::of(&fs::symlink_metadata(&directory)?);
+        let identity = Identity::of_path(&directory)?;
         let directory = OwnedDirectory {
             path: directory,
             identity,
@@ -456,10 +738,13 @@ impl Stage {
     }
     pub fn seal(&self) -> Result<()> {
         self.location.check(false)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.location.path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        #[cfg(windows)]
+        options.custom_flags(win32::open_no_reparse_flags());
+        let file = options.open(&self.location.path)?;
         file.sync_all()?;
         #[cfg(target_os = "macos")]
         if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } < 0 {
@@ -523,7 +808,15 @@ impl Stage {
             }
             Ok(())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let destination_name = target
+                .file_name()
+                .ok_or_else(|| invalid("missing destination filename"))?;
+            let destination = parent.path.join(destination_name);
+            win32::move_exclusive(&self.location.path, &destination)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (target, parent);
             Err(Error::Unsupported(
@@ -538,14 +831,12 @@ impl Drop for Stage {
         if self.directory.unchanged() {
             if let Ok(identity) = self.location.journal_identity.lock()
                 && let Some(identity) = identity.as_ref()
-                && fs::symlink_metadata(&self.location.journal)
-                    .is_ok_and(|metadata| Identity::of(&metadata) == *identity)
+                && Identity::of_path(&self.location.journal).is_ok_and(|actual| actual == *identity)
             {
                 let _ = fs::remove_file(&self.location.journal);
             }
             if let Some(identity) = self.location.main_identity()
-                && fs::symlink_metadata(&self.location.path)
-                    .is_ok_and(|metadata| Identity::of(&metadata) == identity)
+                && Identity::of_path(&self.location.path).is_ok_and(|actual| actual == identity)
             {
                 let _ = fs::remove_file(&self.location.path);
             }
@@ -568,12 +859,14 @@ impl Spool {
             .path
             .join(format!(".spiling-chunks-{}", uuid::Uuid::new_v4()));
         let scratch = Scratch::reserve(parent, &path)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        let identity = Identity::of(&file.metadata()?);
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(windows)]
+        options
+            .share_mode(win32::read_share_flags())
+            .custom_flags(win32::open_no_reparse_flags());
+        let file = options.open(&path)?;
+        let identity = Identity::of_file(&file)?;
         Ok(Self {
             file,
             path,
@@ -688,8 +981,7 @@ impl Drop for Scratch {
 impl Drop for Spool {
     fn drop(&mut self) {
         if self.parent.check().is_ok()
-            && fs::symlink_metadata(&self.path)
-                .is_ok_and(|metadata| Identity::of(&metadata) == self.identity)
+            && Identity::of_path(&self.path).is_ok_and(|actual| actual == self.identity)
         {
             let _ = fs::remove_file(&self.path);
         }

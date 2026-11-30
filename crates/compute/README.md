@@ -61,11 +61,14 @@ direct callers. Failed initialization is retained; changing settings requires a
 new process. Repeating identical settings is idempotent. FEA selection is only a
 reserved device choice, not an implemented FEA service.
 
-Auto chooses Vulkan discrete, then integrated GPU, then native CPU, independent
-of CubeCL's default-device environment override. Explicit Vulkan may select a
-virtual/other/software adapter after discrete/integrated choices; only a reported
-discrete/integrated adapter receives hardware-acceleration credit. Acquisition,
-initialization-probe and execution failures refuse rather than silently downgrade.
+Auto chooses a discrete, then integrated GPU across the platform's native
+graphics APIs (Metal then Vulkan on macOS; Vulkan then DirectX 12 on Windows;
+Vulkan on Linux), otherwise native CPU, independent of CubeCL's default-device
+environment override. Explicit Vulkan, Metal or DirectX 12 requests may select
+a virtual/other/software adapter after discrete/integrated choices; only a
+reported discrete/integrated adapter receives hardware-acceleration credit.
+Acquisition, initialization-probe and execution failures refuse rather than
+silently downgrade.
 
 The three numeric APIs return exact row-major query × input masks:
 `row_crossings` uses half-open intervals with either endpoint order;

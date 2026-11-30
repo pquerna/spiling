@@ -54,6 +54,8 @@ enum ComputeBackend {
   COMPUTE_BACKEND_AUTO = 1;
   COMPUTE_BACKEND_CPU = 2;
   COMPUTE_BACKEND_VULKAN = 3;
+  COMPUTE_BACKEND_METAL = 4;
+  COMPUTE_BACKEND_DX12 = 5;
 }
 
 message ComputeSettings {
