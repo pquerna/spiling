@@ -152,6 +152,7 @@ struct Demand {
     failure: strokes::Failure,
     /// The target layer's worst unanchored span at the end of demand analysis.
     worst_unanchored_mm: f64,
+    worst_unanchored_bounds_mm: Option<spiling_contracts::geometry::AabbMm>,
 }
 
 #[derive(Clone, Copy)]
@@ -1028,6 +1029,7 @@ pub(super) fn realize(
             let layer = remaining.first_mut().expect("current support layer");
             check_cancel(cancel)?;
             layer.region_coverage.unsupported_overhang_mm = 0.0;
+            layer.region_coverage.unsupported_overhang_bounds_mm = None;
             let t = split.start();
             let mut interface_bound = finalize_layer_interface(
                 index,
@@ -1345,6 +1347,8 @@ pub(super) fn realize(
                     }
                     // Explicit Off retains authored overhangs and reports them.
                     layer.region_coverage.unsupported_overhang_mm = admission.worst_unanchored_mm;
+                    layer.region_coverage.unsupported_overhang_bounds_mm =
+                        admission.worst_unanchored_bounds_mm;
                 } else {
                     let live = native_owned_bytes
                         + payload.refresh(index, layer)
@@ -1359,6 +1363,7 @@ pub(super) fn realize(
                         target: index,
                         failure,
                         worst_unanchored_mm: admission.worst_unanchored_mm,
+                        worst_unanchored_bounds_mm: admission.worst_unanchored_bounds_mm,
                     });
                 }
             }
@@ -2212,6 +2217,8 @@ pub(super) fn realize(
                 // object paths against this exact lower layer without contact.
                 for demand in original_demands {
                     layer.region_coverage.unsupported_overhang_mm = demand.worst_unanchored_mm;
+                    layer.region_coverage.unsupported_overhang_bounds_mm =
+                        demand.worst_unanchored_bounds_mm;
                 }
                 unchanged_object_lower = true;
                 unchanged_lower = begin == 0;
@@ -2229,6 +2236,7 @@ pub(super) fn realize(
                 // strictly monotone and cannot introduce gaps, bridges or
                 // unanchored demand.
                 layer.region_coverage.unsupported_overhang_mm = 0.0;
+                layer.region_coverage.unsupported_overhang_bounds_mm = None;
                 unchanged_object_lower = true;
                 unchanged_lower = begin == 0;
                 dag.finish(LayerStep::Object, index, object_started);
@@ -2566,6 +2574,8 @@ pub(super) fn realize(
             }
             split.stop("recovery", t);
             layer.region_coverage.unsupported_overhang_mm = admission.worst_unanchored_mm;
+            layer.region_coverage.unsupported_overhang_bounds_mm =
+                admission.worst_unanchored_bounds_mm;
             let object_unchanged = !replaced_object
                 && admission
                     .bridges

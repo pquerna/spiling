@@ -1537,6 +1537,7 @@ async fn start_save(client: &mut EngineClient, target: Option<&Path>) -> String 
             session_id: summary.session_id,
             base_revision: summary.revision,
             target: target.map(native),
+            copy_only: false,
         })
         .await
         .unwrap()
@@ -1947,6 +1948,7 @@ async fn durable_authoring_roundtrip_preserves_sources_occurrences_faces_and_nat
             session_id: empty.session_id.clone(),
             base_revision: empty.revision,
             target: None,
+            copy_only: false,
         },
         ProjectErrorCode::NoSavedPath,
     )
@@ -2277,11 +2279,13 @@ async fn writer_lock_read_only_snapshot_and_killed_writer_have_actual_process_li
             session_id: before.session_id.clone(),
             base_revision: before.revision,
             target: None,
+            copy_only: false,
         },
         ProjectCommand::Save {
             session_id: before.session_id.clone(),
             base_revision: before.revision,
             target: Some(native(&workspace.path("read-only-copy"))),
+            copy_only: false,
         },
     ] {
         project_rejection(&mut reader, operation, ProjectErrorCode::ReadOnly).await;

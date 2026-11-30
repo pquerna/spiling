@@ -28,13 +28,19 @@ pub(super) struct BoreFitTarget {
     pub radial_delta_mm: f64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ReinforceTarget {
+    pub bounds_mm: AabbMm,
+    pub extra_perimeters: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct ResolvedFaceRules {
     pub bore_fits: Vec<BoreFitTarget>,
     pub seam_avoid_zones: Vec<SeamAvoidZone>,
     pub iron_top_boxes: Vec<AabbMm>,
     pub support_free_boxes: Vec<AabbMm>,
-    pub reinforce_z_bands: Vec<([f64; 2], u32)>,
+    pub reinforce_targets: Vec<ReinforceTarget>,
 }
 
 fn rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
@@ -236,8 +242,10 @@ pub(super) fn resolve(
                 }
             },
             FaceRuleKind::Reinforce { extra_perimeters } => {
-                out.reinforce_z_bands
-                    .push(([world.min[2], world.max[2]], extra_perimeters));
+                out.reinforce_targets.push(ReinforceTarget {
+                    bounds_mm: world,
+                    extra_perimeters,
+                });
             }
         }
     }

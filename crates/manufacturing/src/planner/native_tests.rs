@@ -6468,16 +6468,22 @@ fn semantic_face_rules_bore_fit_cosmetic_no_seam_iron_top_reinforce_and_support_
         "IronTop must stay localized to Occ 0's XY footprint (never spilling onto Occ 1/2 at x=40..60)"
     );
 
-    let lower_layer_perims = loc_bundle
+    let lower_layer = loc_bundle
         .bundle
         .plan
         .layers
         .iter()
         .find(|l| (l.z_mm - 4.0).abs() < 0.3)
-        .unwrap()
+        .unwrap();
+    let lower_layer_occ0_perims = lower_layer
         .paths
         .iter()
         .filter(|p| p.kind == DepositionKind::Perimeter && p.points_mm[0][0] <= 25.0)
+        .count();
+    let lower_layer_occ1_perims = lower_layer
+        .paths
+        .iter()
+        .filter(|p| p.kind == DepositionKind::Perimeter && p.points_mm[0][0] >= 35.0)
         .count();
     let upper_layer_perims = loc_bundle
         .bundle
@@ -6491,8 +6497,12 @@ fn semantic_face_rules_bore_fit_cosmetic_no_seam_iron_top_reinforce_and_support_
         .filter(|p| p.kind == DepositionKind::Perimeter)
         .count();
     assert!(
-        lower_layer_perims > upper_layer_perims,
-        "Reinforce(+2) on Occ 0 (z=0..8) must not leak extra perimeters onto z=12 ({lower_layer_perims} vs {upper_layer_perims})"
+        lower_layer_occ0_perims > upper_layer_perims,
+        "Reinforce(+2) on Occ 0 (z=0..8) must not leak extra perimeters onto z=12 ({lower_layer_occ0_perims} vs {upper_layer_perims})"
+    );
+    assert_eq!(
+        lower_layer_occ1_perims, upper_layer_perims,
+        "Reinforce(+2) on Occ 0 must stay localized to Occ 0's XY island and not leak onto Occ 1 at z=4.0 ({lower_layer_occ1_perims} vs {upper_layer_perims})"
     );
 
     // Opposite +X/-X CosmeticNoSeam zones on Occ 0 must not cancel to None.

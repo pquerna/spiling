@@ -40,6 +40,15 @@ pub(super) fn build_report(
     transform: spiling_model_import::Affine,
     cancel: &AtomicBool,
 ) -> Result<(SurfaceComplex, Vec<ImportFinding>), RejectedSource> {
+    build_report_with_options(mesh, scale, transform, false, cancel)
+}
+pub(super) fn build_report_with_options(
+    mesh: spiling_model_import::Mesh,
+    scale: f64,
+    transform: spiling_model_import::Affine,
+    repair_mesh: bool,
+    cancel: &AtomicBool,
+) -> Result<(SurfaceComplex, Vec<ImportFinding>), RejectedSource> {
     mesh.validate().map_err(|e| invalid(e.to_string()))?;
     if !scale.is_finite() || scale <= 0. {
         return Err(invalid("invalid interpreted mesh units").into());
@@ -93,10 +102,11 @@ pub(super) fn build_report(
         vertices: positions,
         triangles,
     };
-    let (adjacency, findings) = match super::topology::prepare(&mut mesh, cancel) {
-        Ok(value) => value,
-        Err(error) => return Err(RejectedSource::material(mesh, error, cancel)),
-    };
+    let (adjacency, findings) =
+        match super::topology::prepare_with_repair(&mut mesh, repair_mesh, cancel) {
+            Ok(value) => value,
+            Err(error) => return Err(RejectedSource::material(mesh, error, cancel)),
+        };
     if mesh
         .triangles
         .iter()

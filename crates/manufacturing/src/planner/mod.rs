@@ -92,28 +92,100 @@ fn remaining_geometry_units(
 // envelope. Actual physical Z remains on each materialized layer and skin key.
 type WallCacheKey = (usize, Option<usize>, [u64; 4], Option<usize>);
 
+enum LayerWallPerimeters {
+    Uniform(u32),
+    PerIsland {
+        per_polygon: Vec<u32>,
+        key_hash: u64,
+    },
+}
+
+impl LayerWallPerimeters {
+    fn key_tag(&self) -> u64 {
+        match self {
+            Self::Uniform(count) => u64::from(*count),
+            Self::PerIsland { key_hash, .. } => *key_hash,
+        }
+    }
+}
+
+fn polygon_xy_bounds(polygon: &geo::Polygon<f64>) -> Option<([f64; 2], [f64; 2])> {
+    let mut min = [f64::INFINITY; 2];
+    let mut max = [f64::NEG_INFINITY; 2];
+    let mut any = false;
+    for coord in polygon.exterior().coords() {
+        any = true;
+        min[0] = min[0].min(coord.x);
+        min[1] = min[1].min(coord.y);
+        max[0] = max[0].max(coord.x);
+        max[1] = max[1].max(coord.y);
+    }
+    any.then_some((min, max))
+}
+
 fn effective_wall_perimeters(
     intent: &ManufacturingIntent,
     index: u32,
     layer_count: usize,
     elevation: &LayerElevation,
-    reinforce_z_bands: &[([f64; 2], u32)],
-) -> u32 {
+    material: &geo::MultiPolygon<f64>,
+    reinforce_targets: &[face_rules::ReinforceTarget],
+) -> LayerWallPerimeters {
     if intent.recipe.top_surface.one_wall_top
         && !matches!(intent.printer.workflow, JobWorkflow::FixedDualMarlin { .. })
         && intent.recipe.perimeter_count > 1
         && index > 0
         && index as usize + 1 == layer_count
     {
-        1
-    } else {
-        let extra = reinforce_z_bands
-            .iter()
-            .filter(|(z, _)| elevation.z >= z[0] - 0.05 && elevation.lower_z <= z[1] + 0.05)
-            .map(|(_, extra)| *extra)
-            .max()
-            .unwrap_or(0);
-        intent.recipe.perimeter_count.saturating_add(extra)
+        return LayerWallPerimeters::Uniform(1);
+    }
+    let base = intent.recipe.perimeter_count;
+    if reinforce_targets.is_empty() || material.0.is_empty() {
+        return LayerWallPerimeters::Uniform(base);
+    }
+    let pad = 0.5 * intent.recipe.bead_width_mm + 0.05;
+    let active: Vec<&face_rules::ReinforceTarget> = reinforce_targets
+        .iter()
+        .filter(|t| {
+            elevation.z >= t.bounds_mm.min[2] - 0.05
+                && elevation.lower_z <= t.bounds_mm.max[2] + 0.05
+        })
+        .collect();
+    if active.is_empty() {
+        return LayerWallPerimeters::Uniform(base);
+    }
+    let mut per_polygon = Vec::with_capacity(material.0.len());
+    for polygon in &material.0 {
+        let extra = if let Some((min, max)) = polygon_xy_bounds(polygon) {
+            active
+                .iter()
+                .filter(|t| {
+                    max[0] >= t.bounds_mm.min[0] - pad
+                        && min[0] <= t.bounds_mm.max[0] + pad
+                        && max[1] >= t.bounds_mm.min[1] - pad
+                        && min[1] <= t.bounds_mm.max[1] + pad
+                })
+                .map(|t| t.extra_perimeters)
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        per_polygon.push(base.saturating_add(extra));
+    }
+    let first = per_polygon[0];
+    if per_polygon.iter().all(|&c| c == first) {
+        return LayerWallPerimeters::Uniform(first);
+    }
+    // High bit distinguishes localized per-island masks from uniform u32 counts.
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &count in &per_polygon {
+        hash ^= u64::from(count);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    LayerWallPerimeters::PerIsland {
+        per_polygon,
+        key_hash: hash | (1u64 << 63),
     }
 }
 
@@ -1107,7 +1179,7 @@ fn admit_schedule<'model>(
             &native_surfaces,
             &construction,
             &material_twin,
-            &resolved_face_rules.reinforce_z_bands,
+            &resolved_face_rules.reinforce_targets,
             retained_points,
             wall_memo,
             neighborhoods.work_mut(),
@@ -1294,8 +1366,10 @@ fn admit_schedule<'model>(
                 index,
                 count as usize,
                 elevation,
-                &resolved_face_rules.reinforce_z_bands,
+                &sections[current].material,
+                &resolved_face_rules.reinforce_targets,
             );
+            let perim_tag = effective_perimeters.key_tag();
             let next_key = (
                 current,
                 below,
@@ -1309,7 +1383,7 @@ fn admit_schedule<'model>(
                         zone.physical_z_mm[0] <= elevation.lower_z && z <= zone.physical_z_mm[1]
                     })
                 }),
-                effective_perimeters,
+                perim_tag,
             );
             let actual_height = z - elevation.lower_z;
             let limits = input.intent.effective_deposition_limits();
@@ -1320,7 +1394,7 @@ fn admit_schedule<'model>(
                 envelope[0].to_bits(),
                 envelope[1].to_bits(),
                 limits.min_bead_width_mm.max(actual_height).to_bits(),
-                u64::from(effective_perimeters),
+                perim_tag,
             ];
             // Identical material plans identical walls: key by the first span
             // with bit-equal material so repeated prismatic layers share one plan.
@@ -1740,47 +1814,129 @@ fn admit_schedule<'model>(
                         let layout = match remembered {
                             Some(plan) => plan,
                             None => {
-                                let eff_perims = effective_wall_perimeters(
+                                let layer_perims = effective_wall_perimeters(
                                     input.intent,
                                     index,
                                     count as usize,
                                     elevation,
-                                    &resolved_face_rules.reinforce_z_bands,
+                                    &sections[current].material,
+                                    &resolved_face_rules.reinforce_targets,
                                 );
-                                let mut layer_recipe;
-                                let wall_recipe = if eff_perims == recipe.perimeter_count {
-                                    recipe
-                                } else {
-                                    layer_recipe = recipe.clone();
-                                    layer_recipe.perimeter_count = eff_perims;
-                                    &layer_recipe
+                                let plan = match &layer_perims {
+                                    LayerWallPerimeters::PerIsland { per_polygon, .. }
+                                        if required_owner.is_none()
+                                            && construction_phase.is_none()
+                                            && construction.domains.is_empty() =>
+                                    {
+                                        let mut groups =
+                                            BTreeMap::<u32, Vec<geo::Polygon<f64>>>::new();
+                                        for (poly, &perims) in sections[current]
+                                            .material
+                                            .0
+                                            .iter()
+                                            .zip(per_polygon.iter())
+                                        {
+                                            groups.entry(perims).or_default().push(poly.clone());
+                                        }
+                                        let mut group_plans = Vec::with_capacity(groups.len());
+                                        for (eff_perims, polys) in groups {
+                                            let group_material = geo::MultiPolygon(polys);
+                                            let group_required =
+                                                region::RequiredMaterial::from_section(
+                                                    &group_material,
+                                                );
+                                            let mut group_recipe;
+                                            let wall_recipe =
+                                                if eff_perims == recipe.perimeter_count {
+                                                    recipe
+                                                } else {
+                                                    group_recipe = recipe.clone();
+                                                    group_recipe.perimeter_count = eff_perims;
+                                                    &group_recipe
+                                                };
+                                            let sub_plan = walls::plan_section_walls(
+                                                walls::WallRequest {
+                                                    material: &group_material,
+                                                    required: &group_required,
+                                                    recipe: wall_recipe,
+                                                    limits: &limits,
+                                                    nozzle_diameter_mm: input
+                                                        .intent
+                                                        .printer
+                                                        .nozzle_diameter_mm,
+                                                    lower_z: elevation.lower_z,
+                                                    upper_z: z,
+                                                    retained_points: retained_wall_points,
+                                                    owned_bytes: wall_owned_bytes,
+                                                },
+                                                neighborhoods.work_mut(),
+                                                cancel,
+                                            )
+                                            .map_err(|mut failure| {
+                                                failure.message = format!(
+                                                    "layer {index} (section Z={sample} mm, deposition Z={z} mm, height={height} mm): {}",
+                                                    failure.message
+                                                );
+                                                failure
+                                            })?;
+                                            group_plans.push(sub_plan);
+                                        }
+                                        Arc::new(walls::WallPlan::merge(group_plans)?)
+                                    }
+                                    other => {
+                                        let eff_perims = match other {
+                                            LayerWallPerimeters::Uniform(n) => *n,
+                                            LayerWallPerimeters::PerIsland {
+                                                per_polygon, ..
+                                            } => per_polygon
+                                                .iter()
+                                                .copied()
+                                                .max()
+                                                .unwrap_or(recipe.perimeter_count),
+                                        };
+                                        let mut layer_recipe;
+                                        let wall_recipe = if eff_perims == recipe.perimeter_count {
+                                            recipe
+                                        } else {
+                                            layer_recipe = recipe.clone();
+                                            layer_recipe.perimeter_count = eff_perims;
+                                            &layer_recipe
+                                        };
+                                        Arc::new(
+                                            construction
+                                                .walls(
+                                                    walls::WallRequest {
+                                                        material: &sections[current].material,
+                                                        required: &required_material,
+                                                        recipe: wall_recipe,
+                                                        limits: &limits,
+                                                        nozzle_diameter_mm: input
+                                                            .intent
+                                                            .printer
+                                                            .nozzle_diameter_mm,
+                                                        lower_z: elevation.lower_z,
+                                                        upper_z: z,
+                                                        retained_points: retained_wall_points,
+                                                        owned_bytes: wall_owned_bytes,
+                                                    },
+                                                    envelope_key,
+                                                    wall_memo,
+                                                    neighborhoods.work_mut(),
+                                                    cancel,
+                                                )
+                                                .map_err(|mut failure| {
+                                                    failure.message = format!(
+                                                        "layer {index} (section Z={sample} mm, deposition Z={z} mm, height={height} mm): {}",
+                                                        failure.message
+                                                    );
+                                                    failure
+                                                })?,
+                                        )
+                                    }
                                 };
-                                let plan = Arc::new(
-                            construction.walls(
-                        walls::WallRequest {
-                            material: &sections[current].material,
-                            required: &required_material,
-                            recipe: wall_recipe,
-                            limits: &limits,
-                            nozzle_diameter_mm: input.intent.printer.nozzle_diameter_mm,
-                            lower_z: elevation.lower_z,
-                            upper_z: z,
-                            retained_points: retained_wall_points,
-                            owned_bytes: wall_owned_bytes,
-                        },
-                        envelope_key,
-                        wall_memo,
-                        neighborhoods.work_mut(),
-                        cancel,
-                    ).map_err(|mut failure| {
-                        failure.message = format!(
-                            "layer {index} (section Z={sample} mm, deposition Z={z} mm, height={height} mm): {}",
-                            failure.message
-                        );
-                        failure
-                    })?,
-                                );
-                                if let Some(key) = memo_key {
+                                if let Some(key) = memo_key
+                                    && matches!(layer_perims, LayerWallPerimeters::Uniform(_))
+                                {
                                     wall_memo.insert(&sections[current].material, key, &plan);
                                 }
                                 plan
@@ -4006,6 +4162,7 @@ fn empty_coverage(_fraction: f64) -> PlanarRegionCoverage {
         support_area_mm2: 0.0,
         support_nominal_deposition_volume_mm3: 0.0,
         unsupported_overhang_mm: 0.0,
+        unsupported_overhang_bounds_mm: None,
         support_omitted_wall_mm: 0.0,
         thin_widened_mm: 0.0,
         thin_omitted_area_mm2: 0.0,
@@ -4027,7 +4184,7 @@ fn prefill_walls(
     native_surfaces: &[NativeSurfaceSpan],
     construction: &color::Construction,
     material_twin: &[usize],
-    reinforce_z_bands: &[([f64; 2], u32)],
+    reinforce_targets: &[face_rules::ReinforceTarget],
     retained_points: usize,
     wall_memo: &mut WallMemo,
     work: &mut usize,
@@ -4058,13 +4215,16 @@ fn prefill_walls(
         }
         let actual_height = elevation.z - elevation.lower_z;
         let envelope = walls::width_envelope(&limits, actual_height)?;
-        let eff_perims = effective_wall_perimeters(
+        let LayerWallPerimeters::Uniform(eff_perims) = effective_wall_perimeters(
             input.intent,
             index,
             schedule.len(),
             elevation,
-            reinforce_z_bands,
-        );
+            &sections[current].material,
+            reinforce_targets,
+        ) else {
+            continue;
+        };
         let key = [
             envelope[0].to_bits(),
             envelope[1].to_bits(),

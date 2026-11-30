@@ -1880,6 +1880,7 @@ async fn source_capture_and_saved_return_exceed_retired_byte_quotas_without_reme
             session_id: before.session_id.clone(),
             base_revision: before.revision,
             target: Some(NativePath::from_os_str(project.as_os_str()).unwrap()),
+            copy_only: false,
         },
     )
     .await;

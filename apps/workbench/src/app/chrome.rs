@@ -290,6 +290,13 @@ impl Workbench {
                                 ui.add(egui::DragValue::new(plate).range(1..=u32::MAX));
                             });
                         }
+                        ui.checkbox(
+                            &mut self.import_options.repair_mesh,
+                            "Repair mesh defects (STL / 3MF)",
+                        )
+                        .on_hover_text(
+                            "Opt in to bounded crack welding (≤0.25 mm), T-junction splitting, dangling-fin removal, and open-hole patching. Every repair is recorded in Import details.",
+                        );
                         self.button(ui, Action::Import);
                     });
                     ui.separator();
@@ -384,16 +391,54 @@ impl Workbench {
                             .and_then(|s| s.rsplit(['/', '\\']).next())
                             .unwrap_or("Untitled");
                         let dirty = self.state.project.as_ref().is_some_and(|p| p.dirty);
+                        let autosaved = dirty
+                            && self.state.project.as_ref().is_some_and(|p| {
+                                self.state.autosaved_revision == Some(p.revision)
+                            });
                         ui.add(
                             egui::Label::new(format!(
                                 "{label}{}",
-                                if dirty { " · Unsaved" } else { "" }
+                                if autosaved {
+                                    " · Unsaved (Autosaved)"
+                                } else if dirty {
+                                    " · Unsaved"
+                                } else {
+                                    ""
+                                }
                             ))
                             .truncate(),
                         );
                     }
                 });
             });
+            if let Some(draft) = self.state.recovery_draft.clone() {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        ui::Tokens::for_ui(ui).warning,
+                        format!(
+                            "Unsaved recovery draft available ({} · rev {})",
+                            draft.label, draft.revision.0
+                        ),
+                    );
+                    if ui
+                        .add_enabled(!self.state.busy, egui::Button::new("Recover draft"))
+                        .on_hover_text(
+                            "Open the autosaved .spil draft from your previous session; use Save As… afterward to save to your project folder.",
+                        )
+                        .clicked()
+                    {
+                        self.queued_host = Some(Command::RecoverAutosave);
+                    }
+                    if ui
+                        .add_enabled(!self.state.busy, egui::Button::new("Discard"))
+                        .on_hover_text("Delete the autosaved recovery draft")
+                        .clicked()
+                    {
+                        self.queued_host = Some(Command::DiscardAutosave);
+                    }
+                });
+            }
             ui.separator();
             ui.horizontal(|ui| {
                 if compact {

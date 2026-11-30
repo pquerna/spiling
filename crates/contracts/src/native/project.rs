@@ -570,12 +570,14 @@ pub fn project_call(command: ProjectCommand, id: &str) -> Result<ProjectCall, St
             session_id,
             base_revision,
             target,
+            copy_only,
         } => {
             return Ok(ProjectCall::Save(rpc::SaveProjectRequest {
                 parent: format!("sessions/{}", session_id.as_str()),
                 request_id: id.into(),
                 base_revision: base_revision.0,
                 target: target.map(TryInto::try_into).transpose()?,
+                copy_only,
             }));
         }
         ProjectCommand::ImportSurfaceImageFinish {
@@ -927,6 +929,7 @@ impl TryFrom<rpc::SaveProjectRequest> for ProjectCommand {
             session_id: session_parent(&v.parent)?,
             base_revision: SceneRevision(v.base_revision),
             target: v.target.map(TryInto::try_into).transpose()?,
+            copy_only: v.copy_only,
         })
     }
 }

@@ -26,6 +26,7 @@ impl TryFrom<rpc::ReloadDefinitionRequest> for GeometryCommand {
             options: ModelImportOptions {
                 stl_unit: options.stl_unit.map(|v| v.try_into()).transpose()?,
                 source_plate: options.source_plate,
+                repair_mesh: options.repair_mesh,
             },
             display: SourceDisplayDemand::try_from(value.display)?,
             preview_only: value.preview_only,

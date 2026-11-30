@@ -532,13 +532,14 @@ fn decode_container_inner(
             return Err(invalid("STL has no source-plate selection").into());
         }
         let mesh = spiling_model_import::stl::decode(bytes, cancel).map_err(decode_error)?;
-        let (complex, mut findings) = normalize::build_report(
+        let (complex, mut findings) = normalize::build_report_with_options(
             mesh,
             options
                 .stl_unit
                 .unwrap_or(SourceUnit::Millimetre)
                 .scale_to_mm(),
             Affine::IDENTITY,
+            options.repair_mesh,
             cancel,
         )?;
         findings.push(finding(
@@ -597,26 +598,33 @@ fn decode_container_inner(
     }
     let leaves = package.leaves(cancel).map_err(decode_error)?;
     if leaves.iter().any(|l| l.role == Role::Negative) {
-        return composition::negative_objects(&package, leaves, &findings, selected_plate, cancel)
-            .map_err(|mut failure| {
-                if failure.error.import_diagnostic.is_none()
-                    && matches!(
-                        failure.error.code,
-                        GeometryErrorCode::UnsupportedGeometry | GeometryErrorCode::InvalidGeometry
-                    )
-                {
-                    failure.error.import_diagnostic = Some(Box::new(ImportDiagnostic {
-                        kind: ImportFailureKind::Composition,
-                        source_name: "Source".into(),
-                        object_name: format!("{} · source plate {}", package.root, selected_plate),
-                        source_hash: None,
-                        bounds_mm: None,
-                        preview: None,
-                        preview_definition: None,
-                    }));
-                }
-                failure
-            });
+        return composition::negative_objects(
+            &package,
+            leaves,
+            &findings,
+            selected_plate,
+            options.repair_mesh,
+            cancel,
+        )
+        .map_err(|mut failure| {
+            if failure.error.import_diagnostic.is_none()
+                && matches!(
+                    failure.error.code,
+                    GeometryErrorCode::UnsupportedGeometry | GeometryErrorCode::InvalidGeometry
+                )
+            {
+                failure.error.import_diagnostic = Some(Box::new(ImportDiagnostic {
+                    kind: ImportFailureKind::Composition,
+                    source_name: "Source".into(),
+                    object_name: format!("{} · source plate {}", package.root, selected_plate),
+                    source_hash: None,
+                    bounds_mm: None,
+                    preview: None,
+                    preview_definition: None,
+                }));
+            }
+            failure
+        });
     }
     let controls: Vec<_> = leaves
         .iter()
@@ -656,15 +664,19 @@ fn decode_container_inner(
             selected_plate,
             leaf.volume_index
         );
-        let (complex, mut local_findings) =
-            normalize::build_report((*leaf.mesh).clone(), 1., linear, cancel).map_err(
-                |failure| {
-                    failure.object(format!(
-                        "{}:{} · {}",
-                        leaf.object.part, leaf.object.id, leaf.name
-                    ))
-                },
-            )?;
+        let (complex, mut local_findings) = normalize::build_report_with_options(
+            (*leaf.mesh).clone(),
+            1.,
+            linear,
+            options.repair_mesh,
+            cancel,
+        )
+        .map_err(|failure| {
+            failure.object(format!(
+                "{}:{} · {}",
+                leaf.object.part, leaf.object.id, leaf.name
+            ))
+        })?;
         local_findings.extend(findings.clone());
         for control in controls
             .iter()

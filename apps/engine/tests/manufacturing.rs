@@ -477,6 +477,7 @@ async fn alternatives_check() {
             session_id,
             base_revision: saved_revision,
             target: None,
+            copy_only: false,
         })
         .await
         .unwrap()
@@ -623,6 +624,7 @@ async fn save(client: &mut EngineClient, path: &Path) {
             session_id: s.session_id,
             base_revision: s.revision,
             target: Some(native(path)),
+            copy_only: false,
         })
         .await
         .unwrap()
@@ -1642,6 +1644,7 @@ async fn queued_save_rejects_intent_only_revision_change_before_snapshot_or_comm
             session_id: captured_scene.session_id.clone(),
             base_revision: captured_scene.revision,
             target: None,
+            copy_only: false,
         })
         .await
         .unwrap()

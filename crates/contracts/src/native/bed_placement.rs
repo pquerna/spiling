@@ -29,6 +29,11 @@ impl TryFrom<rpc::PlaceOnBedRequest> for GeometryCommand {
                 .load_axis_local
                 .map(super::auto_orient::vec3_from_wire)
                 .transpose()?,
+            lay_flat_face: value
+                .lay_flat_face
+                .map(FaceId::parse)
+                .transpose()
+                .map_err(|error| error.to_string())?,
         })
     }
 }

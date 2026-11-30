@@ -261,6 +261,7 @@ async fn save(c: &EngineClient, path: &Path) {
             session_id: c.hello().session_id.clone(),
             base_revision: scene(c).await.revision,
             target: Some(native(path)),
+            copy_only: false,
         })
         .await
         .unwrap()

@@ -19,6 +19,8 @@ pub struct KernelIdentity {
 pub struct ModelImportOptions {
     pub stl_unit: Option<SourceUnit>,
     pub source_plate: Option<u32>,
+    #[serde(default)]
+    pub repair_mesh: bool,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -116,6 +118,8 @@ pub enum GeometryCommand {
         orientation_goal: Option<OrientationGoal>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         load_axis_local: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lay_flat_face: Option<FaceId>,
     },
     /// Evaluate ranked multi-option orientation trade-off proposals for one
     /// occurrence against the active printer envelope, bed exclusions, and

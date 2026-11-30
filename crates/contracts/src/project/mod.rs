@@ -511,6 +511,10 @@ pub enum ProjectCommand {
         session_id: SessionId,
         base_revision: SceneRevision,
         target: Option<NativePath>,
+        /// When true, writes a standalone recovery/autosave `.spil` copy to
+        /// `target` without changing the active project's saved path or dirty state.
+        #[serde(default)]
+        copy_only: bool,
     },
     Undo {
         session_id: SessionId,

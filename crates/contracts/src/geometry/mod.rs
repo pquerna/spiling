@@ -1203,6 +1203,8 @@ pub enum ImportFindingCode {
     NonPrintable,
     /// A source construct its reader read another way (the reader's own note).
     SourceReading,
+    /// Opt-in bounded repair of open boundaries or nonmanifold mesh defects.
+    MeshRepair,
 }
 impl ImportFinding {
     pub fn validate(&self) -> Result<(), GeometryError> {

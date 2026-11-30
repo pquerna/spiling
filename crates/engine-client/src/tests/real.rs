@@ -532,6 +532,7 @@ async fn project_writer_lock_read_only_rejections_and_kill_release_are_recoverab
             session_id: summary.session_id,
             base_revision: summary.revision,
             target: Some(NativePath::from_os_str(path.as_os_str()).unwrap()),
+            copy_only: false,
         })
         .await
         .unwrap();
@@ -640,6 +641,7 @@ async fn project_writer_lock_read_only_rejections_and_kill_release_are_recoverab
             session_id: readonly.session_id.clone(),
             base_revision: readonly.revision,
             target: None,
+            copy_only: false,
         },
         ProjectCommand::Undo {
             session_id: readonly.session_id.clone(),
@@ -946,6 +948,7 @@ async fn manufacturing_bundle_survives_save_restart_and_source_removal() {
             session_id: session.clone(),
             base_revision: scene.revision,
             target: Some(NativePath::from_os_str(project.as_os_str()).unwrap()),
+            copy_only: false,
         })
         .await
         .unwrap();

@@ -246,6 +246,7 @@ async fn personal_inventory_is_shared_but_project_copies_reopen_without_it() {
             session_id: first.hello().session_id.clone(),
             base_revision: scene_revision(&first).await,
             target: Some(native(&workspace.0.join("Job.spil"))),
+            copy_only: false,
         })
         .await
         .unwrap()
@@ -538,6 +539,7 @@ async fn complete_recipes_copy_atomically_reassess_and_reopen_without_personal_s
             session_id: client.hello().session_id.clone(),
             base_revision: scene_revision(&client).await,
             target: Some(native(&workspace.0.join("Recipes.spil"))),
+            copy_only: false,
         })
         .await
         .unwrap()
@@ -856,6 +858,7 @@ async fn hardware_capture_compiles_replays_and_reopens_without_private_inventory
             session_id: client.hello().session_id.clone(),
             base_revision: scene_revision(&client).await,
             target: Some(native(&path)),
+            copy_only: false,
         })
         .await
         .unwrap()
@@ -1077,6 +1080,7 @@ async fn bundled_reference_search_captures_declarations_stock_and_portable_proje
             session_id: client.hello().session_id.clone(),
             base_revision: scene_revision(&client).await,
             target: Some(native(&path)),
+            copy_only: false,
         })
         .await
         .unwrap()

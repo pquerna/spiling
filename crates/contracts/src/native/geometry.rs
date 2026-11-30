@@ -1202,6 +1202,7 @@ impl TryFrom<rpc::ImportPartRequest> for GeometryCommand {
                 ModelImportOptions {
                     stl_unit: options.stl_unit.map(|v| v.try_into()).transpose()?,
                     source_plate: options.source_plate,
+                    repair_mesh: options.repair_mesh,
                 }
             },
             source: required(value.source, "source")?.try_into()?,
@@ -1242,6 +1243,7 @@ pub fn geometry_call(command: GeometryCommand, id: &str) -> Result<GeometryCall,
                         .map(|u| rpc::SourceUnit::try_from(u).map(|u| u as i32))
                         .transpose()?,
                     source_plate: options.source_plate,
+                    repair_mesh: options.repair_mesh,
                 }),
                 source: Some(source.try_into()?),
                 initial_pose: Some(initial_pose.try_into()?),
@@ -1293,6 +1295,7 @@ pub fn geometry_call(command: GeometryCommand, id: &str) -> Result<GeometryCall,
             auto_orient,
             orientation_goal,
             load_axis_local,
+            lay_flat_face,
         } => {
             return Ok(GeometryCall::PlaceOnBed(rpc::PlaceOnBedRequest {
                 parent: format!("sessions/{}", session_id.as_str()),
@@ -1306,6 +1309,7 @@ pub fn geometry_call(command: GeometryCommand, id: &str) -> Result<GeometryCall,
                 load_axis_local: load_axis_local
                     .map(super::auto_orient::vec3_to_wire)
                     .transpose()?,
+                lay_flat_face: lay_flat_face.map(Into::into),
             }));
         }
         GeometryCommand::ProposeOrientations {
@@ -1353,6 +1357,7 @@ pub fn geometry_call(command: GeometryCommand, id: &str) -> Result<GeometryCall,
                             .map(|u| rpc::SourceUnit::try_from(u).map(|u| u as i32))
                             .transpose()?,
                         source_plate: options.source_plate,
+                        repair_mesh: options.repair_mesh,
                     }),
                     display: rpc::SourceDisplayDemand::from(display) as i32,
                     preview_only,
@@ -1967,6 +1972,7 @@ impl TryFrom<rpc::ImportFinding> for ImportFinding {
                 Ok(rpc::ImportFindingCode::Appearance) => ImportFindingCode::Appearance,
                 Ok(rpc::ImportFindingCode::NonPrintable) => ImportFindingCode::NonPrintable,
                 Ok(rpc::ImportFindingCode::SourceReading) => ImportFindingCode::SourceReading,
+                Ok(rpc::ImportFindingCode::MeshRepair) => ImportFindingCode::MeshRepair,
                 _ => return Err("invalid import finding code".into()),
             },
             count: v.count,
@@ -2004,6 +2010,7 @@ impl TryFrom<ImportFinding> for rpc::ImportFinding {
                 ImportFindingCode::Appearance => rpc::ImportFindingCode::Appearance,
                 ImportFindingCode::NonPrintable => rpc::ImportFindingCode::NonPrintable,
                 ImportFindingCode::SourceReading => rpc::ImportFindingCode::SourceReading,
+                ImportFindingCode::MeshRepair => rpc::ImportFindingCode::MeshRepair,
             } as i32,
             count: v.count,
             label: v.label,
@@ -2114,6 +2121,7 @@ mod tests {
                 auto_orient: false,
                 orientation_goal: None,
                 load_axis_local: None,
+                lay_flat_face: None,
             },
             GeometryCommand::PlaceOnBed {
                 session_id: session.clone(),
@@ -2124,6 +2132,18 @@ mod tests {
                 auto_orient: true,
                 orientation_goal: Some(OrientationGoal::Fastest),
                 load_axis_local: Some([0.0, 0.0, 1.0]),
+                lay_flat_face: None,
+            },
+            GeometryCommand::PlaceOnBed {
+                session_id: session.clone(),
+                base_revision: SceneRevision(4),
+                project_revision: crate::project::ProjectRevision(9),
+                occurrence_id: Some(OccurrenceId::new(2).unwrap()),
+                center_xy: false,
+                auto_orient: false,
+                orientation_goal: None,
+                load_axis_local: None,
+                lay_flat_face: Some(FaceId::from_step_entity(1).unwrap()),
             },
             GeometryCommand::ProposeOrientations {
                 session_id: session,

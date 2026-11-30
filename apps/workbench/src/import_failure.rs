@@ -17,6 +17,8 @@ pub struct Failure {
     pub summary: SceneSummary,
     pub project: ProjectId,
     pub project_revision: ProjectRevision,
+    pub source: Option<NativePath>,
+    pub options: ModelImportOptions,
     pub error: GeometryError,
     pub preview: Option<Arc<Scene>>,
     pub preview_error: Option<String>,

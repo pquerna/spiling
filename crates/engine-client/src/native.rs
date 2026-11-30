@@ -10,9 +10,10 @@ use spiling_contracts::{
     display::{validate_mesh_chunk, validate_section_chunk, validate_section_summary},
     geometry::{
         ArtifactChunkMetadata, ArtifactSummary, BedGroupPlacement, CadRevisionDiff, DefinitionId,
-        GeometryCommand, GeometryError, GeometryErrorCode, GeometryResponse, JobError, JobResult,
-        MAX_GEOMETRY_CHUNK_BYTES, ModelImportOptions, NativePath, OccurrenceId, OrientationGoal,
-        OrientationProposal, SceneSummary, SessionId, SourceDisplayDemand, SourceHash,
+        FaceId, GeometryCommand, GeometryError, GeometryErrorCode, GeometryResponse, JobError,
+        JobResult, MAX_GEOMETRY_CHUNK_BYTES, ModelImportOptions, NativePath, OccurrenceId,
+        OrientationGoal, OrientationProposal, SceneSummary, SessionId, SourceDisplayDemand,
+        SourceHash,
     },
     manufacturing::{
         DeliveryPackageDescriptor, MAX_DELIVERY_PACKAGE_BYTES, MAX_MANUFACTURING_BUNDLE_BYTES,
@@ -946,6 +947,52 @@ impl EngineRpc {
         orientation_goal: Option<OrientationGoal>,
         load_axis_local: Option<[f64; 3]>,
     ) -> Result<(SceneSummary, BedGroupPlacement), ClientError> {
+        self.place_on_bed_with_options(
+            scene,
+            project_revision,
+            occurrence_id,
+            center_xy,
+            auto_orient,
+            orientation_goal,
+            load_axis_local,
+            None,
+        )
+        .await
+    }
+
+    pub async fn lay_flat_face_on_bed(
+        &self,
+        scene: &SceneSummary,
+        project_revision: ProjectRevision,
+        occurrence_id: OccurrenceId,
+        face_id: FaceId,
+        center_xy: bool,
+    ) -> Result<(SceneSummary, BedGroupPlacement), ClientError> {
+        self.place_on_bed_with_options(
+            scene,
+            project_revision,
+            Some(occurrence_id),
+            center_xy,
+            false,
+            None,
+            None,
+            Some(face_id),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn place_on_bed_with_options(
+        &self,
+        scene: &SceneSummary,
+        project_revision: ProjectRevision,
+        occurrence_id: Option<OccurrenceId>,
+        center_xy: bool,
+        auto_orient: bool,
+        orientation_goal: Option<OrientationGoal>,
+        load_axis_local: Option<[f64; 3]>,
+        lay_flat_face: Option<FaceId>,
+    ) -> Result<(SceneSummary, BedGroupPlacement), ClientError> {
         let response = self
             .geometry(GeometryCommand::PlaceOnBed {
                 session_id: scene.session_id.clone(),
@@ -956,6 +1003,7 @@ impl EngineRpc {
                 auto_orient,
                 orientation_goal,
                 load_axis_local,
+                lay_flat_face,
             })
             .await?;
         let GeometryResponse::OperationAccepted { operation } = response else {
@@ -1607,6 +1655,18 @@ impl EngineClient {
                 center_xy,
                 auto_orient,
             )
+            .await
+    }
+    pub async fn lay_flat_face_on_bed(
+        &self,
+        scene: &SceneSummary,
+        project_revision: ProjectRevision,
+        occurrence_id: OccurrenceId,
+        face_id: FaceId,
+        center_xy: bool,
+    ) -> Result<(SceneSummary, BedGroupPlacement), ClientError> {
+        self.rpc
+            .lay_flat_face_on_bed(scene, project_revision, occurrence_id, face_id, center_xy)
             .await
     }
     #[allow(clippy::too_many_arguments)]

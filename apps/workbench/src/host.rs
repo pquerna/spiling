@@ -4,6 +4,7 @@
 
 //! Native admission and the sole frontend owner of EngineClient. No engine domain logic lives here.
 use crate::manufacture;
+pub mod autosave;
 pub mod hardware;
 pub mod library;
 pub mod recipes;
@@ -136,6 +137,8 @@ pub struct Snapshot {
     >,
     pub last_submission: Option<Arc<spiling_contracts::manufacturing::SubmissionReceipt>>,
     pub submission_in_flight: bool,
+    pub recovery_draft: Option<Arc<autosave::RecoveryDraft>>,
+    pub autosaved_revision: Option<ProjectRevision>,
     pub busy: bool,
     pub active_operation: bool,
     pub picker_open: bool,
@@ -184,6 +187,8 @@ impl Default for Snapshot {
             orientation_proposals: None,
             last_submission: None,
             submission_in_flight: false,
+            recovery_draft: None,
+            autosaved_revision: None,
             busy: true,
             active_operation: false,
             picker_open: false,
@@ -274,6 +279,9 @@ pub enum Command {
     Cancel,
     Resume,
     DismissProblems,
+    RecoverAutosave,
+    DiscardAutosave,
+    AutosaveNow,
     PauseDisplay,
     ResumeDisplay,
     CancelSection,
@@ -394,6 +402,10 @@ enum Request {
     Library(Box<LibraryAction>),
     Geometry(Box<GeometryCommand>),
     StartupOpen(crate::launch::Open),
+    ImportWithOptions {
+        source: NativePath,
+        options: spiling_contracts::geometry::ModelImportOptions,
+    },
     InspectImportFailure,
     DismissImportFailure,
     Manufacturing(Box<ManufacturingCommand>),
@@ -482,6 +494,10 @@ impl Host {
             import_preview_cancel: Arc::new(AtomicBool::new(false)),
             display_task: None,
             display_cancel: Arc::new(AtomicBool::new(false)),
+            autosave_dirty_since: None,
+            autosave_last_saved: None,
+            autosave_active: None,
+            autosave_nonce: 0,
         };
         let worker = runtime.spawn(actor.run(requests, stopped));
         Ok(Self {
@@ -509,6 +525,13 @@ impl Host {
     }
     pub fn open_from_launch(&self, open: crate::launch::Open) -> Result<(), String> {
         self.send(Request::StartupOpen(open))
+    }
+    pub fn import_with_options(
+        &self,
+        source: NativePath,
+        options: spiling_contracts::geometry::ModelImportOptions,
+    ) -> Result<(), String> {
+        self.send(Request::ImportWithOptions { source, options })
     }
     pub fn geometry(&self, command: GeometryCommand) -> Result<(), String> {
         self.send(Request::Geometry(Box::new(command)))
@@ -795,7 +818,15 @@ struct Route {
 enum Receipt {
     Open(Route),
     Save(Option<Route>),
-    Import,
+    Autosave {
+        path: PathBuf,
+        meta_path: PathBuf,
+        prior: Option<(PathBuf, PathBuf)>,
+        label: String,
+        project_id: ProjectId,
+        revision: ProjectRevision,
+    },
+    Import(NativePath, spiling_contracts::geometry::ModelImportOptions),
     Geometry,
     Manufacturing,
     Project,
@@ -852,6 +883,10 @@ struct Actor {
     import_preview_cancel: Arc<AtomicBool>,
     display_task: Option<JoinHandle<Result<Arc<Scene>, ClientError>>>,
     display_cancel: Arc<AtomicBool>,
+    autosave_dirty_since: Option<(ProjectId, ProjectRevision, std::time::Instant)>,
+    autosave_last_saved: Option<(ProjectId, ProjectRevision)>,
+    autosave_active: Option<(PathBuf, PathBuf)>,
+    autosave_nonce: u64,
 }
 impl Actor {
     fn publish(&mut self) {
@@ -888,8 +923,127 @@ impl Actor {
             || self.export_task.is_some();
         self.state.picker_open = self.dialog.is_some();
         self.state.project_path = self.route.as_ref().map(|r| r.path.clone());
+        self.track_autosave_dirty();
         self.updates.send_replace(self.state.clone());
         (self.wake)();
+    }
+    fn track_autosave_dirty(&mut self) {
+        let Some(project) = self.state.project.as_ref() else {
+            self.autosave_dirty_since = None;
+            return;
+        };
+        let has_content = self
+            .state
+            .scene
+            .as_ref()
+            .is_some_and(|s| s.occurrence_count > 0);
+        if project.dirty && !project.read_only && has_content {
+            let key = (project.project_id.clone(), project.revision);
+            if self.autosave_last_saved.as_ref() == Some(&key) {
+                self.autosave_dirty_since = None;
+            } else if !self
+                .autosave_dirty_since
+                .as_ref()
+                .is_some_and(|(id, rev, _)| *id == key.0 && *rev == key.1)
+            {
+                self.autosave_dirty_since = Some((key.0, key.1, std::time::Instant::now()));
+            }
+        } else {
+            self.autosave_dirty_since = None;
+            if !project.dirty {
+                self.state.autosaved_revision = None;
+            }
+        }
+    }
+    fn clear_active_autosave(&mut self) {
+        if let Some((spil, meta)) = self.autosave_active.take() {
+            autosave::remove_draft_files(&spil, &meta);
+        }
+        self.autosave_dirty_since = None;
+        self.autosave_last_saved = None;
+        self.state.autosaved_revision = None;
+    }
+    async fn maybe_start_autosave(&mut self, force: bool) -> bool {
+        if self.pending.is_some()
+            || self.executing
+            || self.state.phase != Phase::Running
+            || self.dialog.is_some()
+            || self.confirmation.is_some()
+            || self.export_task.is_some()
+        {
+            return false;
+        }
+        let (Some(client), Some(project), Some(scene)) = (
+            self.client.as_ref(),
+            self.state.project.as_ref(),
+            self.state.scene.as_ref(),
+        ) else {
+            return false;
+        };
+        if !project.dirty || project.read_only || scene.occurrence_count == 0 {
+            return false;
+        }
+        if !force {
+            let ready = self
+                .autosave_dirty_since
+                .as_ref()
+                .is_some_and(|(id, rev, at)| {
+                    *id == project.project_id
+                        && *rev == project.revision
+                        && at.elapsed() >= autosave::AUTOSAVE_DEBOUNCE
+                });
+            if !ready {
+                return false;
+            }
+        }
+        self.autosave_nonce = self.autosave_nonce.wrapping_add(1);
+        let Ok((spil_path, meta_path, target)) =
+            autosave::next_draft_paths(&self.config.store, self.autosave_nonce)
+        else {
+            self.autosave_dirty_since = None;
+            return false;
+        };
+        let label = project
+            .path_label
+            .as_deref()
+            .and_then(|s| s.rsplit(['/', '\\']).next())
+            .unwrap_or("Untitled")
+            .to_owned();
+        let project_id = project.project_id.clone();
+        let revision = project.revision;
+        let session_id = client.hello().session_id.clone();
+        let base_revision = scene.revision;
+        let prior = self.autosave_active.clone();
+        match client
+            .project(ProjectCommand::Save {
+                session_id,
+                base_revision,
+                target: Some(target),
+                copy_only: true,
+            })
+            .await
+        {
+            Ok(ProjectResponse::OperationAccepted { operation }) => {
+                self.accept(
+                    operation,
+                    Receipt::Autosave {
+                        path: spil_path,
+                        meta_path,
+                        prior,
+                        label,
+                        project_id,
+                        revision,
+                    },
+                    "Autosave draft",
+                )
+                .await;
+                true
+            }
+            _ => {
+                self.autosave_dirty_since = None;
+                false
+            }
+        }
     }
     fn problem(&mut self, message: impl Into<String>) {
         let mut message = message.into();
@@ -1072,8 +1226,12 @@ impl Actor {
                 _ = timer.tick() => {
                     self.check_exit().await;
                     if self.diagnostic_task.is_none() && !self.diagnostic_paused && let (Some(operation),Some(client))=(&self.state.diagnostic,&self.client) && !operation.done{self.diagnostic_task=Some(tokio::spawn(crate::diagnostics::observe(client.rpc(),operation.name.clone())));}
-                    // Idle liveness checks do not repaint or re-download project/scene state.
-                    continue;
+                    if self.maybe_start_autosave(false).await {
+                        // Fall through to publish and attach the operation observation watch.
+                    } else {
+                        // Idle liveness checks do not repaint or re-download project/scene state.
+                        continue;
+                    }
                 }
             }
             self.publish();
@@ -1190,6 +1348,8 @@ impl Actor {
         self.state.hello = None;
         self.state.project = None;
         self.state.scene = None;
+        self.state.autosaved_revision = None;
+        self.state.recovery_draft = autosave::scan_latest(&self.config.store).map(Arc::new);
         // Restart must preserve the chosen private store even when it becomes unavailable.
         // Passing the exact location at launch avoids briefly selecting a different library.
         let startup = async {
@@ -1707,6 +1867,10 @@ impl Actor {
                 };
                 self.admit(action).await
             }
+            Request::ImportWithOptions { source, options } => {
+                self.admit(Action::ImportWithOptions { source, options })
+                    .await
+            }
             Request::Manufacturing(command) => self.manufacturing(*command).await,
             Request::SendToPrinter {
                 command,
@@ -1929,6 +2093,28 @@ impl Actor {
                 }
                 self.state.problems.clear();
             }
+            Request::Command(Command::RecoverAutosave) => {
+                if let Some(draft) = self.state.recovery_draft.clone() {
+                    self.state.recovery_draft = None;
+                    self.admit(Action::Open {
+                        path: draft.path.clone(),
+                        read_only: false,
+                        recover_previous: false,
+                    })
+                    .await;
+                }
+            }
+            Request::Command(Command::DiscardAutosave) => {
+                if let Some(draft) = self.state.recovery_draft.take()
+                    && let Ok(spil_os) = draft.path.to_os_string()
+                {
+                    autosave::remove_draft_files(Path::new(&spil_os), &draft.meta_path);
+                    self.state.message = "Discarded unsaved recovery draft".into();
+                }
+            }
+            Request::Command(Command::AutosaveNow) => {
+                let _ = self.maybe_start_autosave(true).await;
+            }
             Request::Command(Command::Cancel) => self.cancel().await,
             Request::Command(Command::Resume) => {
                 self.diagnostic_paused = false;
@@ -2126,6 +2312,9 @@ impl Actor {
             return;
         }
         if matches!(action, Action::Close | Action::Restart) {
+            if matches!(action, Action::Close) {
+                self.clear_active_autosave();
+            }
             self.cleanup().await;
             if matches!(action, Action::Close) {
                 self.state.phase = Phase::Closed;
@@ -2189,6 +2378,7 @@ impl Actor {
                     session_id,
                     base_revision,
                     target,
+                    copy_only: false,
                 }
             }
             Action::Undo => ProjectCommand::Undo {
@@ -2206,14 +2396,15 @@ impl Actor {
                         display: spiling_contracts::geometry::SourceDisplayDemand::Preview,
                         session_id,
                         base_revision,
-                        source,
-                        options: import_options,
+                        source: source.clone(),
+                        options: import_options.clone(),
                         initial_pose: RigidPoseMm::IDENTITY,
                     })
                     .await;
                 match result {
                     Ok(GeometryResponse::OperationAccepted { operation }) => {
-                        self.accept(operation, Receipt::Import, label).await
+                        self.accept(operation, Receipt::Import(source, import_options), label)
+                            .await
                     }
                     Ok(_) => self.problem("Import returned an unexpected native reply"),
                     Err(error) => {
@@ -2277,6 +2468,7 @@ impl Actor {
         match client.project(command).await {
             Ok(ProjectResponse::SceneChanged { info, .. } | ProjectResponse::Status { info }) => {
                 if new {
+                    self.clear_active_autosave();
                     self.route = None;
                 }
                 self.state.project = Some(Arc::new(info));
@@ -2391,7 +2583,7 @@ impl Actor {
         }
         let pending = self.pending.take().expect("terminal pending operation");
         let completed = operation.status == JobStatus::Completed;
-        if matches!(pending.receipt, Receipt::Import) {
+        if let Receipt::Import(ref source, ref options) = pending.receipt {
             self.import_preview_cancel.store(true, Ordering::Release);
             if let Some(task) = self.import_preview_task.take() {
                 task.abort();
@@ -2411,6 +2603,8 @@ impl Actor {
                     summary: summary.clone(),
                     project: project.project_id.clone(),
                     project_revision: project.revision,
+                    source: Some(source.clone()),
+                    options: options.clone(),
                     error: error.clone(),
                     preview: None,
                     preview_error: None,
@@ -2420,7 +2614,7 @@ impl Actor {
 
         let mut refusal = None;
         match (&pending.receipt, &operation.result) {
-            (Receipt::Import, Some(JobResult::Scene { .. })) if completed => {
+            (Receipt::Import(..), Some(JobResult::Scene { .. })) if completed => {
                 crate::performance::mark("import_published");
             }
             (Receipt::Open(route), Some(JobResult::Scene { summary })) if completed => {
@@ -2434,6 +2628,7 @@ impl Actor {
                     task.abort();
                 }
                 crate::performance::mark("open_published");
+                self.clear_active_autosave();
                 self.route = Some(route.clone());
                 Arc::make_mut(&mut self.state.library)
                     .hardware
@@ -2441,6 +2636,7 @@ impl Actor {
                 let _ = summary;
             }
             (Receipt::Save(route), Some(JobResult::ProjectSaved { info })) if completed => {
+                self.clear_active_autosave();
                 if let Some(route) = route {
                     let mut route = route.clone();
                     route.uncertain = false;
@@ -2448,6 +2644,47 @@ impl Actor {
                 }
                 self.state.project = Some(Arc::new(info.clone()));
                 self.remember_hardware_selection().await;
+            }
+            (
+                Receipt::Autosave {
+                    path,
+                    meta_path,
+                    prior,
+                    label,
+                    project_id,
+                    revision,
+                },
+                Some(JobResult::ProjectSaved { .. }),
+            ) if completed => {
+                if let Ok(native) = NativePath::from_os_str(path.as_os_str()) {
+                    let draft = autosave::RecoveryDraft {
+                        path: native,
+                        meta_path: meta_path.clone(),
+                        label: label.clone(),
+                        project_id: project_id.clone(),
+                        revision: *revision,
+                        saved_unix_secs: autosave::unix_secs(),
+                    };
+                    if autosave::write_meta_atomic(meta_path, &draft).is_ok() {
+                        if let Some((old_spil, old_meta)) = prior {
+                            autosave::remove_draft_files(old_spil, old_meta);
+                        }
+                        self.autosave_active = Some((path.clone(), meta_path.clone()));
+                        self.autosave_last_saved = Some((project_id.clone(), *revision));
+                        self.autosave_dirty_since = None;
+                        self.state.autosaved_revision = Some(*revision);
+                        self.state.recovery_draft = None;
+                    }
+                }
+            }
+            (
+                Receipt::Autosave {
+                    path, meta_path, ..
+                },
+                _,
+            ) if !completed => {
+                autosave::remove_draft_files(path, meta_path);
+                self.autosave_dirty_since = None;
             }
             (Receipt::Save(route), Some(JobResult::ProjectSaveUncertain { info }))
                 if operation.status == JobStatus::Failed && info.save_uncertain =>
@@ -2747,7 +2984,8 @@ impl Actor {
                     )));
                 }
             }
-            (Receipt::Import | Receipt::Geometry, Some(JobResult::Scene { .. })) if completed => {}
+            (Receipt::Import(..) | Receipt::Geometry, Some(JobResult::Scene { .. }))
+                if completed => {}
             _ if completed => {
                 self.disconnect(
                     "Native completion did not contain the required project receipt".into(),
@@ -2760,8 +2998,10 @@ impl Actor {
         if let Some(refusal) = refusal {
             self.problem(refusal);
         } else if completed {
-            self.state.message = format!("{label} completed");
-        } else {
+            if !matches!(pending.receipt, Receipt::Autosave { .. }) {
+                self.state.message = format!("{label} completed");
+            }
+        } else if !matches!(pending.receipt, Receipt::Autosave { .. }) {
             let detail = operation
                 .error
                 .as_ref()

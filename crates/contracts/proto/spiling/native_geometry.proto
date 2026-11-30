@@ -58,6 +58,7 @@ message PlaceOnBedRequest {
   bool auto_orient = 7;
   optional OrientationGoal orientation_goal = 8;
   optional Vec3 load_axis_local = 9;
+  optional string lay_flat_face = 10;
 }
 enum OrientationGoal {
   ORIENTATION_GOAL_UNSPECIFIED = 0;
@@ -275,8 +276,8 @@ message LayoutPlacement { uint32 source = 1; bool copy = 2; RigidPoseMm pose = 3
 message PrepareLayoutRequest { string parent = 1; string request_id = 2; uint32 base_revision = 3; uint32 project_revision = 4; LayoutRequest request = 5; }
 message ApplyLayoutRequest { string session_id = 1; uint32 base_revision = 2; uint32 project_revision = 3; string proposal_id = 4; }
 
-message ModelImportOptions { optional SourceUnit stl_unit = 1; optional uint32 source_plate = 2; }
+message ModelImportOptions { optional SourceUnit stl_unit = 1; optional uint32 source_plate = 2; bool repair_mesh = 3; }
 
 enum ImportFindingKind { IMPORT_FINDING_KIND_UNSPECIFIED = 0; IMPORT_FINDING_KIND_INFORMATION = 1; IMPORT_FINDING_KIND_CHANGED = 2; IMPORT_FINDING_KIND_NOT_APPLIED = 3; }
-enum ImportFindingCode { IMPORT_FINDING_CODE_UNSPECIFIED = 0; IMPORT_FINDING_CODE_INTERPRETED_UNITS = 1; IMPORT_FINDING_CODE_DEGENERATE_FACETS = 2; IMPORT_FINDING_CODE_DUPLICATE_FACETS = 3; IMPORT_FINDING_CODE_BOUNDARY_WELD = 4; IMPORT_FINDING_CODE_CORRECTED_WINDING = 5; IMPORT_FINDING_CODE_COMPONENT_UNION = 6; IMPORT_FINDING_CODE_NEGATIVE_VOLUMES = 7; IMPORT_FINDING_CODE_FOREIGN_SETTINGS = 8; IMPORT_FINDING_CODE_PROCESS_CONTROL = 9; IMPORT_FINDING_CODE_SOURCE_PLATE = 10; IMPORT_FINDING_CODE_ANALYTIC_RECOVERY = 11; IMPORT_FINDING_CODE_APPEARANCE = 12; IMPORT_FINDING_CODE_NON_PRINTABLE = 13; IMPORT_FINDING_CODE_SOURCE_READING = 14; }
+enum ImportFindingCode { IMPORT_FINDING_CODE_UNSPECIFIED = 0; IMPORT_FINDING_CODE_INTERPRETED_UNITS = 1; IMPORT_FINDING_CODE_DEGENERATE_FACETS = 2; IMPORT_FINDING_CODE_DUPLICATE_FACETS = 3; IMPORT_FINDING_CODE_BOUNDARY_WELD = 4; IMPORT_FINDING_CODE_CORRECTED_WINDING = 5; IMPORT_FINDING_CODE_COMPONENT_UNION = 6; IMPORT_FINDING_CODE_NEGATIVE_VOLUMES = 7; IMPORT_FINDING_CODE_FOREIGN_SETTINGS = 8; IMPORT_FINDING_CODE_PROCESS_CONTROL = 9; IMPORT_FINDING_CODE_SOURCE_PLATE = 10; IMPORT_FINDING_CODE_ANALYTIC_RECOVERY = 11; IMPORT_FINDING_CODE_APPEARANCE = 12; IMPORT_FINDING_CODE_NON_PRINTABLE = 13; IMPORT_FINDING_CODE_SOURCE_READING = 14; IMPORT_FINDING_CODE_MESH_REPAIR = 15; }
 message ImportFinding { ImportFindingKind kind = 1; ImportFindingCode code = 2; uint32 count = 3; string label = 4; string detail = 5; AabbMm bounds_mm = 6; optional double displacement_mm = 7; }

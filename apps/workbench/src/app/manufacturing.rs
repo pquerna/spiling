@@ -142,6 +142,7 @@ pub(super) struct ManufacturingUi {
     pub(super) trial: Option<super::alternative::Trial>,
     pub(super) inspected_option: Option<spiling_contracts::geometry::SourceHash>,
     pub(super) comparison_no_height_match: bool,
+    orient_load_axis: Option<[f64; 3]>,
     lan_form: LanDeliveryForm,
 }
 impl ManufacturingUi {
@@ -436,30 +437,33 @@ impl Workbench {
         // selection): rest on the bed, optionally choose a lower-overhang
         // resting orientation, keep XY when the printer admits it there, else
         // centre; one undo step.
-        let place = |center_xy, auto_orient, orientation_goal| GeometryCommand::PlaceOnBed {
-            session_id: hello.session_id.clone(),
-            base_revision: scene.summary.revision,
-            project_revision: project.revision,
-            occurrence_id: occurrence.map(|o| o.occurrence_id),
-            center_xy,
-            auto_orient,
-            orientation_goal,
-            load_axis_local: None,
-        };
+        let load_axis_local = self.manufacturing.orient_load_axis;
+        let place =
+            |center_xy, auto_orient, orientation_goal, lay_flat_face| GeometryCommand::PlaceOnBed {
+                session_id: hello.session_id.clone(),
+                base_revision: scene.summary.revision,
+                project_revision: project.revision,
+                occurrence_id: occurrence.map(|o| o.occurrence_id),
+                center_xy,
+                auto_orient,
+                orientation_goal,
+                load_axis_local,
+                lay_flat_face,
+            };
         let (place_label, centre_label, orient_label) = if occurrence.is_some() {
             ("Place on bed", "Centre on bed", "Auto-orient")
         } else {
             ("Place all on bed", "Centre all on bed", "Auto-orient all")
         };
         if ui::primary(ui, place_label, reason) {
-            self.queued_geometry = Some(place(false, false, None));
+            self.queued_geometry = Some(place(false, false, None, None));
         }
         if ui
             .add_enabled(reason.is_none(), egui::Button::new(centre_label))
             .on_disabled_hover_text(reason.unwrap_or_default())
             .clicked()
         {
-            self.queued_geometry = Some(place(true, false, None));
+            self.queued_geometry = Some(place(true, false, None, None));
         }
         if ui
             .add_enabled(reason.is_none(), egui::Button::new(orient_label))
@@ -469,24 +473,75 @@ impl Workbench {
             .on_disabled_hover_text(reason.unwrap_or_default())
             .clicked()
         {
-            self.queued_geometry = Some(place(false, true, None));
+            self.queued_geometry = Some(place(false, true, None, None));
         }
-        if let Some(occ) = occurrence
+        if let Some(selected_face) = self.selected.as_ref()
+            && self.state.inspection.as_ref().is_some_and(|insp| {
+                insp.reference == *selected_face
+                    && matches!(
+                        insp.face.geometry.analytic,
+                        Some(AnalyticSurfaceDescription::Plane { .. })
+                    )
+            })
             && ui
+                .add_enabled(
+                    reason.is_none(),
+                    egui::Button::new("Lay selected face flat"),
+                )
+                .on_hover_text(
+                    "Rotate the part so the selected flat face rests directly on the build plate",
+                )
+                .on_disabled_hover_text(reason.unwrap_or_default())
+                .clicked()
+        {
+            self.queued_geometry = Some(GeometryCommand::PlaceOnBed {
+                session_id: hello.session_id.clone(),
+                base_revision: scene.summary.revision,
+                project_revision: project.revision,
+                occurrence_id: Some(selected_face.occurrence_id),
+                center_xy: false,
+                auto_orient: false,
+                orientation_goal: None,
+                load_axis_local: None,
+                lay_flat_face: Some(selected_face.face_id.clone()),
+            });
+        }
+        if let Some(occ) = occurrence {
+            ui.horizontal(|ui| {
+                ui.label("Load axis");
+                for (label, axis) in [
+                    ("None", None),
+                    ("X", Some([1.0, 0.0, 0.0])),
+                    ("Y", Some([0.0, 1.0, 0.0])),
+                    ("Z", Some([0.0, 0.0, 1.0])),
+                ] {
+                    if ui
+                        .selectable_label(self.manufacturing.orient_load_axis == axis, label)
+                        .on_hover_text(
+                            "Optional local load direction used by Strongest Load Axis orientation proposals",
+                        )
+                        .clicked()
+                    {
+                        self.manufacturing.orient_load_axis = axis;
+                    }
+                }
+            });
+            if ui
                 .add_enabled(reason.is_none(), egui::Button::new("Compare orientations"))
                 .on_hover_text(
                     "Evaluate Least Support, Fastest, Cosmetic, and Strongest Load Axis orientation trade-offs",
                 )
                 .on_disabled_hover_text(reason.unwrap_or_default())
                 .clicked()
-        {
-            self.queued_geometry = Some(GeometryCommand::ProposeOrientations {
-                session_id: hello.session_id.clone(),
-                base_revision: scene.summary.revision,
-                project_revision: project.revision,
-                occurrence_id: occ.occurrence_id,
-                load_axis_local: None,
-            });
+            {
+                self.queued_geometry = Some(GeometryCommand::ProposeOrientations {
+                    session_id: hello.session_id.clone(),
+                    base_revision: scene.summary.revision,
+                    project_revision: project.revision,
+                    occurrence_id: occ.occurrence_id,
+                    load_axis_local: self.manufacturing.orient_load_axis,
+                });
+            }
         }
     }
 
@@ -536,7 +591,8 @@ impl Workbench {
                                 center_xy: false,
                                 auto_orient: true,
                                 orientation_goal: Some(proposal.goal),
-                                load_axis_local: None,
+                                load_axis_local: self.manufacturing.orient_load_axis,
+                                lay_flat_face: None,
                             });
                         }
                     });
@@ -1062,6 +1118,7 @@ impl Workbench {
                         super::review::ReviewAction::InspectLayer {
                             layer: index,
                             compare_section,
+                            focus_bounds_mm,
                         } => {
                             self.manufacturing.replay.layer = Some(index);
                             self.manufacturing.replay.layer_end = None;
@@ -1086,6 +1143,32 @@ impl Workbench {
                             self.manufacturing.replay.source = false;
                             self.manufacturing.replay.role = None;
                             self.manufacturing.replay.tool = None;
+                            if let (Some(scene), Some(raw_bounds)) =
+                                (self.state.display.as_ref(), focus_bounds_mm)
+                            {
+                                // Pad small finding spans to a readable framing box while
+                                // keeping the camera centered directly on the finding.
+                                let pad_xy = 6.0;
+                                let pad_z = 2.0;
+                                if let Ok(bounds_mm) = spiling_contracts::geometry::AabbMm::new(
+                                    [
+                                        raw_bounds.min[0] - pad_xy,
+                                        raw_bounds.min[1] - pad_xy,
+                                        (raw_bounds.min[2] - pad_z).max(0.0),
+                                    ],
+                                    [
+                                        raw_bounds.max[0] + pad_xy,
+                                        raw_bounds.max[1] + pad_xy,
+                                        raw_bounds.max[2] + pad_z,
+                                    ],
+                                ) {
+                                    let target = crate::scene::FocusTarget {
+                                        bounds_mm,
+                                        normal: glam::DVec3::new(0.45, -0.55, 0.70).try_normalize(),
+                                    };
+                                    self.viewport.focus_on(scene, target);
+                                }
+                            }
                         }
                         super::review::ReviewAction::TryAlternative { name, intent } => {
                             self.begin_alternative_preset(name, *intent);
@@ -1632,6 +1715,7 @@ mod goal_draft_tests {
             support_area_mm2: 0.0,
             support_nominal_deposition_volume_mm3: 0.0,
             unsupported_overhang_mm: 0.0,
+            unsupported_overhang_bounds_mm: None,
             support_omitted_wall_mm: 0.0,
             thin_widened_mm: 0.0,
             thin_omitted_area_mm2: 0.0,

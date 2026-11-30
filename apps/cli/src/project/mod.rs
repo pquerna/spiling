@@ -127,6 +127,7 @@ enum Operation {
     /// The engine's one placement rule: the named part, or every part of
     /// the plate as one rigid group; `(center_xy, auto_orient)`.
     PlaceOnBed(Option<OccurrenceId>, bool, bool),
+    LayFlatFace(OccurrenceId, FaceId),
     OrientGoal(OccurrenceId, OrientationGoal, Option<[f64; 3]>),
     ProposeOrientations(OccurrenceId, Option<[f64; 3]>),
     PrepareLayout(LayoutRequest),
@@ -1014,6 +1015,15 @@ pub fn parse(
                 )?;
                 operations.push(Operation::PlaceOnBed(Some(id), center, auto_orient));
             }
+            Some("--lay-flat-face") => {
+                let spec = text(&mut args, "--lay-flat-face <occurrence_id>:<face_id>")?;
+                let (occ_raw, face_raw) = spec
+                    .split_once(':')
+                    .ok_or("--lay-flat-face expects <occurrence_id>:<face_id>")?;
+                let id = OccurrenceId::new(occ_raw.parse()?)?;
+                let face = FaceId::parse(face_raw)?;
+                operations.push(Operation::LayFlatFace(id, face));
+            }
             Some("--load-axis") => {
                 let raw = text(&mut args, "--load-axis x,y,z")?;
                 let comps: Vec<f64> = raw
@@ -1221,6 +1231,9 @@ pub fn parse(
             }
             Some("--source-plate") => {
                 import_options.source_plate = Some(text(&mut args, "--source-plate")?.parse()?)
+            }
+            Some("--repair-mesh") => {
+                import_options.repair_mesh = true;
             }
             Some("--import") => operations.push(Operation::Import(
                 path(&mut args, "--import")?,
@@ -3710,6 +3723,33 @@ async fn execute(
                     .into());
                 }
             }
+            Operation::LayFlatFace(occurrence_id, face_id) => {
+                label = "lay_flat_face";
+                let summary = geometry::scene(client, &session).await?;
+                let project_revision = info(client).await?.revision;
+                let (_, placement) = client
+                    .lay_flat_face_on_bed(
+                        &summary,
+                        project_revision,
+                        occurrence_id,
+                        face_id.clone(),
+                        false,
+                    )
+                    .await?;
+                if placement.outcome == BedGroupOutcome::DoesNotFit {
+                    return Err(BuildEnvelopeExceeded {
+                        placed_bounds_mm: placement.placed_bounds_mm,
+                        build_envelope: placement.build_envelope_mm,
+                    }
+                    .into());
+                }
+                history.push(serde_json::json!({
+                    "step": "lay_flat_face",
+                    "occurrence_id": occurrence_id,
+                    "face_id": face_id,
+                    "outcome": placement.outcome,
+                }));
+            }
             Operation::OrientGoal(occurrence_id, goal, axis) => {
                 label = "orient_goal";
                 let summary = geometry::scene(client, &session).await?;
@@ -3793,6 +3833,7 @@ async fn execute(
                             session_id: session.clone(),
                             base_revision,
                             target,
+                            copy_only: false,
                         })
                         .await?;
                     complete(client, response).await
@@ -5088,6 +5129,35 @@ mod tests {
             op,
             Operation::OrientGoal(occ, OrientationGoal::StrongestLoadAxis, Some([0.0, 1.0, 0.0]))
                 if occ.get() == 1
+        )));
+
+        // Lay-flat-face and opt-in --repair-mesh parsing.
+        let lay_arg = format!("1:{}", face_42.as_str());
+        let repair_and_lay = parse_args(&[
+            "create",
+            "repaired.spil",
+            "--repair-mesh",
+            "--import",
+            "mesh.stl",
+            "--lay-flat-face",
+            &lay_arg,
+        ])
+        .unwrap()
+        .unwrap();
+        let Command::Project {
+            workflow: repair_wf,
+            ..
+        } = repair_and_lay.command
+        else {
+            panic!("project expected");
+        };
+        assert!(repair_wf.operations.iter().any(|op| matches!(
+            op,
+            Operation::Import(_, opts) if opts.repair_mesh
+        )));
+        assert!(repair_wf.operations.iter().any(|op| matches!(
+            op,
+            Operation::LayFlatFace(occ, face) if occ.get() == 1 && *face == face_42
         )));
         assert!(workflow.operations.iter().any(|op| matches!(
             op,

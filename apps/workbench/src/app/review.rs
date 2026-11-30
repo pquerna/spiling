@@ -569,6 +569,7 @@ pub(super) enum ReviewAction {
     InspectLayer {
         layer: u32,
         compare_section: bool,
+        focus_bounds_mm: Option<spiling_contracts::geometry::AabbMm>,
     },
     TryAlternative {
         name: String,
@@ -576,6 +577,84 @@ pub(super) enum ReviewAction {
     },
     OpenPosition,
     OpenSettings,
+}
+
+fn layer_paths_bounds(
+    layer: &PrintLayer,
+    wall_only: bool,
+) -> Option<spiling_contracts::geometry::AabbMm> {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+    let mut include = |p: [f64; 3]| {
+        if p.iter().all(|v| v.is_finite()) {
+            any = true;
+            for axis in 0..3 {
+                min[axis] = min[axis].min(p[axis]);
+                max[axis] = max[axis].max(p[axis]);
+            }
+        }
+    };
+    for path in &layer.paths {
+        if wall_only && path.kind != DepositionKind::Perimeter {
+            continue;
+        }
+        for &point in &path.points_mm {
+            include([point[0], point[1], layer.lower_z_mm]);
+            include([point[0], point[1], layer.z_mm]);
+        }
+    }
+    if !any && wall_only {
+        return layer_paths_bounds(layer, false);
+    }
+    any.then(|| spiling_contracts::geometry::AabbMm::new(min, max).ok())
+        .flatten()
+}
+
+fn path_min_width_mm(path: &DepositionPath) -> f64 {
+    match &path.width {
+        WidthProfile::Constant { width_mm } => *width_mm,
+        WidthProfile::PerEdge { widths_mm } => {
+            widths_mm.iter().copied().fold(f64::INFINITY, f64::min)
+        }
+    }
+}
+
+fn overhang_focus_bounds(layer: &PrintLayer) -> Option<spiling_contracts::geometry::AabbMm> {
+    layer
+        .region_coverage
+        .unsupported_overhang_bounds_mm
+        .or_else(|| layer_paths_bounds(layer, false))
+}
+
+fn thin_wall_focus_bounds(layer: &PrintLayer) -> Option<spiling_contracts::geometry::AabbMm> {
+    // Prefer the narrowest perimeter bead path on this layer, falling back to
+    // all perimeter/layer paths so camera focus always frames the thin feature.
+    let narrowest = layer
+        .paths
+        .iter()
+        .filter(|p| p.kind == DepositionKind::Perimeter)
+        .min_by(|a, b| path_min_width_mm(a).total_cmp(&path_min_width_mm(b)));
+    if let Some(path) = narrowest {
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        let mut any = false;
+        for &point in &path.points_mm {
+            if point.iter().all(|v| v.is_finite()) {
+                any = true;
+                min[0] = min[0].min(point[0]);
+                min[1] = min[1].min(point[1]);
+                min[2] = min[2].min(layer.lower_z_mm);
+                max[0] = max[0].max(point[0]);
+                max[1] = max[1].max(point[1]);
+                max[2] = max[2].max(layer.z_mm);
+            }
+        }
+        if any && let Ok(bounds) = spiling_contracts::geometry::AabbMm::new(min, max) {
+            return Some(bounds);
+        }
+    }
+    layer_paths_bounds(layer, true)
 }
 
 /// Suggest a narrower valid nominal bead width when thin features are omitted,
@@ -663,6 +742,7 @@ fn findings_from_parts(
     }
     if layer_height_finding(
         ui,
+        layers,
         report,
         intent,
         display,
@@ -719,7 +799,13 @@ fn unsupported_overhang_finding(
         featured.z_mm
     ));
     ui.horizontal_wrapped(|ui| {
-        unsupported_layer_row(ui, featured, display, view);
+        if unsupported_layer_row(ui, featured, display, view) {
+            *action = Some(ReviewAction::InspectLayer {
+                layer: featured.index,
+                compare_section: false,
+                focus_bounds_mm: overhang_focus_bounds(featured),
+            });
+        }
         if supports_off {
             if let Ok(policy) = intent.automatic_support_policy()
                 && ui
@@ -762,7 +848,7 @@ fn unsupported_overhang_finding(
     if display.is_none() {
         ui.weak("Actual-program layer preview unavailable.");
     }
-    unsupported_details(ui, layers, featured, count, display, view);
+    unsupported_details(ui, layers, featured, count, display, view, action);
     true
 }
 
@@ -840,7 +926,13 @@ fn thin_wall_finding(
     };
     ui.weak(detail);
     ui.horizontal_wrapped(|ui| {
-        show_layer_button(ui, "thin-wall-layer", featured, display, view);
+        if show_layer_button(ui, "thin-wall-layer", featured, display, view) {
+            *action = Some(ReviewAction::InspectLayer {
+                layer: featured.index,
+                compare_section: false,
+                focus_bounds_mm: thin_wall_focus_bounds(featured),
+            });
+        }
         if let Some(candidate) = finer_wall_candidate(intent) {
             let label = format!("Try {:.2} mm wall", candidate.recipe.bead_width_mm);
             if ui
@@ -864,6 +956,7 @@ fn thin_wall_finding(
 
 fn layer_height_finding(
     ui: &mut egui::Ui,
+    layers: &[PrintLayer],
     report: &VerificationReport,
     intent: &ManufacturingIntent,
     display: Option<&crate::replay::Replay>,
@@ -904,6 +997,9 @@ fn layer_height_finding(
                 *action = Some(ReviewAction::InspectLayer {
                     layer: index,
                     compare_section: true,
+                    focus_bounds_mm: layers
+                        .get(index as usize)
+                        .and_then(|l| layer_paths_bounds(l, false)),
                 });
             }
         }
@@ -974,11 +1070,12 @@ pub(super) fn unsupported_layers(
             if count == 1 { "layer" } else { "layers" }
         ),
     );
+    let mut ignored = None;
     unsupported_layer_row(ui, featured, display, view);
     if display.is_none() {
         ui.weak("Actual-program layer preview unavailable.");
     }
-    unsupported_details(ui, layers, featured, count, display, view);
+    unsupported_details(ui, layers, featured, count, display, view, &mut ignored);
 }
 
 fn unsupported_details(
@@ -988,6 +1085,7 @@ fn unsupported_details(
     count: usize,
     display: Option<&crate::replay::Replay>,
     view: &mut crate::replay::View,
+    action: &mut Option<ReviewAction>,
 ) {
     let unsupported = || {
         layers
@@ -995,10 +1093,19 @@ fn unsupported_details(
             .filter(|layer| layer.region_coverage.unsupported_overhang_mm > 0.0)
     };
     ui.collapsing("Support details", |ui| {
-        ui.label(
-            "Each affected layer records its largest unsupported span, without an exact location.",
-        );
-        ui.label("Show layer reveals all actual paths on that layer, not an individual span.");
+        if let Some(bounds) = featured.region_coverage.unsupported_overhang_bounds_mm {
+            let cx = 0.5 * (bounds.min[0] + bounds.max[0]);
+            let cy = 0.5 * (bounds.min[1] + bounds.max[1]);
+            let cz = 0.5 * (bounds.min[2] + bounds.max[2]);
+            ui.label(format!(
+                "Worst unsupported span centered at ({cx:.1}, {cy:.1}, {cz:.2}) mm."
+            ));
+            ui.label("Show layer frames the affected span and reveals actual paths on that layer.");
+        } else {
+            ui.label(
+                "Each affected layer records its largest unsupported span; Show layer reveals paths on that layer.",
+            );
+        }
         ui.weak(format!(
             "Largest recorded span {:.3} mm · layer {}",
             featured.region_coverage.unsupported_overhang_mm,
@@ -1017,7 +1124,13 @@ fn unsupported_details(
                         .skip(rows.start)
                         .take(rows.len())
                     {
-                        unsupported_layer_row(ui, layer, display, view);
+                        if unsupported_layer_row(ui, layer, display, view) {
+                            *action = Some(ReviewAction::InspectLayer {
+                                layer: layer.index,
+                                compare_section: false,
+                                focus_bounds_mm: overhang_focus_bounds(layer),
+                            });
+                        }
                         ui.weak(format!(
                             "Index {} · span {:.6} mm",
                             layer.index, layer.region_coverage.unsupported_overhang_mm
@@ -1034,7 +1147,7 @@ fn show_layer_button(
     layer: &PrintLayer,
     display: Option<&crate::replay::Replay>,
     view: &mut crate::replay::View,
-) {
+) -> bool {
     ui.push_id((salt, layer.index), |ui| {
         let window = display.and_then(|display| display.layer_windows.get(layer.index as usize));
         if ui
@@ -1044,7 +1157,7 @@ fn show_layer_button(
                     .selected(view.layer == Some(layer.index) && view.layer_end.is_none()),
             )
             .on_hover_text(format!(
-                "Layer {} · Z {:.2} mm",
+                "Layer {} · Z {:.2} mm (clicks focus camera on this region)",
                 u64::from(layer.index) + 1,
                 layer.z_mm
             ))
@@ -1057,8 +1170,12 @@ fn show_layer_button(
             view.tool = None;
             view.source = false;
             view.visible = true;
+            true
+        } else {
+            false
         }
-    });
+    })
+    .inner
 }
 
 fn unsupported_layer_row(
@@ -1066,7 +1183,7 @@ fn unsupported_layer_row(
     layer: &PrintLayer,
     display: Option<&crate::replay::Replay>,
     view: &mut crate::replay::View,
-) {
+) -> bool {
     ui.push_id(("unsupported-layer", layer.index), |ui| {
         let window = display.and_then(|display| display.layer_windows.get(layer.index as usize));
         if ui
@@ -1076,7 +1193,7 @@ fn unsupported_layer_row(
                     .selected(view.layer == Some(layer.index) && view.layer_end.is_none()),
             )
             .on_hover_text(format!(
-                "Recorded span {:.3} mm · Z {:.2} mm",
+                "Recorded span {:.3} mm · Z {:.2} mm (clicks focus camera on overhang)",
                 layer.region_coverage.unsupported_overhang_mm, layer.z_mm
             ))
             .clicked()
@@ -1088,8 +1205,12 @@ fn unsupported_layer_row(
             view.tool = None;
             view.source = false;
             view.visible = true;
+            true
+        } else {
+            false
         }
-    });
+    })
+    .inner
 }
 /// Keep the exact source encoding visible; only an explicit sRGB target has an sRGB swatch.
 pub(super) fn target(ui: &mut egui::Ui, color: AppearanceColor) {
@@ -1303,6 +1424,7 @@ mod findings_tests {
             support_area_mm2: 0.0,
             support_nominal_deposition_volume_mm3: 0.0,
             unsupported_overhang_mm: 0.0,
+            unsupported_overhang_bounds_mm: None,
             support_omitted_wall_mm: 0.0,
             thin_widened_mm: 0.0,
             thin_omitted_area_mm2: 0.0,
@@ -1573,6 +1695,42 @@ mod findings_tests {
             Some(ReviewAction::InspectLayer {
                 layer: 2,
                 compare_section: true,
+                focus_bounds_mm: None,
+            })
+        );
+    }
+
+    #[test]
+    fn clicking_overhang_finding_returns_exact_camera_focus_bounds() {
+        let intent = sample_intent();
+        let mut layers = sample_layers();
+        let expected_bounds =
+            spiling_contracts::geometry::AabbMm::new([12.0, 8.0, 0.4], [20.0, 9.0, 0.6]).unwrap();
+        layers[2].region_coverage.unsupported_overhang_mm = 8.0;
+        layers[2].region_coverage.unsupported_overhang_bounds_mm = Some(expected_bounds);
+        let report = sample_report();
+        let surface = SurfaceResolutionTotals::default();
+        let display = sample_display();
+        let context = egui::Context::default();
+        let mut view = crate::replay::View::default();
+        let action = click_button(&context, 320.0, "Show layer 3", |ui| {
+            findings_from_parts(
+                ui,
+                &layers,
+                &intent,
+                &report,
+                &surface,
+                Some(&display),
+                &mut view,
+                true,
+            )
+        });
+        assert_eq!(
+            action,
+            Some(ReviewAction::InspectLayer {
+                layer: 2,
+                compare_section: false,
+                focus_bounds_mm: Some(expected_bounds),
             })
         );
     }

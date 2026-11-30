@@ -21,6 +21,8 @@ pub(super) struct SurfaceUi {
     dirty: bool,
     submitted: Option<u64>,
     texture: Option<(SourceHash, egui::TextureHandle)>,
+    reinforce_extra_walls: u32,
+    bore_exact_offset_mm: f64,
 }
 impl SurfaceUi {
     pub(super) fn has_changes(&self) -> bool {
@@ -52,6 +54,8 @@ impl Default for SurfaceUi {
             dirty: false,
             submitted: None,
             texture: None,
+            reinforce_extra_walls: 2,
+            bore_exact_offset_mm: 0.10,
         }
     }
 }
@@ -442,6 +446,27 @@ impl Workbench {
             Some(AnalyticSurfaceDescription::Cylinder { .. })
         );
         ui.add_enabled_ui(writable, |ui| {
+            if is_plane
+                && ui
+                    .button("Lay flat on bed")
+                    .on_hover_text(
+                        "Rotate this part so the selected flat face rests directly on the build plate",
+                    )
+                    .clicked()
+                && let Some(scene) = self.state.display.as_ref()
+            {
+                self.queued_geometry = Some(GeometryCommand::PlaceOnBed {
+                    session_id: hello.session_id.clone(),
+                    base_revision: scene.summary.revision,
+                    project_revision: project.revision,
+                    occurrence_id: Some(reference.occurrence_id),
+                    center_xy: false,
+                    auto_orient: false,
+                    orientation_goal: None,
+                    load_axis_local: None,
+                    lay_flat_face: Some(reference.face_id.clone()),
+                });
+            }
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Cosmetic / No-Seam").clicked() {
                     next_rules = Some(add_rule(FaceRuleKind::CosmeticNoSeam));
@@ -452,12 +477,28 @@ impl Workbench {
                 if ui.button("Support-Free").clicked() {
                     next_rules = Some(add_rule(FaceRuleKind::SupportFree));
                 }
-                if ui.button("Reinforce (+2 walls)").clicked() {
+            });
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(&mut self.surface.reinforce_extra_walls)
+                        .range(1..=8)
+                        .prefix("+")
+                        .suffix(" walls"),
+                );
+                if ui
+                    .button("Reinforce")
+                    .on_hover_text(
+                        "Add extra perimeter walls localized to the island and Z span of this face",
+                    )
+                    .clicked()
+                {
                     next_rules = Some(add_rule(FaceRuleKind::Reinforce {
-                        extra_perimeters: 2,
+                        extra_perimeters: self.surface.reinforce_extra_walls,
                     }));
                 }
-                if is_cylinder {
+            });
+            if is_cylinder {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Bore: Clearance").clicked() {
                         next_rules = Some(add_rule(FaceRuleKind::BoreFit {
                             class: BoreFitClass::Clearance,
@@ -473,8 +514,30 @@ impl Workbench {
                             class: BoreFitClass::PressFit,
                         }));
                     }
-                }
-            });
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.surface.bore_exact_offset_mm)
+                            .speed(0.01)
+                            .range(-1.0..=1.0)
+                            .fixed_decimals(3)
+                            .suffix(" mm"),
+                    );
+                    if ui
+                        .button("Bore: Exact offset")
+                        .on_hover_text(
+                            "Apply an explicit radial compensation offset (+ widens bore, - tightens bore)",
+                        )
+                        .clicked()
+                    {
+                        next_rules = Some(add_rule(FaceRuleKind::BoreFit {
+                            class: BoreFitClass::ExactOffset {
+                                radial_mm: self.surface.bore_exact_offset_mm,
+                            },
+                        }));
+                    }
+                });
+            }
         });
         if let Some(rules) = next_rules {
             let mut updated = (*intent_arc).clone();

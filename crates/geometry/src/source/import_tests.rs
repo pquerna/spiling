@@ -122,7 +122,7 @@ fn negative_composition_stays_inside_its_build_object_and_reuses_instances() {
         leaf(1, 2, Role::Model, tests::cube(0., 10.), [20., 0., 0.]),
         leaf(3, 2, Role::Negative, cut, [20., 0., 0.]),
     ];
-    let result = composition::negative_objects(&package, leaves, &[], 1, &cancel).unwrap();
+    let result = composition::negative_objects(&package, leaves, &[], 1, false, &cancel).unwrap();
     assert_eq!(result.len(), 2);
     assert!((area(&result[0].complex, 5.) - 64.).abs() < 0.001);
     assert!((area(&result[1].complex, 5.) - 100.).abs() < 0.001);
@@ -211,4 +211,88 @@ fn rejected_mesh_reports_actual_open_edges_and_never_adopts_a_source() {
     let failure = normalize::build_report(invalid, 1., Affine::IDENTITY, &cancel).unwrap_err();
     assert!(failure.mesh.is_none());
     assert!(failure.error.import_diagnostic.is_none());
+}
+
+#[test]
+fn opt_in_mesh_repair_patches_open_hole_welds_crack_splits_t_junction_and_reports_diagnostic() {
+    let cancel = AtomicBool::new(false);
+
+    // 1. Open hole (missing face of a cube): refused by default, repaired with MeshRepair when opted in.
+    let mut open_box = tests::cube(0., 10.);
+    open_box.triangles.drain(..2);
+    assert!(
+        normalize::build_report_with_options(
+            open_box.clone(),
+            1.,
+            Affine::IDENTITY,
+            false,
+            &cancel
+        )
+        .is_err()
+    );
+    let (repaired_hole, findings) =
+        normalize::build_report_with_options(open_box, 1., Affine::IDENTITY, true, &cancel)
+            .expect("opt-in repair should cap simple open hole");
+    assert_eq!(repaired_hole.triangles.len(), 12);
+    assert!(
+        findings.iter().any(
+            |f| f.code == ImportFindingCode::MeshRepair && f.kind == ImportFindingKind::Changed
+        ),
+        "expected MeshRepair finding, got {findings:?}"
+    );
+
+    // 2. Cracked boundary (0.1 mm gap > 0.01 mm join tolerance): refused by default, welded when opted in.
+    let mut cracked = tests::cube(0., 10.);
+    let split_v = cracked.vertices.len() as u32;
+    let orig = cracked.vertices[0];
+    cracked.vertices.push([orig[0] + 0.1, orig[1], orig[2]]);
+    for tri in cracked.triangles.iter_mut().take(2) {
+        for v in tri {
+            if *v == 0 {
+                *v = split_v;
+            }
+        }
+    }
+    assert!(
+        normalize::build_report_with_options(cracked.clone(), 1., Affine::IDENTITY, false, &cancel)
+            .is_err()
+    );
+    let (_, weld_findings) =
+        normalize::build_report_with_options(cracked, 1., Affine::IDENTITY, true, &cancel)
+            .expect("opt-in repair should weld 0.1 mm crack");
+    let repair_finding = weld_findings
+        .iter()
+        .find(|f| f.code == ImportFindingCode::MeshRepair)
+        .expect("expected MeshRepair finding for crack weld");
+    assert!(repair_finding.displacement_mm.unwrap_or(0.0) >= 0.09);
+
+    // 3. Dangling non-manifold fin attached to a closed cube: stripped when opted in.
+    let mut finned = tests::cube(0., 10.);
+    let fin_v = finned.vertices.len() as u32;
+    finned.vertices.push([5., -3., 0.]);
+    finned.triangles.push([0, 1, fin_v]);
+    assert!(
+        normalize::build_report_with_options(finned.clone(), 1., Affine::IDENTITY, false, &cancel)
+            .is_err()
+    );
+    let (stripped, fin_findings) =
+        normalize::build_report_with_options(finned, 1., Affine::IDENTITY, true, &cancel)
+            .expect("opt-in repair should strip dangling non-manifold fin");
+    assert_eq!(stripped.triangles.len(), 12);
+    assert!(
+        fin_findings
+            .iter()
+            .any(|f| f.code == ImportFindingCode::MeshRepair)
+    );
+
+    // 4. Unrepairable degenerate 2-triangle flat sheet still fails honestly even with repair_mesh=true.
+    let flat_sheet = Mesh {
+        vertices: vec![[0., 0., 0.], [10., 0., 0.], [10., 10., 0.], [0., 10., 0.]],
+        triangles: vec![[0, 1, 2], [0, 2, 3]],
+    };
+    assert!(
+        normalize::build_report_with_options(flat_sheet, 1., Affine::IDENTITY, true, &cancel)
+            .is_err(),
+        "flat open sheet with zero volume must still be refused under opt-in repair"
+    );
 }

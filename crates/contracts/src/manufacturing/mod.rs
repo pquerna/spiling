@@ -3834,6 +3834,10 @@ pub struct PlanarRegionCoverage {
     /// and bridge construction. Zero when all actual spans pass the declared
     /// anchor/bridge rules; not a physical printability or collision claim.
     pub unsupported_overhang_mm: f64,
+    /// Bounding box in build-plate coordinates of the worst unsupported overhang
+    /// span on this layer when `unsupported_overhang_mm > 0.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_overhang_bounds_mm: Option<AabbMm>,
     /// Optional support-wall length omitted for minimum-command fitting or
     /// missing actual lower/contact roots. Zero otherwise.
     pub support_omitted_wall_mm: f64,
@@ -4087,8 +4091,15 @@ impl PlanarRegionCoverage {
             || (self.solid_interior_area_mm2 - solid).abs() > tolerance
             || (self.sparse_interior_area_mm2 - sparse).abs() > tolerance
             || (self.intentional_void_area_mm2 - void).abs() > tolerance
+            || (self.unsupported_overhang_mm == 0.0
+                && self.unsupported_overhang_bounds_mm.is_some())
         {
             return Err(invalid("invalid planar region ownership accounting"));
+        }
+        if let Some(bounds) = self.unsupported_overhang_bounds_mm {
+            bounds
+                .validate()
+                .map_err(|_| invalid("invalid unsupported overhang bounds"))?;
         }
         Ok(())
     }

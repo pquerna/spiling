@@ -352,6 +352,10 @@ fn test_actor(root: &std::path::Path) -> Actor {
         import_preview_cancel: Arc::new(AtomicBool::new(false)),
         display_task: None,
         display_cancel: Arc::new(AtomicBool::new(false)),
+        autosave_dirty_since: None,
+        autosave_last_saved: None,
+        autosave_active: None,
+        autosave_nonce: 0,
     }
 }
 
@@ -994,6 +998,7 @@ fn manufacturing_review_export_stale_edit_and_source_independent_reopen() {
         auto_orient: false,
         orientation_goal: None,
         load_axis_local: None,
+        lay_flat_face: None,
     })
     .unwrap();
     let s = idle_after(&host, serial);
@@ -2362,6 +2367,7 @@ fn place_on_bed(host: &Host) -> Snapshot {
         auto_orient: false,
         orientation_goal: None,
         load_axis_local: None,
+        lay_flat_face: None,
     })
     .unwrap();
     idle_after(host, serial)

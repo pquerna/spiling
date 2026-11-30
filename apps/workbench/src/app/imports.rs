@@ -144,13 +144,44 @@ impl Workbench {
                 ui.weak("Source preview unavailable.");
             }
             ui.separator();
-            ui.weak("Current project preserved. Correct the source and import it again.");
-            if ui.button("Close").clicked()
-                && let Some(host) = &self.host
-                && let Err(error) = host.dismiss_import_failure()
-            {
-                self.local_problem = Some(error);
-            }
+            let can_retry_repair = !failure.options.repair_mesh
+                && failure.source.is_some()
+                && matches!(
+                    info.kind,
+                    ImportFailureKind::OpenBoundary
+                        | ImportFailureKind::NonManifold
+                        | ImportFailureKind::CollapsedFacet
+                );
+            ui.weak(if can_retry_repair {
+                "Current project preserved. Correct the source externally, or retry with opt-in bounded mesh repair."
+            } else {
+                "Current project preserved. Correct the source and import it again."
+            });
+            ui.horizontal(|ui| {
+                if can_retry_repair
+                    && let Some(source) = failure.source.clone()
+                    && ui
+                        .button("Retry with opt-in mesh repair")
+                        .on_hover_text(
+                            "Welds cracks ≤0.25 mm, splits T-junctions, strips dangling fins, and patches simple open holes. Every repair is reported in Import details.",
+                        )
+                        .clicked()
+                    && let Some(host) = &self.host
+                {
+                    let mut opts = failure.options.clone();
+                    opts.repair_mesh = true;
+                    let _ = host.dismiss_import_failure();
+                    if let Err(error) = host.import_with_options(source, opts) {
+                        self.local_problem = Some(error);
+                    }
+                }
+                if ui.button("Close").clicked()
+                    && let Some(host) = &self.host
+                    && let Err(error) = host.dismiss_import_failure()
+                {
+                    self.local_problem = Some(error);
+                }
+            });
         });
         if modal.should_close()
             && let Some(host) = &self.host

@@ -171,6 +171,7 @@ pub enum Work {
         retained_source_bytes: usize,
         existing: Option<Arc<Storage>>,
         target: Option<NativePath>,
+        copy_only: bool,
         commit: crate::session::CommitToken,
         fault: Option<crate::ProjectFault>,
     },
@@ -204,6 +205,7 @@ pub enum Work {
         auto_orient: bool,
         orientation_goal: Option<OrientationGoal>,
         load_axis_local: Option<[f64; 3]>,
+        lay_flat_face: Option<FaceId>,
     },
     ProposeOrientations {
         occurrence_id: OccurrenceId,
@@ -283,7 +285,10 @@ pub enum Product {
         project: Project,
         imports: Vec<Imported>,
     },
-    Saved(SaveReceipt),
+    Saved {
+        receipt: SaveReceipt,
+        copy_only: bool,
+    },
     SurfaceImage(Arc<SurfaceImageAsset>),
     AppearancePalette(Arc<spiling_core::PaletteAsset>),
     AppearanceReport(Arc<super::appearance::ReportPublication>),
@@ -615,6 +620,7 @@ fn run(
                 retained_source_bytes,
                 existing,
                 target,
+                copy_only,
                 commit,
                 fault,
             } => source_retention(retained_source_bytes, &definitions)
@@ -622,7 +628,7 @@ fn run(
                 .and_then(|retained| {
                     save(snapshot, existing, target, commit, fault, retained, &cancel)
                 })
-                .map(Product::Saved),
+                .map(|receipt| Product::Saved { receipt, copy_only }),
             Work::Compile(request) => {
                 compile(&request, &definitions, false, &cancel).map(|compiled| {
                     verified_receipts.clear();
@@ -739,6 +745,7 @@ fn run(
                 auto_orient,
                 orientation_goal,
                 load_axis_local,
+                lay_flat_face,
             } => (|| {
                 let additional = crate::resources::source_growth(source_retention(
                     retained_source_bytes,
@@ -754,7 +761,15 @@ fn run(
                     })?;
                     let occurrence_id = request.occurrence_id;
                     let mut rotated = false;
-                    if auto_orient {
+                    if let Some(face_id) = lay_flat_face.as_ref() {
+                        let oriented = super::auto_orient::lay_flat_pose(
+                            &resident.definition,
+                            request.pose,
+                            face_id,
+                        )?;
+                        rotated = oriented.rotation_xyzw != request.pose.rotation_xyzw;
+                        request.pose = oriented;
+                    } else if auto_orient {
                         let oriented = super::auto_orient::choose_pose(
                             &resident.definition,
                             request.pose,
@@ -1340,7 +1355,7 @@ fn import(
     if options != ModelImportOptions::default() {
         return Err(error(
             GeometryErrorCode::UnsupportedGeometry,
-            "STL units and source plates do not apply to STEP imports",
+            "STL units, source plates and mesh repair apply only to STL/3MF imports",
         )
         .into());
     }

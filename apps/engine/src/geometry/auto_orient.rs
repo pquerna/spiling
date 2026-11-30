@@ -44,6 +44,57 @@ struct ScoredOrientation {
     score: f64,
 }
 
+/// Compute a rigid pose that lays the selected planar face flat onto the build
+/// plate (`-Z` outward normal) using the shortest rotation from `current_pose`,
+/// preserving in-plane yaw where possible. Refuses unknown or non-planar faces.
+pub(super) fn lay_flat_pose(
+    definition: &Definition,
+    current_pose: RigidPoseMm,
+    face_id: &FaceId,
+) -> Result<RigidPoseMm, GeometryError> {
+    let face = definition
+        .faces()
+        .iter()
+        .find(|f| f.face_id == *face_id)
+        .ok_or_else(|| {
+            error(
+                GeometryErrorCode::InvalidGeometry,
+                format!("lay-flat references unknown face '{}'", face_id.as_str()),
+            )
+        })?;
+    let Some(AnalyticSurfaceDescription::Plane { normal, .. }) = &face.geometry.analytic else {
+        return Err(error(
+            GeometryErrorCode::UnsupportedGeometry,
+            format!(
+                "lay-flat requires a planar face; '{}' is not planar",
+                face_id.as_str()
+            ),
+        ));
+    };
+    let outward_local = if face.orientation {
+        *normal
+    } else {
+        [-normal[0], -normal[1], -normal[2]]
+    };
+    let len = length(outward_local);
+    if !len.is_finite() || len <= 1e-9 {
+        return Err(error(
+            GeometryErrorCode::InvalidGeometry,
+            format!("face '{}' has a degenerate normal", face_id.as_str()),
+        ));
+    }
+    let unit_local = scale(outward_local, 1.0 / len);
+    let world_normal = rotate(current_pose.rotation_xyzw, unit_local);
+    let delta = rotation_aligning(world_normal, [0.0, 0.0, -1.0]);
+    let rotation_xyzw = quat_mul(delta, current_pose.rotation_xyzw);
+    let pose = RigidPoseMm {
+        translation_mm: current_pose.translation_mm,
+        rotation_xyzw,
+    };
+    pose.validate()?;
+    Ok(pose)
+}
+
 /// Evaluate ranked multi-option orientation proposals (`LeastSupport`, `Fastest`,
 /// `BestCosmeticSurface`, and `StrongestLoadAxis` when `load_axis_local` is
 /// provided) for `definition` on `printer.build_envelope` and `printer.bed_exclusions`.
@@ -923,5 +974,61 @@ mod tests {
             "expected bar yawed to clear X exclusion, got X span {:.1} mm",
             x_max - x_min
         );
+    }
+
+    #[test]
+    fn lay_flat_pose_aligns_planar_face_to_negative_z_and_refuses_non_planar_or_unknown() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/geometry/through-hole.step");
+        let bytes = std::fs::read(&path).unwrap();
+        let native = spiling_geometry::from_step_bytes(&bytes).unwrap();
+        let def = Definition::Native(native);
+        // Find a side planar face (+X) and lay it flat on the bed.
+        let pos_x_face = def
+            .faces()
+            .iter()
+            .find(|f| match f.geometry.analytic {
+                Some(AnalyticSurfaceDescription::Plane { normal, .. }) => {
+                    let out = if f.orientation { normal[0] } else { -normal[0] };
+                    out > 0.99
+                }
+                _ => false,
+            })
+            .expect("+X planar face");
+        let half = 25.0_f64.to_radians() * 0.5;
+        let start = RigidPoseMm {
+            translation_mm: [10.0, 20.0, 5.0],
+            rotation_xyzw: [half.sin(), 0.0, 0.0, half.cos()],
+        };
+        let laid = lay_flat_pose(&def, start, &pos_x_face.face_id).unwrap();
+        let out_local = match pos_x_face.geometry.analytic {
+            Some(AnalyticSurfaceDescription::Plane { normal, .. }) => {
+                if pos_x_face.orientation {
+                    normal
+                } else {
+                    [-normal[0], -normal[1], -normal[2]]
+                }
+            }
+            _ => unreachable!(),
+        };
+        let world_normal = rotate(laid.rotation_xyzw, out_local);
+        assert!(
+            world_normal[2] < -0.999,
+            "expected +X face outward normal rotated to -Z, got {world_normal:?}"
+        );
+        // Cylindrical bore face must refuse cleanly (non-planar).
+        let bore_face = def
+            .faces()
+            .iter()
+            .find(|f| {
+                matches!(
+                    f.geometry.analytic,
+                    Some(AnalyticSurfaceDescription::Cylinder { .. })
+                )
+            })
+            .expect("cylindrical bore face");
+        assert!(lay_flat_pose(&def, start, &bore_face.face_id).is_err());
+        // Unknown face must refuse cleanly.
+        assert!(lay_flat_pose(&def, start, &FaceId::from_step_entity(999_999).unwrap()).is_err());
     }
 }

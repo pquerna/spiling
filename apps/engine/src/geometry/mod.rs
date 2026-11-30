@@ -179,7 +179,10 @@ enum PublicationKind {
         artifacts: Vec<(ArtifactId, Artifact)>,
         revision: SceneRevision,
     },
-    Save(SaveReceipt),
+    Save {
+        receipt: SaveReceipt,
+        copy_only: bool,
+    },
     StorageMaintenance(storage::MaintenanceProduct),
     SurfaceImageImported {
         edit: PreparedEdit,
@@ -513,8 +516,13 @@ impl Runtime {
                     active.purpose,
                     Purpose::CompareAppearance | Purpose::CompareOptical | Purpose::MatchStock
                 );
-                let durable = matches!(&result, Ok(Product::Saved(_)))
-                    || matches!(&result, Ok(Product::StorageMaintained(product)) if product.action != StorageMaintenanceAction::Stats);
+                let durable = matches!(
+                    &result,
+                    Ok(Product::Saved {
+                        copy_only: false,
+                        ..
+                    })
+                ) || matches!(&result, Ok(Product::StorageMaintained(product)) if product.action != StorageMaintenanceAction::Stats);
                 let publication =
                     if !durable && !report_only && active.cancel.load(Ordering::Acquire) {
                         Err(cancelled(&active.purpose))
@@ -664,27 +672,44 @@ impl Runtime {
                                 summary: self.summary(),
                             })
                         }
-                        PublicationKind::Save(receipt) => {
+                        PublicationKind::Save { receipt, copy_only } => {
                             let outcome = receipt.outcome;
                             let durability_error = receipt.durability_error.clone();
-                            self.project
-                                .mark_saved(receipt)
-                                .map_err(|e| format!("durable save ACK invariant: {e}"))?;
-                            if outcome != PublicationOutcome::PublishedConfirmed {
-                                let error = durability_error.unwrap_or_else(|| {
-                                    ProjectError::new(
-                                        ProjectErrorCode::Io,
-                                        "project save publication is uncertain; inspect or reopen explicitly before retrying",
-                                    )
-                                });
-                                active.failure = Some(error.into());
-                                Some(JobResult::ProjectSaveUncertain {
-                                    info: self.project.info(),
-                                })
+                            if copy_only {
+                                if outcome != PublicationOutcome::PublishedConfirmed {
+                                    let error = durability_error.unwrap_or_else(|| {
+                                        ProjectError::new(
+                                            ProjectErrorCode::Io,
+                                            "autosave copy publication did not confirm",
+                                        )
+                                    });
+                                    active.failure = Some(error.into());
+                                    None
+                                } else {
+                                    Some(JobResult::ProjectSaved {
+                                        info: self.project.info(),
+                                    })
+                                }
                             } else {
-                                Some(JobResult::ProjectSaved {
-                                    info: self.project.info(),
-                                })
+                                self.project
+                                    .mark_saved(receipt)
+                                    .map_err(|e| format!("durable save ACK invariant: {e}"))?;
+                                if outcome != PublicationOutcome::PublishedConfirmed {
+                                    let error = durability_error.unwrap_or_else(|| {
+                                        ProjectError::new(
+                                            ProjectErrorCode::Io,
+                                            "project save publication is uncertain; inspect or reopen explicitly before retrying",
+                                        )
+                                    });
+                                    active.failure = Some(error.into());
+                                    Some(JobResult::ProjectSaveUncertain {
+                                        info: self.project.info(),
+                                    })
+                                } else {
+                                    Some(JobResult::ProjectSaved {
+                                        info: self.project.info(),
+                                    })
+                                }
                             }
                         }
                         PublicationKind::StorageMaintenance(product) => {
@@ -1249,8 +1274,8 @@ impl Runtime {
                     artifact: None,
                 })
             }
-            (Purpose::Save, Product::Saved(receipt)) => Ok(Publication {
-                kind: PublicationKind::Save(receipt),
+            (Purpose::Save, Product::Saved { receipt, copy_only }) => Ok(Publication {
+                kind: PublicationKind::Save { receipt, copy_only },
                 artifact: None,
             }),
             (Purpose::StorageMaintenance, Product::StorageMaintained(product)) => Ok(Publication {
@@ -1851,6 +1876,7 @@ impl Runtime {
                 auto_orient,
                 orientation_goal,
                 load_axis_local,
+                lay_flat_face,
             } => {
                 self.base(&session_id, base_revision)?;
                 if project_revision != self.project.info().revision {
@@ -1863,6 +1889,18 @@ impl Runtime {
                     return Ok(Reply::Geometry(GeometryResponse::ProjectError {
                         error: project_error(ProjectErrorCode::ReadOnly, "project is read-only"),
                     }));
+                }
+                if lay_flat_face.is_some() && occurrence_id.is_none() {
+                    return Err(error(
+                        GeometryErrorCode::InvalidGeometry,
+                        "Lay flat on face requires a specific part occurrence",
+                    ));
+                }
+                if lay_flat_face.is_some() && (auto_orient || orientation_goal.is_some()) {
+                    return Err(error(
+                        GeometryErrorCode::InvalidGeometry,
+                        "Lay flat on face cannot be combined with auto-orient",
+                    ));
                 }
                 let snapshot = self.project.snapshot();
                 let intent = snapshot.manufacturing_intent.clone().ok_or_else(|| {
@@ -1930,6 +1968,7 @@ impl Runtime {
                     auto_orient,
                     orientation_goal,
                     load_axis_local: effective_load_axis,
+                    lay_flat_face,
                 })
             }
             GeometryCommand::ProposeOrientations {
@@ -3060,6 +3099,7 @@ impl Runtime {
                 session_id,
                 base_revision,
                 target,
+                copy_only,
             } => {
                 self.project_base(&session_id, base_revision)?;
                 if self.active.is_some() {
@@ -3078,6 +3118,11 @@ impl Runtime {
                     target
                         .validate()
                         .map_err(|e| project_error(ProjectErrorCode::InvalidProject, &e.message))?;
+                } else if copy_only {
+                    return Err(project_error(
+                        ProjectErrorCode::InvalidProject,
+                        "copy-only save requires an explicit target path",
+                    ));
                 } else if self.project.storage().is_none() {
                     return Err(project_error(
                         ProjectErrorCode::NoSavedPath,
@@ -3086,7 +3131,11 @@ impl Runtime {
                 }
                 let snapshot = self.project.capture();
                 let retained_source_bytes = self.project.retained_source_bytes()?;
-                let existing = self.project.storage();
+                let existing = if copy_only {
+                    None
+                } else {
+                    self.project.storage()
+                };
                 let fault = self.fault;
                 let response = self
                     .start(Purpose::Save, 0, move |job, _, watchdog| Work::Save {
@@ -3094,6 +3143,7 @@ impl Runtime {
                         retained_source_bytes,
                         existing,
                         target,
+                        copy_only,
                         fault,
                         commit: watchdog.commit_token(job),
                     })

@@ -68,6 +68,27 @@ pub(in crate::planner) struct Admission {
     pub(in crate::planner) unanchored: Vec<usize>,
     pub(in crate::planner) failure: Option<Failure>,
     pub(in crate::planner) worst_unanchored_mm: f64,
+    pub(in crate::planner) worst_unanchored_bounds_mm: Option<spiling_contracts::geometry::AabbMm>,
+}
+
+fn span_bounds_mm(
+    path: &DepositionPath,
+    first: usize,
+    last: usize,
+    start: f64,
+    end: f64,
+) -> Option<spiling_contracts::geometry::AabbMm> {
+    let a = *path.points_mm.get(first)?;
+    let b = *path.points_mm.get(last)?;
+    let p0 = [a[0] + (b[0] - a[0]) * start, a[1] + (b[1] - a[1]) * start];
+    let p1 = [a[0] + (b[0] - a[0]) * end, a[1] + (b[1] - a[1]) * end];
+    let z0 = path.physical_z_mm[0].min(path.physical_z_mm[1]);
+    let z1 = path.physical_z_mm[0].max(path.physical_z_mm[1]);
+    spiling_contracts::geometry::AabbMm::new(
+        [p0[0].min(p1[0]), p0[1].min(p1[1]), z0],
+        [p0[0].max(p1[0]), p0[1].max(p1[1]), z1],
+    )
+    .ok()
 }
 
 pub(in crate::planner) fn analyze<'a>(
@@ -319,6 +340,7 @@ where
             unanchored: Vec::new(),
             failure: None,
             worst_unanchored_mm: 0.0,
+            worst_unanchored_bounds_mm: None,
         };
         if paths.is_empty() {
             return Ok(result);
@@ -480,7 +502,11 @@ where
                                 end,
                                 span: curved_gap,
                             });
-                            result.worst_unanchored_mm = result.worst_unanchored_mm.max(curved_gap);
+                            if curved_gap > result.worst_unanchored_mm {
+                                result.worst_unanchored_mm = curved_gap;
+                                result.worst_unanchored_bounds_mm =
+                                    span_bounds_mm(path, first, last, start, end);
+                            }
                         }
                         cursor = end;
                         continue;
@@ -518,7 +544,11 @@ where
                             }
                             demand = true;
                             unanchored = true;
-                            result.worst_unanchored_mm = result.worst_unanchored_mm.max(span);
+                            if span > result.worst_unanchored_mm {
+                                result.worst_unanchored_mm = span;
+                                result.worst_unanchored_bounds_mm =
+                                    span_bounds_mm(path, first, last, start, end);
+                            }
                             if result.failure.is_none() {
                                 result.failure = Some(Failure {
                                     path: path_index,
@@ -557,6 +587,7 @@ struct PathAnalysis {
     unanchored: bool,
     is_curved: bool,
     worst_unanchored_mm: f64,
+    worst_unanchored_bounds_mm: Option<spiling_contracts::geometry::AabbMm>,
     failure: Option<Failure>,
     error: Option<ManufacturingError>,
 }
@@ -602,6 +633,7 @@ fn analyze_todo_parallel(
                             unanchored: false,
                             is_curved: false,
                             worst_unanchored_mm: 0.0,
+                            worst_unanchored_bounds_mm: None,
                             failure: None,
                             error: Some(err),
                         });
@@ -622,6 +654,7 @@ fn analyze_todo_parallel(
                     let mut has_bridge = false;
                     let mut unanchored = false;
                     let mut worst_unanchored_mm = 0.0_f64;
+                    let mut worst_unanchored_bounds_mm = None;
                     let mut failure: Option<Failure> = None;
                     let mut curved_gap = 0.0_f64;
                     let mut path_error = None;
@@ -634,6 +667,7 @@ fn analyze_todo_parallel(
                                 unanchored: false,
                                 is_curved: curved_fill,
                                 worst_unanchored_mm: 0.0,
+                                worst_unanchored_bounds_mm: None,
                                 failure: None,
                                 error: Some(err),
                             });
@@ -692,7 +726,11 @@ fn analyze_todo_parallel(
                                         end,
                                         span: curved_gap,
                                     });
-                                    worst_unanchored_mm = worst_unanchored_mm.max(curved_gap);
+                                    if curved_gap > worst_unanchored_mm {
+                                        worst_unanchored_mm = curved_gap;
+                                        worst_unanchored_bounds_mm =
+                                            span_bounds_mm(path, first, last, start, end);
+                                    }
                                 }
                                 cursor = end;
                                 continue;
@@ -730,7 +768,11 @@ fn analyze_todo_parallel(
                                     }
                                     demand = true;
                                     unanchored = true;
-                                    worst_unanchored_mm = worst_unanchored_mm.max(span);
+                                    if span > worst_unanchored_mm {
+                                        worst_unanchored_mm = span;
+                                        worst_unanchored_bounds_mm =
+                                            span_bounds_mm(path, first, last, start, end);
+                                    }
                                     if failure.is_none() {
                                         failure = Some(Failure {
                                             path: path_index,
@@ -757,6 +799,7 @@ fn analyze_todo_parallel(
                         unanchored,
                         is_curved: curved_fill,
                         worst_unanchored_mm,
+                        worst_unanchored_bounds_mm,
                         failure,
                         error: path_error,
                     });
@@ -785,6 +828,7 @@ fn analyze_todo_parallel(
         unanchored: Vec::new(),
         failure: None,
         worst_unanchored_mm: 0.0,
+        worst_unanchored_bounds_mm: None,
     };
     let mut reused_iter = reused_bridges.into_iter().peekable();
     for entry in ordered {
@@ -810,11 +854,17 @@ fn analyze_todo_parallel(
             if let Some(f) = p.failure
                 && result.failure.as_ref().is_none_or(|old| f.span > old.span)
             {
-                result.worst_unanchored_mm = result.worst_unanchored_mm.max(f.span);
+                if f.span > result.worst_unanchored_mm {
+                    result.worst_unanchored_mm = f.span;
+                    result.worst_unanchored_bounds_mm = p.worst_unanchored_bounds_mm;
+                }
                 result.failure = Some(f);
             }
         } else {
-            result.worst_unanchored_mm = result.worst_unanchored_mm.max(p.worst_unanchored_mm);
+            if p.worst_unanchored_mm > result.worst_unanchored_mm {
+                result.worst_unanchored_mm = p.worst_unanchored_mm;
+                result.worst_unanchored_bounds_mm = p.worst_unanchored_bounds_mm;
+            }
             if result.failure.is_none() {
                 result.failure = p.failure;
             }

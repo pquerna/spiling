@@ -143,6 +143,54 @@ impl WallPlan {
         }
         Ok(())
     }
+
+    /// Merge wall plans computed over disjoint XY polygon islands on the same layer.
+    pub(super) fn merge(plans: Vec<WallPlan>) -> Result<WallPlan, ManufacturingError> {
+        let mut paths = Vec::new();
+        let mut fill = Vec::new();
+        let mut correspondence = Vec::new();
+        let mut retained_points = 0usize;
+        let mut retained_bytes = std::mem::size_of::<WallPlan>();
+        let mut section_area_mm2 = 0.0;
+        let mut wall_area_mm2 = 0.0;
+        let mut protected_hole_area_mm2 = 0.0;
+        let mut thin_widened_mm = 0.0;
+        let mut thin_omitted_area_mm2 = 0.0;
+        for plan in plans {
+            let path_offset = paths.len();
+            paths.extend(plan.paths);
+            fill.extend(plan.fill.0);
+            correspondence.extend(plan.correspondence.into_iter().map(|mut c| {
+                c.path_index += path_offset;
+                c
+            }));
+            retained_points = retained_points
+                .checked_add(plan.retained_points)
+                .ok_or_else(|| resource("merged wall point count overflow"))?;
+            retained_bytes = retained_bytes
+                .checked_add(plan.retained_bytes)
+                .ok_or_else(|| resource("merged wall byte count overflow"))?;
+            section_area_mm2 += plan.section_area_mm2;
+            wall_area_mm2 += plan.wall_area_mm2;
+            protected_hole_area_mm2 += plan.protected_hole_area_mm2;
+            thin_widened_mm += plan.thin_widened_mm;
+            thin_omitted_area_mm2 += plan.thin_omitted_area_mm2;
+        }
+        let mut fill = MultiPolygon(fill);
+        region::canonicalize(&mut fill);
+        Ok(WallPlan {
+            paths,
+            fill,
+            correspondence,
+            retained_points,
+            retained_bytes,
+            section_area_mm2,
+            wall_area_mm2,
+            protected_hole_area_mm2,
+            thin_widened_mm,
+            thin_omitted_area_mm2,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]

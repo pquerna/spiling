@@ -206,7 +206,14 @@ mod tests {
                 ProjectErrorCode::Io,
                 "injected uncertain receipt",
             ));
-            let job = acknowledge(&mut runtime, PublicationKind::Save(receipt), Purpose::Save);
+            let job = acknowledge(
+                &mut runtime,
+                PublicationKind::Save {
+                    receipt,
+                    copy_only: false,
+                },
+                Purpose::Save,
+            );
             assert_eq!(job.status, JobStatus::Failed);
             let Some(JobResult::ProjectSaveUncertain { info }) = job.result else {
                 panic!("failed-only uncertain receipt")
@@ -276,5 +283,38 @@ mod tests {
         runtime.shutdown().unwrap();
         drop(runtime);
         assert!(retained.upgrade().is_none());
+    }
+
+    #[test]
+    fn copy_only_save_preserves_project_storage_and_dirty_state() {
+        let root = tempfile::tempdir().unwrap();
+        let mut runtime = Runtime::new(None);
+        let before = runtime.project.info();
+        let draft_path = root.path().join("autosave-draft.spil");
+        let receipt = spiling_core::storage::save(
+            runtime.project.capture(),
+            None,
+            Some(draft_path.clone()),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        let job = acknowledge(
+            &mut runtime,
+            PublicationKind::Save {
+                receipt,
+                copy_only: true,
+            },
+            Purpose::Save,
+        );
+        assert_eq!(job.status, JobStatus::Completed);
+        assert!(matches!(job.result, Some(JobResult::ProjectSaved { .. })));
+        assert_eq!(runtime.project.info(), before);
+        assert!(
+            runtime.project.storage().is_none(),
+            "copy_only save must not attach autosave draft path as active project storage"
+        );
+        assert!(draft_path.is_file());
+        runtime.shutdown().unwrap();
     }
 }

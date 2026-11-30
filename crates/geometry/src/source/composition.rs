@@ -16,6 +16,7 @@ pub(super) fn negative_objects(
     leaves: Vec<Leaf>,
     global_findings: &[ImportFinding],
     selected_plate: u32,
+    repair_mesh: bool,
     cancel: &AtomicBool,
 ) -> Result<Vec<DecodedSource>, RejectedSource> {
     let mut groups = BTreeMap::<usize, Vec<Leaf>>::new();
@@ -61,15 +62,19 @@ pub(super) fn negative_objects(
                 findings.push(control_finding(leaf, transform)?);
                 continue;
             }
-            let (complex, local) =
-                normalize::build_report((*leaf.mesh).clone(), 1., transform, cancel).map_err(
-                    |failure| {
-                        failure.object(format!(
-                            "{}:{} · {}",
-                            leaf.object.part, leaf.object.id, leaf.name
-                        ))
-                    },
-                )?;
+            let (complex, local) = normalize::build_report_with_options(
+                (*leaf.mesh).clone(),
+                1.,
+                transform,
+                repair_mesh,
+                cancel,
+            )
+            .map_err(|failure| {
+                failure.object(format!(
+                    "{}:{} · {}",
+                    leaf.object.part, leaf.object.id, leaf.name
+                ))
+            })?;
             findings.extend(local);
             let mesh = Mesh {
                 vertices: complex.positions,

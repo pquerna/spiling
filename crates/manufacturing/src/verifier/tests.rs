@@ -86,6 +86,7 @@ fn coverage() -> PlanarRegionCoverage {
         support_area_mm2: 0.0,
         support_nominal_deposition_volume_mm3: 0.0,
         unsupported_overhang_mm: 0.0,
+        unsupported_overhang_bounds_mm: None,
         support_omitted_wall_mm: 0.0,
         thin_widened_mm: 0.0,
         thin_omitted_area_mm2: 0.0,
