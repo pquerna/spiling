@@ -284,7 +284,6 @@ impl Action {
         if matches!(
             self,
             Self::Save
-                | Self::SaveAs
                 | Self::Import
                 | Self::LoadMaterial
                 | Self::Undo

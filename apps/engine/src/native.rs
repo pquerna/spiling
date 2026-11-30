@@ -27,6 +27,11 @@ pub(crate) struct StartGateForTest {
     pub resume: mpsc::Receiver<()>,
 }
 
+type DeliveryPayload = (
+    std::sync::Arc<spiling_core::ManufacturingAsset>,
+    Vec<spiling_manufacturing::delivery::PackageObject>,
+);
+
 enum Command {
     Capture(Option<Control>, oneshot::Sender<Result<Capture, Status>>),
     Execute(Control, oneshot::Sender<Result<Reply, Status>>),
@@ -34,7 +39,7 @@ enum Command {
         session_id: SessionId,
         layout_id: spiling_contracts::project::PrintLayoutId,
         base_revision: ProjectRevision,
-        reply: oneshot::Sender<Result<std::sync::Arc<spiling_core::ManufacturingAsset>, Status>>,
+        reply: oneshot::Sender<Result<DeliveryPayload, Status>>,
     },
     Start {
         name: String,
@@ -212,7 +217,7 @@ impl NativeHost {
         session_id: SessionId,
         layout_id: spiling_contracts::project::PrintLayoutId,
         base_revision: ProjectRevision,
-    ) -> Result<std::sync::Arc<spiling_core::ManufacturingAsset>, Status> {
+    ) -> Result<DeliveryPayload, Status> {
         let (tx, rx) = oneshot::channel();
         self.send(Command::DeliveryAsset {
             session_id,

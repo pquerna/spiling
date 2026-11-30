@@ -988,7 +988,7 @@ impl manufacturing_server::Manufacturing for Service {
             .map_err(|e| {
                 request_error(spiling_contracts::native::manufacturing_request_status(&e))
             })?;
-        let asset = self
+        let (asset, delivery_objects) = self
             .native
             .delivery_asset(
                 cmd.session_id.clone(),
@@ -1062,7 +1062,7 @@ impl manufacturing_server::Manufacturing for Service {
                             &result,
                             &asset.record.hash,
                             &inspection.report,
-                            &[],
+                            &delivery_objects,
                             &cancel_blocking,
                         )?
                         .ok_or_else(|| {

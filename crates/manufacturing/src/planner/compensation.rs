@@ -27,34 +27,78 @@ pub(super) fn apply(
     schedule: &[super::LayerElevation],
     already_compensated: usize,
     intent: &ManufacturingIntent,
-    bore_fits: &[super::face_rules::BoreFitTarget],
+    face_rules: &mut super::face_rules::ResolvedFaceRules,
     native_surfaces: &[NativeSurfaceSpan],
     cancel: &AtomicBool,
 ) -> Result<(), ManufacturingError> {
     let comp = intent.recipe.compensation;
-    if (comp.is_identity() && bore_fits.is_empty())
-        || already_compensated >= sections.len()
-        || matches!(intent.printer.workflow, JobWorkflow::FixedDualMarlin { .. })
-        || !native_surfaces.is_empty()
-    {
+    let has_xy_comp = (comp.xy_scale_factor - 1.0).abs() > 1e-12
+        || comp.hole_compensation_mm.abs() > 1e-12
+        || comp.elephant_foot_mm > 0.0
+        || !face_rules.bore_fits.is_empty();
+    if !has_xy_comp || already_compensated >= sections.len() {
         return Ok(());
+    }
+    if matches!(intent.printer.workflow, JobWorkflow::FixedDualMarlin { .. }) {
+        return Err(error(
+            ManufacturingErrorCode::UnsupportedGeometry,
+            "dimensional compensation and bore-fit rules are not supported on fixed dual-extruder workflows",
+        ));
+    }
+    if !native_surfaces.is_empty() {
+        return Err(error(
+            ManufacturingErrorCode::UnsupportedGeometry,
+            "dimensional compensation and bore-fit rules cannot be combined with active surface finish overlays",
+        ));
     }
 
     // 1. Uniform XY polymer shrinkage scaling around global material centroid.
-    if (comp.xy_scale_factor - 1.0).abs() > 1e-12 {
-        scale_xy(
+    if (comp.xy_scale_factor - 1.0).abs() > 1e-12
+        && let Some(([cx, cy], factor)) = scale_xy(
             sections,
             already_compensated,
             comp.xy_scale_factor,
             &intent.printer,
             cancel,
-        )?;
+        )?
+    {
+        // Keep all resolved semantic face rules in the exact XY-scaled frame so
+        // BoreFit matching, SeamAvoidZone, IronTop, SupportFree, and Reinforce
+        // stay aligned when xy_scale_factor != 1.0.
+        if already_compensated == 0 {
+            let map_xy = |x: f64, y: f64| [cx + (x - cx) * factor, cy + (y - cy) * factor];
+            for bore in &mut face_rules.bore_fits {
+                bore.center_xy_mm = map_xy(bore.center_xy_mm[0], bore.center_xy_mm[1]);
+                bore.radius_mm *= factor;
+            }
+            for zone in &mut face_rules.seam_avoid_zones {
+                zone.bounds_xy_mm[0] = map_xy(zone.bounds_xy_mm[0][0], zone.bounds_xy_mm[0][1]);
+                zone.bounds_xy_mm[1] = map_xy(zone.bounds_xy_mm[1][0], zone.bounds_xy_mm[1][1]);
+            }
+            let scale_aabb_xy = |b: &mut spiling_contracts::geometry::AabbMm| {
+                let lo = map_xy(b.min[0], b.min[1]);
+                let hi = map_xy(b.max[0], b.max[1]);
+                b.min[0] = lo[0];
+                b.min[1] = lo[1];
+                b.max[0] = hi[0];
+                b.max[1] = hi[1];
+            };
+            for b in &mut face_rules.iron_top_boxes {
+                scale_aabb_xy(b);
+            }
+            for b in &mut face_rules.support_free_boxes {
+                scale_aabb_xy(b);
+            }
+            for t in &mut face_rules.reinforce_targets {
+                scale_aabb_xy(&mut t.bounds_mm);
+            }
+        }
     }
 
     // 2. Small vertical bore radial compensation on interior hole rings, with
     //    targeted semantic `BoreFit` rules overriding the global small-bore delta
     //    on matching analytic bores within the face's Z interval.
-    if comp.hole_compensation_mm.abs() > 1e-12 || !bore_fits.is_empty() {
+    if comp.hole_compensation_mm.abs() > 1e-12 || !face_rules.bore_fits.is_empty() {
         for span in sections[already_compensated..].iter_mut() {
             check_cancel(cancel)?;
             if span.material.0.is_empty() {
@@ -73,7 +117,7 @@ pub(super) fn apply(
                 span_z_mm,
                 comp.hole_compensation_mm,
                 comp.small_hole_max_diameter_mm,
-                bore_fits,
+                &face_rules.bore_fits,
                 cancel,
             )?;
             span.material = Arc::new(updated);
@@ -126,7 +170,7 @@ fn scale_xy(
     factor: f64,
     printer: &PrinterSpecification,
     cancel: &AtomicBool,
-) -> Result<(), ManufacturingError> {
+) -> Result<Option<([f64; 2], f64)>, ManufacturingError> {
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut min_y = f64::INFINITY;
@@ -140,7 +184,7 @@ fn scale_xy(
         }
     }
     if !min_x.is_finite() {
-        return Ok(());
+        return Ok(None);
     }
     let cx = 0.5 * (min_x + max_x);
     let cy = 0.5 * (min_y + max_y);
@@ -201,7 +245,7 @@ fn scale_xy(
             domain.material = Arc::new(scaled_dom);
         }
     }
-    Ok(())
+    Ok(Some(([cx, cy], factor)))
 }
 
 fn compensate_holes(

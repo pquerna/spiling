@@ -227,7 +227,10 @@ pub(super) fn plan_top_ironing(
     }
     let iron = global_iron.unwrap_or_default();
     if matches!(intent.printer.workflow, JobWorkflow::FixedDualMarlin { .. }) {
-        return Ok(());
+        return Err(error(
+            ManufacturingErrorCode::UnsupportedGeometry,
+            "top surface ironing is not supported on fixed dual-extruder workflows",
+        ));
     }
     let width = intent.recipe.bead_width_mm;
     let margin = 0.5 * width;

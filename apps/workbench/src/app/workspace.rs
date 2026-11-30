@@ -193,7 +193,7 @@ impl Workbench {
                                                             .definition_id
                                                             .clone(),
                                                         source: preview.source.clone(),
-                                                        options: ModelImportOptions::default(),
+                                                        options: preview.options.clone(),
                                                         display: SourceDisplayDemand::Preview,
                                                         preview_only: false,
                                                         confirm_ambiguous: false,
@@ -218,7 +218,7 @@ impl Workbench {
                                                             .definition_id
                                                             .clone(),
                                                         source: preview.source.clone(),
-                                                        options: ModelImportOptions::default(),
+                                                        options: preview.options.clone(),
                                                         display: SourceDisplayDemand::Preview,
                                                         preview_only: false,
                                                         confirm_ambiguous: true,

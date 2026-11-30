@@ -129,18 +129,17 @@ fn effective_wall_perimeters(
     layer_count: usize,
     elevation: &LayerElevation,
     material: &geo::MultiPolygon<f64>,
+    next_material: Option<&geo::MultiPolygon<f64>>,
     reinforce_targets: &[face_rules::ReinforceTarget],
 ) -> LayerWallPerimeters {
-    if intent.recipe.top_surface.one_wall_top
-        && !matches!(intent.printer.workflow, JobWorkflow::FixedDualMarlin { .. })
-        && intent.recipe.perimeter_count > 1
-        && index > 0
-        && index as usize + 1 == layer_count
-    {
-        return LayerWallPerimeters::Uniform(1);
-    }
+    use geo::Intersects;
     let base = intent.recipe.perimeter_count;
-    if reinforce_targets.is_empty() || material.0.is_empty() {
+    let one_wall_eligible = intent.recipe.top_surface.one_wall_top
+        && !matches!(intent.printer.workflow, JobWorkflow::FixedDualMarlin { .. })
+        && base > 1
+        && index > 0;
+    let is_global_top = index as usize + 1 == layer_count;
+    if material.0.is_empty() {
         return LayerWallPerimeters::Uniform(base);
     }
     let pad = 0.5 * intent.recipe.bead_width_mm + 0.05;
@@ -151,12 +150,17 @@ fn effective_wall_perimeters(
                 && elevation.lower_z <= t.bounds_mm.max[2] + 0.05
         })
         .collect();
-    if active.is_empty() {
+    if active.is_empty() && !one_wall_eligible {
         return LayerWallPerimeters::Uniform(base);
+    }
+    if active.is_empty() && one_wall_eligible && is_global_top {
+        return LayerWallPerimeters::Uniform(1);
     }
     let mut per_polygon = Vec::with_capacity(material.0.len());
     for polygon in &material.0 {
-        let extra = if let Some((min, max)) = polygon_xy_bounds(polygon) {
+        let extra = if !active.is_empty()
+            && let Some((min, max)) = polygon_xy_bounds(polygon)
+        {
             active
                 .iter()
                 .filter(|t| {
@@ -171,7 +175,17 @@ fn effective_wall_perimeters(
         } else {
             0
         };
-        per_polygon.push(base.saturating_add(extra));
+        let count = if extra > 0 {
+            // Explicit Reinforce face rules always take precedence over one_wall_top.
+            base.saturating_add(extra)
+        } else if one_wall_eligible
+            && (is_global_top || next_material.is_some_and(|next| !next.intersects(polygon)))
+        {
+            1
+        } else {
+            base
+        };
+        per_polygon.push(count);
     }
     let first = per_polygon[0];
     if per_polygon.iter().all(|&c| c == first) {
@@ -1154,17 +1168,19 @@ fn admit_schedule<'model>(
         index = end;
     }
     *source_sections = tolerant::SectionStore::default();
-    let resolved_face_rules = face_rules::resolve(
+    let mut resolved_face_rules = face_rules::resolve(
         input.occurrences,
         input.definitions,
         &input.intent.recipe.face_rules,
+        input.intent.printer.build_envelope.min[2],
+        input.intent.recipe.compensation.z_scale_factor,
     )?;
     compensation::apply(
         &mut sections,
         schedule,
         compensated_prefix_len,
         input.intent,
-        &resolved_face_rules.bore_fits,
+        &mut resolved_face_rules,
         &native_surfaces,
         cancel,
     )?;
@@ -1456,12 +1472,15 @@ fn admit_schedule<'model>(
                     && domain.physical_z_mm[0] <= elevation.lower_z
                     && z <= domain.physical_z_mm[1]
             });
+            let next_material = (index + 1 < count)
+                .then(|| sections[span_at(&sections, index + 1)].material.as_ref());
             let effective_perimeters = effective_wall_perimeters(
                 input.intent,
                 index,
                 count as usize,
                 elevation,
                 &sections[current].material,
+                next_material,
                 &resolved_face_rules.reinforce_targets,
             );
             let perim_tag = effective_perimeters.key_tag();
@@ -1909,12 +1928,16 @@ fn admit_schedule<'model>(
                         let layout = match remembered {
                             Some(plan) => plan,
                             None => {
+                                let next_material = (index + 1 < count).then(|| {
+                                    sections[span_at(&sections, index + 1)].material.as_ref()
+                                });
                                 let layer_perims = effective_wall_perimeters(
                                     input.intent,
                                     index,
                                     count as usize,
                                     elevation,
                                     &sections[current].material,
+                                    next_material,
                                     &resolved_face_rules.reinforce_targets,
                                 );
                                 let plan = match &layer_perims {
@@ -4293,12 +4316,15 @@ fn prefill_walls(
         }
         let actual_height = elevation.z - elevation.lower_z;
         let envelope = walls::width_envelope(&limits, actual_height)?;
+        let next_material = ((index as usize) + 1 < covered)
+            .then(|| sections[span_at(sections, index + 1)].material.as_ref());
         let LayerWallPerimeters::Uniform(eff_perims) = effective_wall_perimeters(
             input.intent,
             index,
             schedule.len(),
             elevation,
             &sections[current].material,
+            next_material,
             reinforce_targets,
         ) else {
             continue;

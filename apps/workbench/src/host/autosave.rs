@@ -20,6 +20,7 @@ pub(super) const AUTOSAVE_DEBOUNCE: std::time::Duration = std::time::Duration::f
 pub struct RecoveryDraft {
     pub path: NativePath,
     pub meta_path: PathBuf,
+    pub slot: String,
     pub label: String,
     pub project_id: ProjectId,
     pub revision: ProjectRevision,
@@ -30,7 +31,7 @@ pub(super) fn autosave_dir(store: &Path) -> PathBuf {
     store.parent().unwrap_or(store).join("autosave")
 }
 
-fn slot_token(store: &Path) -> String {
+pub(super) fn slot_token(store: &Path) -> String {
     let raw = store
         .file_name()
         .and_then(|n| n.to_str())
@@ -90,9 +91,40 @@ pub(super) fn remove_draft_files(spil_path: &Path, meta_path: &Path) {
     let _ = std::fs::remove_file(&shm);
 }
 
+fn slot_lock_is_live(store_parent: &Path, slot: &str) -> bool {
+    if slot.is_empty() || slot.contains(['/', '\\']) || slot == "." || slot == ".." {
+        return false;
+    }
+    let dir = store_parent.join(slot);
+    if !dir.is_dir() {
+        return false;
+    }
+    for lock_name in ["workbench-slot.lock", "owner.lock"] {
+        let lock_path = dir.join(lock_name);
+        if !lock_path.exists() {
+            continue;
+        }
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        else {
+            continue;
+        };
+        if file.try_lock().is_err() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scan the shared autosave directory across all window slots and return the
+/// newest recoverable draft that does not belong to another currently running
+/// Workbench window.
 pub(super) fn scan_latest(store: &Path) -> Option<RecoveryDraft> {
+    let parent = store.parent().unwrap_or(store);
     let dir = autosave_dir(store);
-    let prefix = format!("draft-{}-", slot_token(store));
+    let my_slot = slot_token(store);
     let entries = std::fs::read_dir(dir).ok()?;
     let mut best: Option<RecoveryDraft> = None;
     for entry in entries.flatten() {
@@ -100,7 +132,7 @@ pub(super) fn scan_latest(store: &Path) -> Option<RecoveryDraft> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !name.starts_with(&prefix) || !name.ends_with(".meta.json") {
+        if !name.starts_with("draft-") || !name.ends_with(".meta.json") {
             continue;
         }
         let Ok(bytes) = std::fs::read(&path) else {
@@ -109,6 +141,9 @@ pub(super) fn scan_latest(store: &Path) -> Option<RecoveryDraft> {
         let Ok(draft) = serde_json::from_slice::<RecoveryDraft>(&bytes) else {
             continue;
         };
+        if draft.slot != my_slot && slot_lock_is_live(parent, &draft.slot) {
+            continue;
+        }
         let Ok(spil_os) = draft.path.to_os_string() else {
             continue;
         };
@@ -145,6 +180,7 @@ mod tests {
         let d1 = RecoveryDraft {
             path: native1,
             meta_path: meta1.clone(),
+            slot: slot_token(&store),
             label: "Bracket.spil".into(),
             project_id: ProjectId::new(),
             revision: ProjectRevision(2),
@@ -157,6 +193,7 @@ mod tests {
         let d2 = RecoveryDraft {
             path: native2,
             meta_path: meta2.clone(),
+            slot: slot_token(&store),
             label: "Bracket.spil".into(),
             project_id: d1.project_id.clone(),
             revision: ProjectRevision(5),
@@ -169,5 +206,38 @@ mod tests {
         assert_eq!(scan_latest(&store), Some(d1));
         remove_draft_files(&spil1, &meta1);
         assert_eq!(scan_latest(&store), None);
+    }
+
+    #[test]
+    fn multi_window_crashed_draft_is_recovered_while_live_window_draft_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("engine-operations");
+        let (win1, lock1) = crate::host::select_available_store(&base);
+        let (win2, lock2) = crate::host::select_available_store(&base);
+        assert_eq!(win1, base);
+        assert_eq!(win2, dir.path().join("engine-operations-window-2"));
+        assert!(lock1.is_some() && lock2.is_some());
+
+        // Window 2 writes a draft while still running.
+        let (spil2, meta2, native2) = next_draft_paths(&win2, 1).unwrap();
+        std::fs::write(&spil2, b"fake-win2").unwrap();
+        let draft2 = RecoveryDraft {
+            path: native2,
+            meta_path: meta2.clone(),
+            slot: slot_token(&win2),
+            label: "Window2.spil".into(),
+            project_id: ProjectId::new(),
+            revision: ProjectRevision(9),
+            saved_unix_secs: 300,
+        };
+        write_meta_atomic(&meta2, &draft2).unwrap();
+
+        // While Window 2 holds its slot lock, Window 1 must NOT treat Window 2's active draft as crashed.
+        assert_eq!(scan_latest(&win1), None);
+
+        // Once Window 2 crashes (releases its lock), Window 1 discovers and recovers Window 2's draft!
+        drop(lock2);
+        assert_eq!(scan_latest(&win1), Some(draft2));
+        drop(lock1);
     }
 }

@@ -159,6 +159,7 @@ impl Inner {
             }
         }
         tx.commit().map_err(internal)?;
+        let _ = self.db.execute_batch("PRAGMA incremental_vacuum(64);");
         for name in names {
             self.watchers.remove(name);
         }
@@ -322,7 +323,7 @@ impl Jobs {
         let database_path = path.join("operations.sqlite");
         let db = Connection::open(&database_path)?;
         db.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+            "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS operations(name TEXT PRIMARY KEY, parent TEXT NOT NULL,
                 request_id TEXT NOT NULL, digest TEXT NOT NULL, reserved_bytes INTEGER NOT NULL,
                 operation BLOB NOT NULL, UNIQUE(parent,request_id));

@@ -197,6 +197,44 @@ impl Implicit {
         }
     }
 
+    /// Transform an already-placed implicit surface under a uniform Z scale
+    /// anchored at `z_origin_mm` (used for Z polymer shrinkage compensation).
+    /// Surfaces whose section curves cease to be analytic (tilted quadrics,
+    /// spheres, tori) return `None` so sections use the Z-scaled tessellation.
+    pub(super) fn scaled_z(self, z_origin_mm: f64, z_scale: f64) -> Option<Self> {
+        if (z_scale - 1.0).abs() <= 1e-12 {
+            return Some(self);
+        }
+        let scale_z = |p: V3| [p[0], p[1], z_origin_mm + (p[2] - z_origin_mm) * z_scale];
+        match self {
+            Self::Plane { origin, normal } => Some(Self::Plane {
+                origin: scale_z(origin),
+                normal: unit([normal[0], normal[1], normal[2] / z_scale])?,
+            }),
+            Self::Cylinder {
+                origin,
+                axis,
+                radius,
+            } if axis[2].abs() >= 1.0 - 1e-9 => Some(Self::Cylinder {
+                origin: scale_z(origin),
+                axis,
+                radius,
+            }),
+            Self::Cone {
+                origin,
+                axis,
+                radius,
+                slope,
+            } if axis[2].abs() >= 1.0 - 1e-9 => Some(Self::Cone {
+                origin: scale_z(origin),
+                axis,
+                radius,
+                slope: slope / z_scale,
+            }),
+            _ => None,
+        }
+    }
+
     /// Whether every horizontal section is a set of concentric circles.
     pub(super) fn has_vertical_axis(&self) -> bool {
         match self {

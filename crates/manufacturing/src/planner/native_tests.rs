@@ -6739,3 +6739,165 @@ fn build_plate_only_restricts_support_roots_to_bed_and_verifies() {
         "build_plate_only must produce zero part-rooted support above the lower shelf"
     );
 }
+
+#[test]
+fn z_scale_factor_scales_part_height_and_verifies_independently() {
+    let cancel = AtomicBool::new(false);
+    let scene = NativeScene::new(BOX, &[RigidPoseMm::IDENTITY]);
+    let base_intent = intent(false);
+    let base = compile(scene.input(&base_intent), &cancel).unwrap();
+    assert!(crate::verify_bundle(&base, &cancel).unwrap().verified);
+    let base_top = base.bundle.plan.layers.last().unwrap().z_mm;
+
+    let mut scaled_intent = base_intent.clone();
+    scaled_intent.recipe.compensation.z_scale_factor = 1.05;
+    let scaled = compile(scene.input(&scaled_intent), &cancel).unwrap();
+    assert!(
+        crate::verify_bundle(&scaled, &cancel).unwrap().verified,
+        "Z-scaled plan must verify independently"
+    );
+    let scaled_top = scaled.bundle.plan.layers.last().unwrap().z_mm;
+    let expected = base_top * 1.05;
+    assert!(
+        (scaled_top - expected).abs() <= 0.02,
+        "expected Z-scaled top near {expected:.3} mm (base {base_top:.3} mm), got {scaled_top:.3} mm"
+    );
+}
+
+#[test]
+fn bore_fit_applies_accurately_with_xy_scale_factor() {
+    use spiling_contracts::geometry::AnalyticSurfaceDescription;
+    let cancel = AtomicBool::new(false);
+    let through_hole_bytes = include_bytes!("../../../../fixtures/geometry/through-hole.step");
+    let scene = NativeScene::new(through_hole_bytes, &[translated(10.0, 10.0, 0.0)]);
+    let occ = scene.occurrences[0].occurrence_id;
+    let def = scene.definitions.values().next().unwrap();
+    let bore_face = def
+        .faces()
+        .iter()
+        .find(|f| {
+            !f.orientation
+                && matches!(
+                    &f.geometry.analytic,
+                    Some(AnalyticSurfaceDescription::Cylinder { axis_direction, .. })
+                        if axis_direction[2].abs() >= 0.995
+                )
+        })
+        .expect("through-hole must have an inward vertical cylindrical bore face");
+
+    let mut base_intent = intent(false);
+    base_intent.recipe.compensation.xy_scale_factor = 1.03;
+    let base = compile(scene.input(&base_intent), &cancel).unwrap();
+    assert!(crate::verify_bundle(&base, &cancel).unwrap().verified);
+
+    let mut bore_intent = base_intent.clone();
+    bore_intent.recipe.face_rules = vec![SemanticFaceRule {
+        occurrence_id: occ,
+        face_id: bore_face.face_id.clone(),
+        kind: FaceRuleKind::BoreFit {
+            class: BoreFitClass::Clearance,
+        },
+    }];
+    let with_bore = compile(scene.input(&bore_intent), &cancel).unwrap();
+    assert!(crate::verify_bundle(&with_bore, &cancel).unwrap().verified);
+
+    let mid = with_bore.bundle.plan.layers.len() / 2;
+    let base_area = base.bundle.plan.layers[mid]
+        .region_coverage
+        .section_area_mm2;
+    let bore_area = with_bore.bundle.plan.layers[mid]
+        .region_coverage
+        .section_area_mm2;
+    assert!(
+        bore_area < base_area - 0.1,
+        "BoreFit::Clearance must enlarge the bore even when xy_scale_factor != 1.0 (base_area={base_area:.3}, bore_area={bore_area:.3})"
+    );
+}
+
+#[test]
+fn one_wall_top_applies_to_lower_stepped_tops_and_respects_reinforce() {
+    use spiling_contracts::geometry::AnalyticSurfaceDescription;
+    let cancel = AtomicBool::new(false);
+    // Short box at X=[0..20] (z=0..8) beside a tall stacked pair at X=[40..60] (z=0..16).
+    let scene = NativeScene::new(
+        BOX,
+        &[
+            translated(0.0, 0.0, 0.0),
+            translated(40.0, 0.0, 0.0),
+            translated(40.0, 0.0, 8.0),
+        ],
+    );
+    let short_occ = scene.occurrences[0].occurrence_id;
+    let def = scene.definitions.values().next().unwrap();
+    let top_face = def
+        .faces()
+        .iter()
+        .find(|f| {
+            matches!(
+                &f.geometry.analytic,
+                Some(AnalyticSurfaceDescription::Plane { normal, .. })
+                    if (if f.orientation { normal[2] } else { -normal[2] }) >= 0.995
+            )
+        })
+        .unwrap();
+
+    let mut cfg = intent(false);
+    cfg.recipe.perimeter_count = 3;
+    cfg.recipe.top_surface.one_wall_top = true;
+    let compiled = compile(scene.input(&cfg), &cancel).unwrap();
+    assert!(crate::verify_bundle(&compiled, &cancel).unwrap().verified);
+
+    // Find the last layer that still contains the short box (z <= 8.05).
+    let short_top_layer = compiled
+        .bundle
+        .plan
+        .layers
+        .iter()
+        .rev()
+        .find(|l| {
+            l.z_mm <= 8.05
+                && l.paths
+                    .iter()
+                    .any(|p| p.points_mm.iter().any(|pt| pt[0] < 25.0))
+        })
+        .expect("short box top layer");
+    let count_walls_in_x = |layer: &PrintLayer, x_min: f64, x_max: f64| -> usize {
+        layer
+            .paths
+            .iter()
+            .filter(|p| {
+                p.kind == DepositionKind::Perimeter
+                    && p.points_mm
+                        .iter()
+                        .all(|pt| pt[0] >= x_min && pt[0] <= x_max)
+            })
+            .count()
+    };
+    let short_walls = count_walls_in_x(short_top_layer, -1.0, 25.0);
+    let tall_walls = count_walls_in_x(short_top_layer, 35.0, 65.0);
+    assert_eq!(
+        short_walls, 1,
+        "lower stepped top island must drop to 1 wall when one_wall_top is enabled"
+    );
+    assert!(
+        tall_walls >= 3,
+        "continuing tall island at the same Z must keep full 3 walls (got {tall_walls})"
+    );
+
+    // Explicit Reinforce on the short box's top face must override one_wall_top.
+    cfg.recipe.face_rules = vec![SemanticFaceRule {
+        occurrence_id: short_occ,
+        face_id: top_face.face_id.clone(),
+        kind: FaceRuleKind::Reinforce {
+            extra_perimeters: 2,
+        },
+    }];
+    let reinforced = compile(scene.input(&cfg), &cancel).unwrap();
+    assert!(crate::verify_bundle(&reinforced, &cancel).unwrap().verified);
+    let reinforced_layer = &reinforced.bundle.plan.layers[short_top_layer.index as usize];
+    let reinforced_short_walls = count_walls_in_x(reinforced_layer, -1.0, 25.0);
+    assert!(
+        reinforced_short_walls >= 5,
+        "Reinforce (+2 perimeters) must override one_wall_top (got {reinforced_short_walls})"
+    );
+}

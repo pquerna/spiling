@@ -542,7 +542,13 @@ impl Runtime {
         session_id: &SessionId,
         layout_id: &PrintLayoutId,
         base_revision: ProjectRevision,
-    ) -> Result<Arc<spiling_core::ManufacturingAsset>, ManufacturingError> {
+    ) -> Result<
+        (
+            Arc<spiling_core::ManufacturingAsset>,
+            Vec<spiling_manufacturing::delivery::PackageObject>,
+        ),
+        ManufacturingError,
+    > {
         if *session_id != self.session_id {
             return Err(ManufacturingError::new(
                 ManufacturingErrorCode::StaleRevision,
@@ -557,25 +563,104 @@ impl Runtime {
             ));
         }
         let snapshot = self.project.snapshot();
-        if snapshot.layout_id == *layout_id {
-            return snapshot.manufacturing_artifact.clone().ok_or_else(|| {
+        let (asset, occurrences) = if snapshot.layout_id == *layout_id {
+            let asset = snapshot.manufacturing_artifact.clone().ok_or_else(|| {
                 ManufacturingError::new(
                     ManufacturingErrorCode::NoIntent,
                     "active plate has no compiled manufacturing artifact to deliver",
                 )
-            });
-        }
-        snapshot
-            .layouts
-            .iter()
-            .find(|l| l.layout_id == *layout_id)
-            .and_then(|l| l.manufacturing_artifact.clone())
-            .ok_or_else(|| {
+            })?;
+            (asset, &snapshot.occurrences)
+        } else {
+            let layout = snapshot
+                .layouts
+                .iter()
+                .find(|l| l.layout_id == *layout_id)
+                .ok_or_else(|| {
+                    ManufacturingError::new(
+                        ManufacturingErrorCode::NoIntent,
+                        "selected plate has no compiled manufacturing artifact to deliver",
+                    )
+                })?;
+            let asset = layout.manufacturing_artifact.clone().ok_or_else(|| {
                 ManufacturingError::new(
                     ManufacturingErrorCode::NoIntent,
                     "selected plate has no compiled manufacturing artifact to deliver",
                 )
-            })
+            })?;
+            (asset, &layout.occurrences)
+        };
+        let mut objects = Vec::new();
+        for occurrence in occurrences.values() {
+            let Some((&artifact_id, artifact)) = self.artifacts.iter().find(|(_, a)| {
+                matches!(
+                    &a.summary,
+                    ArtifactSummary::Mesh { definition_id, .. }
+                        if *definition_id == occurrence.definition_id
+                )
+            }) else {
+                continue;
+            };
+            let pose = occurrence.pose;
+            let [x, y, z, w] = pose.rotation_xyzw;
+            let rotate = |v: [f64; 3]| {
+                let t = [
+                    2.0 * (y * v[2] - z * v[1]),
+                    2.0 * (z * v[0] - x * v[2]),
+                    2.0 * (x * v[1] - y * v[0]),
+                ];
+                [
+                    v[0] + w * t[0] + (y * t[2] - z * t[1]),
+                    v[1] + w * t[1] + (z * t[0] - x * t[2]),
+                    v[2] + w * t[2] + (x * t[1] - y * t[0]),
+                ]
+            };
+            let mut vertices = Vec::new();
+            let mut triangles = Vec::new();
+            let mut ok = true;
+            for (index, (chunk_meta, bytes)) in
+                artifact.chunks.iter().zip(&artifact.bytes).enumerate()
+            {
+                let ArtifactChunkMetadata::Mesh { metadata } = chunk_meta else {
+                    ok = false;
+                    break;
+                };
+                let Ok(view) = spiling_contracts::display::validate_mesh_chunk(
+                    bytes,
+                    metadata,
+                    &self.session_id,
+                    artifact_id,
+                    &occurrence.definition_id,
+                    index as u32,
+                ) else {
+                    ok = false;
+                    break;
+                };
+                let Ok(base) = u32::try_from(vertices.len()) else {
+                    ok = false;
+                    break;
+                };
+                for p in view.positions.iter() {
+                    let local = std::array::from_fn(|a| view.local_origin_mm[a] + f64::from(p[a]));
+                    let r = rotate(local);
+                    vertices.push(std::array::from_fn(|a| {
+                        (r[a] + pose.translation_mm[a]) as f32
+                    }));
+                }
+                let indices: Vec<u32> = view.indices.iter().collect();
+                for t in indices.as_chunks::<3>().0 {
+                    triangles.push([base + t[0], base + t[1], base + t[2]]);
+                }
+            }
+            if ok && !vertices.is_empty() && !triangles.is_empty() {
+                objects.push(spiling_manufacturing::delivery::PackageObject {
+                    name: format!("occurrence {}", occurrence.occurrence_id.get()),
+                    vertices,
+                    triangles,
+                });
+            }
+        }
+        Ok((asset, objects))
     }
 }
 

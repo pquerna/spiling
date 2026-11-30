@@ -89,6 +89,7 @@ pub struct ProcessEditReceipt {
 pub struct ReloadPreview {
     pub definition_id: spiling_contracts::geometry::DefinitionId,
     pub source: NativePath,
+    pub options: spiling_contracts::geometry::ModelImportOptions,
     pub diff: spiling_contracts::geometry::CadRevisionDiff,
 }
 
@@ -210,41 +211,66 @@ impl Config {
         let dirs = directories::ProjectDirs::from("org", "Spiling", "Spiling")
             .ok_or("Cannot locate application-local storage")?;
         let base = dirs.data_local_dir().join("engine-operations");
-        let store = select_available_store(&base);
+        let (store, slot_lock) = select_available_store(&base);
+        if let Some(lock) = slot_lock {
+            static HELD_SLOT_LOCKS: std::sync::OnceLock<std::sync::Mutex<Vec<std::fs::File>>> =
+                std::sync::OnceLock::new();
+            if let Ok(mut guard) = HELD_SLOT_LOCKS
+                .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+                .lock()
+            {
+                guard.push(lock);
+            }
+        }
         Ok(Self { engine, store })
     }
 }
 
 /// Select the primary operation store directory when free, or fall back to a
-/// secondary per-window slot (`window-2`..`window-32`) when another Workbench
-/// instance already holds `owner.lock`.
-fn select_available_store(base: &Path) -> PathBuf {
-    if probe_store_unlocked(base) {
-        return base.to_path_buf();
+/// sibling per-window slot (`engine-operations-window-2`..`32`) so every window
+/// shares the same parent `<data_local>/autosave/` directory and holds a
+/// process-lifetime `workbench-slot.lock` eliminating the launch race before
+/// `spiling-engine` acquires `owner.lock`.
+fn select_available_store(base: &Path) -> (PathBuf, Option<std::fs::File>) {
+    if let Some(lock) = try_claim_store_slot(base) {
+        return (base.to_path_buf(), Some(lock));
     }
+    let parent = base.parent().unwrap_or(base);
+    let stem = base
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("engine-operations");
     for slot in 2..=32u32 {
-        let candidate = base.join(format!("window-{slot}"));
-        if probe_store_unlocked(&candidate) {
-            return candidate;
+        let candidate = parent.join(format!("{stem}-window-{slot}"));
+        if let Some(lock) = try_claim_store_slot(&candidate) {
+            return (candidate, Some(lock));
         }
     }
-    base.to_path_buf()
+    (base.to_path_buf(), None)
 }
 
-fn probe_store_unlocked(dir: &Path) -> bool {
+fn try_claim_store_slot(dir: &Path) -> Option<std::fs::File> {
     if std::fs::create_dir_all(dir).is_err() {
-        return false;
+        return None;
     }
-    let Ok(file) = std::fs::OpenOptions::new()
+    let slot_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("workbench-slot.lock"))
+        .ok()?;
+    slot_lock.try_lock().ok()?;
+    let owner = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(dir.join("owner.lock"))
-    else {
-        return false;
-    };
-    file.try_lock().is_ok()
+        .ok()?;
+    owner.try_lock().ok()?;
+    drop(owner);
+    Some(slot_lock)
 }
 fn engine_path() -> Result<PathBuf, String> {
     if cfg!(debug_assertions)
@@ -286,6 +312,7 @@ pub enum Command {
     ResumeDisplay,
     CancelSection,
     CancelReview,
+    CancelSendToPrinter,
     DiscardAlternative,
     ClearReloadPreview,
     PinAlternativeReference { nonce: u64 },
@@ -861,7 +888,11 @@ struct Actor {
     dialog: Option<u64>,
     nonce: u64,
     executing: bool,
-    pending_reload: Option<(spiling_contracts::geometry::DefinitionId, NativePath)>,
+    pending_reload: Option<(
+        spiling_contracts::geometry::DefinitionId,
+        NativePath,
+        spiling_contracts::geometry::ModelImportOptions,
+    )>,
     optical_task: Option<JoinHandle<Result<Arc<crate::assets::OpticalCapture>, ClientError>>>,
     mechanics_task: Option<JoinHandle<Result<Arc<crate::assets::MechanicsCapture>, ClientError>>>,
     mechanics_restore_key: Option<(ProjectId, spiling_contracts::geometry::SourceHash)>,
@@ -980,7 +1011,7 @@ impl Actor {
         ) else {
             return false;
         };
-        if !project.dirty || project.read_only || scene.occurrence_count == 0 {
+        if !project.dirty || project.read_only {
             return false;
         }
         if !force {
@@ -1990,11 +2021,13 @@ impl Actor {
                 if let GeometryCommand::ReloadDefinition {
                     definition_id,
                     source,
+                    options,
                     preview_only: true,
                     ..
                 } = &*command
                 {
-                    self.pending_reload = Some((definition_id.clone(), source.clone()));
+                    self.pending_reload =
+                        Some((definition_id.clone(), source.clone(), options.clone()));
                 }
                 match client.geometry(*command).await {
                     Ok(GeometryResponse::FaceInspection { inspection }) => {
@@ -2050,6 +2083,12 @@ impl Actor {
             Request::Command(Command::CancelReview) => {
                 self.clear_review();
                 self.state.message = "Review transfer cancelled; verify again to reload".into();
+            }
+            Request::Command(Command::CancelSendToPrinter) => {
+                if let Some(task) = self.send_task.take() {
+                    task.abort();
+                    self.state.message = "LAN printer delivery cancelled".into();
+                }
             }
             Request::Command(Command::ClearReloadPreview) => {
                 self.state.reload_preview = None;
@@ -2430,7 +2469,11 @@ impl Actor {
                     self.problem("No active project for CAD reload");
                     return;
                 };
-                self.pending_reload = Some((definition_id.clone(), source.clone()));
+                self.pending_reload = Some((
+                    definition_id.clone(),
+                    source.clone(),
+                    import_options.clone(),
+                ));
                 let result = client
                     .geometry(GeometryCommand::ReloadDefinition {
                         session_id,
@@ -2668,6 +2711,7 @@ impl Actor {
                     let draft = autosave::RecoveryDraft {
                         path: native,
                         meta_path: meta_path.clone(),
+                        slot: autosave::slot_token(&self.config.store),
                         label: label.clone(),
                         project_id: project_id.clone(),
                         revision: *revision,
@@ -2769,10 +2813,11 @@ impl Actor {
                         "Reloaded CAD revision ({} preserved · {} confirm · {} removed)",
                         diff.preserved_count, diff.needs_confirm_count, diff.removed_count
                     );
-                } else if let Some((definition_id, source)) = self.pending_reload.take() {
+                } else if let Some((definition_id, source, options)) = self.pending_reload.take() {
                     self.state.reload_preview = Some(Arc::new(ReloadPreview {
                         definition_id,
                         source,
+                        options,
                         diff: diff.clone(),
                     }));
                 }

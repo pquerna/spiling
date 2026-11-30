@@ -306,6 +306,22 @@ mod tests {
             Role::Negative
         );
     }
+
+    #[test]
+    fn real_world_3mf_percent_uri_backslashes_leading_slash_and_material_extension() {
+        let cancel = AtomicBool::new(false);
+        let rels = r#"<Relationships><Relationship Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel" Target="/3D/My%20Model.model"/></Relationships>"#;
+        let root = format!(
+            r#"<model xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02" requiredextensions="m"><resources>{MESH}</resources><build><item objectid="2"/></build></model>"#
+        );
+        let bytes = package(&[(r"_rels\.rels", rels), ("/3D/My Model.model", &root)]);
+        let decoded = Package::decode(&bytes, usize::MAX, &cancel).unwrap();
+        assert_eq!(decoded.leaves(&cancel).unwrap().len(), 1);
+
+        // Path traversal in ZIP member names or percent-encoded URIs must still be refused.
+        let bad = package(&[("_rels/.rels", rels), ("../evil.model", &root)]);
+        assert!(Package::decode(&bad, usize::MAX, &cancel).is_err());
+    }
 }
 
 #[cfg(test)]

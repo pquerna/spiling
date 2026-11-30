@@ -78,9 +78,21 @@ pub(super) struct SeededSettings {
 pub(super) fn seed_from_intent(
     intent: &ManufacturingIntent,
     catalog: Option<&HardwareCatalog>,
+    personal: Option<&spiling_contracts::hardware::LibraryHardware>,
     filaments: &[LibraryFilamentSummary],
 ) -> SeededSettings {
     let printer = intent.hardware.as_ref().and_then(|h| {
+        if let Some(p) = personal
+            && let Some(machine) = p.hardware.machines.iter().find(|m| {
+                m.configured_setup().is_ok_and(|s| *s == h.setup)
+                    && machine_plate(&p.hardware, &m.id)
+                        .is_ok_and(|(plate, face)| plate == h.plate.id && face == h.face)
+            })
+        {
+            return Some(PrinterKey::Machine {
+                id: machine.id.clone(),
+            });
+        }
         catalog
             .and_then(|c| {
                 c.setups
@@ -186,8 +198,12 @@ impl Workbench {
             let s = &mut self.print_settings;
             s.seeded = Some(key);
             if let Some(intent) = &intent {
-                let seeded =
-                    seed_from_intent(intent, library.hardware.catalog.as_ref(), &library.project);
+                let seeded = seed_from_intent(
+                    intent,
+                    library.hardware.catalog.as_ref(),
+                    library.hardware.personal.as_ref(),
+                    &library.project,
+                );
                 s.printer = seeded.printer.or(s.printer.take());
                 s.material = seeded.material.or(s.material.take());
                 s.quality = seeded.quality.or(s.quality);
@@ -537,14 +553,14 @@ impl Workbench {
         // Settings created from this exact choice need no new request; the
         // pane's Slice action then slices them.
         let unchanged = intent.as_ref().is_some_and(|intent| {
-            let seeded =
-                seed_from_intent(intent, library.hardware.catalog.as_ref(), &library.project);
-            let chosen_printer = match &self.print_settings.printer {
-                Some(PrinterKey::Machine { .. }) => None,
-                other => other.clone(),
-            };
+            let seeded = seed_from_intent(
+                intent,
+                library.hardware.catalog.as_ref(),
+                library.hardware.personal.as_ref(),
+                &library.project,
+            );
             seeded.printer.is_some()
-                && seeded.printer == chosen_printer
+                && seeded.printer == self.print_settings.printer
                 && seeded.material == self.print_settings.material
                 && seeded.quality == self.print_settings.quality
                 && Some(seeded.priority) == self.print_settings.priority
@@ -717,16 +733,25 @@ impl Workbench {
         });
         let total = report.filament_length_mm
             + report.support_filament_length_mm
+            + report.adhesion_filament_length_mm
             + report.priming_filament_length_mm
             + ams_extra;
         ui::property(
             ui,
             "Filament",
             format!(
-                "{:.2} m ({:.2} m part, {:.2} m support, {:.2} m priming{})",
+                "{:.2} m ({:.2} m part, {:.2} m support{}, {:.2} m priming{})",
                 total / 1000.0,
                 report.filament_length_mm / 1000.0,
                 report.support_filament_length_mm / 1000.0,
+                if report.adhesion_filament_length_mm > 0.0 {
+                    format!(
+                        ", {:.2} m adhesion",
+                        report.adhesion_filament_length_mm / 1000.0
+                    )
+                } else {
+                    String::new()
+                },
                 report.priming_filament_length_mm / 1000.0,
                 if ams_extra > 0.0 {
                     format!(", {:.2} m AMS flush/tower", ams_extra / 1000.0)
@@ -828,7 +853,7 @@ mod tests {
         let setup = catalog.find_setup("prusa.mk4s.04").unwrap();
         let hardware = std::sync::Arc::new(catalog.stock_capture(setup).unwrap());
         let intent = spiling_manufacturing_free_intent(hardware);
-        let seeded = seed_from_intent(&intent, Some(&catalog), &[]);
+        let seeded = seed_from_intent(&intent, Some(&catalog), None, &[]);
         assert_eq!(
             seeded.printer,
             Some(PrinterKey::Shipped {
@@ -908,7 +933,7 @@ mod tests {
             })
             .unwrap();
         }
-        let seeded_ams = seed_from_intent(&ams_intent, Some(&catalog), &[]);
+        let seeded_ams = seed_from_intent(&ams_intent, Some(&catalog), None, &[]);
         assert_eq!(
             seeded_ams.support_interface,
             Some(MaterialKey::Generic {

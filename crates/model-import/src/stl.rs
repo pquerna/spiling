@@ -4,14 +4,29 @@
 use crate::{Mesh, Result, check, invalid};
 use std::sync::atomic::AtomicBool;
 
-/// Binary is recognized by its exact record length, including a `solid` header.
-/// No trusted normal or color convention is inferred from STL attributes.
+/// Binary is recognized by its exact record length (including a `solid` header)
+/// or a valid binary record count with trailing padding bytes when the file is
+/// not a valid ASCII STL. No trusted normal or color convention is inferred
+/// from STL attributes.
 pub fn decode(bytes: &[u8], cancel: &AtomicBool) -> Result<Mesh> {
     check(cancel)?;
     if bytes.len() >= 84 {
         let count = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
-        if count.checked_mul(50).and_then(|n| n.checked_add(84)) == Some(bytes.len()) {
-            return binary(bytes, count, cancel);
+        if let Some(expected) = count.checked_mul(50).and_then(|n| n.checked_add(84)) {
+            if expected == bytes.len() {
+                return binary(&bytes[..expected], count, cancel);
+            }
+            if count > 0 && bytes.len() > expected {
+                // Only fall back to ASCII first when the file begins with an ASCII `solid`
+                // header; otherwise accept binary STL with trailing padding bytes.
+                let looks_ascii = bytes
+                    .get(..5)
+                    .is_some_and(|head| head.eq_ignore_ascii_case(b"solid"));
+                if looks_ascii && let Ok(mesh) = ascii(bytes, cancel) {
+                    return Ok(mesh);
+                }
+                return binary(&bytes[..expected], count, cancel);
+            }
         }
     }
     ascii(bytes, cancel)
@@ -49,13 +64,17 @@ fn ascii(bytes: &[u8], cancel: &AtomicBool) -> Result<Mesh> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| invalid("STL is neither valid binary nor UTF-8 ASCII"))?;
     // Only solid names are line-delimited. Facet grammar accepts arbitrary
-    // whitespace; a parser must not silently scrape unrelated vertex tokens.
+    // whitespace and case-insensitive STL keywords; a parser must not silently
+    // scrape unrelated vertex tokens.
     let mut tokens = text.lines().flat_map(|line| {
-        let limit = if matches!(line.split_whitespace().next(), Some("solid" | "endsolid")) {
-            1
-        } else {
-            usize::MAX
-        };
+        let limit =
+            if line.split_whitespace().next().is_some_and(|w| {
+                w.eq_ignore_ascii_case("solid") || w.eq_ignore_ascii_case("endsolid")
+            }) {
+                1
+            } else {
+                usize::MAX
+            };
         line.split_whitespace().take(limit)
     });
     let mut mesh = Mesh::default();
@@ -63,7 +82,8 @@ fn ascii(bytes: &[u8], cancel: &AtomicBool) -> Result<Mesh> {
     let mut saw_end = false;
     while let Some(word) = tokens.next() {
         check(cancel)?;
-        match word {
+        let lower = word.to_ascii_lowercase();
+        match lower.as_str() {
             "solid" if !in_solid => {
                 in_solid = true;
                 saw_end = false;
@@ -106,7 +126,10 @@ fn ascii(bytes: &[u8], cancel: &AtomicBool) -> Result<Mesh> {
     Ok(mesh)
 }
 fn expect<'a>(tokens: &mut impl Iterator<Item = &'a str>, expected: &str) -> Result<()> {
-    if tokens.next() == Some(expected) {
+    if tokens
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case(expected))
+    {
         Ok(())
     } else {
         Err(invalid(format!("ASCII STL expected {expected}")))
@@ -138,6 +161,11 @@ mod tests {
         let c = AtomicBool::new(false);
         let valid=b"solid part name\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid part name\n";
         assert_eq!(decode(valid, &c).unwrap().vertices[1], [1., 0., 0.]);
+        let uppercase = b"SOLID PART\nFACET NORMAL 0 0 1\nOUTER LOOP\nVERTEX 0 0 0\nVERTEX 2 0 0\nVERTEX 0 2 0\nENDLOOP\nENDFACET\nENDSOLID PART\n";
+        assert_eq!(decode(uppercase, &c).unwrap().vertices[1], [2., 0., 0.]);
+        let mut padded_binary = vec![0u8; 138];
+        padded_binary[80..84].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(decode(&padded_binary, &c).unwrap().triangles.len(), 1);
         assert!(decode(b"solid x\nvertex 0 0 0\nendsolid", &c).is_err());
     }
 }

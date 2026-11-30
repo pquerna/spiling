@@ -180,6 +180,30 @@ pub(super) fn admit<'work>(
     if let Err(e) = input.intent.validate() {
         add("invalid_intent", e.to_string(), None, None);
     }
+    let z_scale = input.intent.recipe.compensation.z_scale_factor;
+    let apply_z_scale = (z_scale - 1.0).abs() > 1e-12;
+    if apply_z_scale {
+        if matches!(
+            input.intent.printer.workflow,
+            JobWorkflow::FixedDualMarlin { .. }
+        ) {
+            add(
+                "unsupported_compensation",
+                "Z shrinkage compensation is not supported on fixed dual-extruder workflows".into(),
+                None,
+                None,
+            );
+        }
+        if input.surface_overlays.layers.iter().any(|l| l.enabled) {
+            add(
+                "unsupported_compensation",
+                "Z shrinkage compensation cannot be combined with active surface finish overlays"
+                    .into(),
+                None,
+                None,
+            );
+        }
+    }
     if matches!(
         input.intent.recipe.sparse_infill,
         SparseInfillPolicy::Grid | SparseInfillPolicy::Gyroid | SparseInfillPolicy::WebRoof { .. }
@@ -450,12 +474,17 @@ pub(super) fn admit<'work>(
             }
         }
         let base = &tolerant_models[&occurrence.definition_id];
-        let model = if occurrence.pose == spiling_contracts::geometry::RigidPoseMm::IDENTITY {
+        let model = if occurrence.pose == spiling_contracts::geometry::RigidPoseMm::IDENTITY
+            && !apply_z_scale
+        {
             std::sync::Arc::clone(base)
         } else {
+            let bed_z = input.intent.printer.build_envelope.min[2];
             let model = base
-                .placed_with_budget(
+                .placed_with_z_scale_and_budget(
                     &occurrence.pose,
+                    bed_z,
+                    z_scale,
                     crate::working_set::bytes().saturating_sub(result.model_growth_bytes),
                     cancel,
                 )

@@ -209,7 +209,10 @@ pub(super) fn decode(bytes: &[u8], part: &str, cancel: &AtomicBool) -> Result<Mo
                             .get(&format!("xmlns:{prefix}"))
                             .map(String::as_str)
                             .unwrap_or("");
-                        if !uri.contains("3dmanufacturing/production/") {
+                        if !uri.contains("3dmanufacturing/production/")
+                            && !uri.contains("3dmanufacturing/material/")
+                            && !uri.contains("3dmanufacturing/core/")
+                        {
                             return Err(invalid(format!(
                                 "unsupported required 3MF extension {prefix}"
                             )));

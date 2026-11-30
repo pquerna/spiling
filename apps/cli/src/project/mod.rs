@@ -91,6 +91,64 @@ enum OpticalChoice {
     Best,
     Candidate(u32),
 }
+#[derive(Debug, Default, Clone)]
+pub(crate) struct RecipePhysicsPatch {
+    pub wall_order: Option<WallOrderPolicy>,
+    pub scarf_seam: Option<ScarfSeamPolicy>,
+    pub ironing: Option<Option<IroningPolicy>>,
+    pub monotonic_top: Option<bool>,
+    pub one_wall_top: Option<bool>,
+    pub uniform_outer_sheen: Option<bool>,
+    pub elephant_foot_mm: Option<f64>,
+    pub hole_compensation_mm: Option<f64>,
+    pub xy_scale_factor: Option<f64>,
+    pub z_scale_factor: Option<f64>,
+    pub avoid_crossing_walls: Option<bool>,
+    pub brim: Option<Option<BrimPolicy>>,
+    pub skirt: Option<Option<SkirtPolicy>>,
+}
+
+fn parse_cli_lan_host_port(
+    raw: &str,
+    default_http_port: u16,
+) -> Result<(String, u16, bool), Error> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (use_tls, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r, 443u16)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r, default_http_port)
+    } else {
+        (false, trimmed, default_http_port)
+    };
+    let authority = rest.split('/').next().unwrap_or(rest).trim();
+    if let Some(after_bracket) = authority.strip_prefix('[')
+        && let Some((ipv6, tail)) = after_bracket.split_once(']')
+    {
+        let port = if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>()?
+        } else if tail.is_empty() {
+            default_port
+        } else {
+            return Err(format!("invalid IPv6 endpoint {raw:?}").into());
+        };
+        return Ok((ipv6.to_owned(), port, use_tls));
+    }
+    if authority.matches(':').count() == 1
+        && let Some((h, p)) = authority.rsplit_once(':')
+    {
+        return Ok((h.to_owned(), p.parse::<u16>()?, use_tls));
+    }
+    Ok((authority.to_owned(), default_port, use_tls))
+}
+
+fn parse_on_off(value: &str, flag: &str) -> Result<bool, Error> {
+    match value {
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        other => Err(format!("{flag} expects on|off, not {other:?}").into()),
+    }
+}
+
 #[expect(
     clippy::large_enum_variant,
     reason = "Bounded ordered controls retain complete recipe operands inline without per-operation boxing"
@@ -160,8 +218,9 @@ enum Operation {
     CheckInteriorDefault,
     Intent(Arc<ManufacturingIntent>),
     Infill(Option<SparseInfillPolicy>, Option<f64>),
+    RecipePhysics(RecipePhysicsPatch),
     AddFaceRule(SemanticFaceRule),
-    ClearFaceRules,
+    ClearFaceRules(Option<OccurrenceId>),
     AmsOccurrenceSlot(OccurrenceId, u8),
     SupportTuning {
         build_plate_only: Option<bool>,
@@ -212,6 +271,7 @@ enum Operation {
     SendToPrinter {
         target: spiling_contracts::native::PrinterDeliveryTarget,
         filename: String,
+        timeout_seconds: u32,
     },
     VerifyAndExportManufacturing,
     ExportReplay,
@@ -388,6 +448,7 @@ pub fn parse(
     let mut load_axis_local: Option<[f64; 3]> = None;
     let mut send_start_print = false;
     let mut send_filename: Option<String> = None;
+    let mut send_timeout_seconds: u32 = 60;
     let mut bambu_access_code: Option<String> = None;
     let mut moonraker_api_key: Option<String> = None;
     let mut prusalink_storage = String::from("usb");
@@ -406,6 +467,7 @@ pub fn parse(
     let mut priority = None;
     let mut supports = None;
     let mut support_interface = None;
+    let mut args = args.peekable();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--printer") => {
@@ -1075,6 +1137,13 @@ pub fn parse(
             Some("--send-filename") => {
                 send_filename = Some(text(&mut args, "--send-filename")?);
             }
+            Some("--send-timeout") => {
+                let s: u32 = text(&mut args, "--send-timeout <5..=600>")?.parse()?;
+                if !(5..=600).contains(&s) {
+                    return Err("--send-timeout must be in 5..=600 seconds".into());
+                }
+                send_timeout_seconds = s;
+            }
             Some("--access-code") => {
                 let raw = text(&mut args, "--access-code")?;
                 let resolved = if let Some(var) = raw.strip_prefix("env:") {
@@ -1101,18 +1170,7 @@ pub fn parse(
             }
             Some("--send-moonraker") => {
                 let raw = text(&mut args, "--send-moonraker <[http(s)://]host[:port]>")?;
-                let (use_tls, rest, default_port) = if let Some(r) = raw.strip_prefix("https://") {
-                    (true, r.trim_end_matches('/'), 443u16)
-                } else if let Some(r) = raw.strip_prefix("http://") {
-                    (false, r.trim_end_matches('/'), 7125u16)
-                } else {
-                    (false, raw.trim_end_matches('/'), 7125u16)
-                };
-                let (host, port) = if let Some((h, p)) = rest.rsplit_once(':') {
-                    (h.to_owned(), p.parse::<u16>()?)
-                } else {
-                    (rest.to_owned(), default_port)
-                };
+                let (host, port, use_tls) = parse_cli_lan_host_port(&raw, 7125)?;
                 let target = MoonrakerTarget {
                     host,
                     port,
@@ -1129,6 +1187,7 @@ pub fn parse(
                         api_key: None,
                     },
                     filename,
+                    timeout_seconds: send_timeout_seconds,
                 });
             }
             Some("--prusalink-storage") => {
@@ -1140,18 +1199,7 @@ pub fn parse(
             }
             Some("--send-prusalink") => {
                 let raw = text(&mut args, "--send-prusalink <[http(s)://]host[:port]>")?;
-                let (use_tls, rest, default_port) = if let Some(r) = raw.strip_prefix("https://") {
-                    (true, r.trim_end_matches('/'), 443u16)
-                } else if let Some(r) = raw.strip_prefix("http://") {
-                    (false, r.trim_end_matches('/'), 80u16)
-                } else {
-                    (false, raw.trim_end_matches('/'), 80u16)
-                };
-                let (host, port) = if let Some((h, p)) = rest.rsplit_once(':') {
-                    (h.to_owned(), p.parse::<u16>()?)
-                } else {
-                    (rest.to_owned(), default_port)
-                };
+                let (host, port, use_tls) = parse_cli_lan_host_port(&raw, 80)?;
                 let target = PrusaLinkTarget {
                     host,
                     port,
@@ -1169,22 +1217,12 @@ pub fn parse(
                         api_key: String::new(),
                     },
                     filename,
+                    timeout_seconds: send_timeout_seconds,
                 });
             }
             Some("--send-octoprint") => {
                 let raw = text(&mut args, "--send-octoprint <[http(s)://]host[:port]>")?;
-                let (use_tls, rest, default_port) = if let Some(r) = raw.strip_prefix("https://") {
-                    (true, r.trim_end_matches('/'), 443u16)
-                } else if let Some(r) = raw.strip_prefix("http://") {
-                    (false, r.trim_end_matches('/'), 80u16)
-                } else {
-                    (false, raw.trim_end_matches('/'), 80u16)
-                };
-                let (host, port) = if let Some((h, p)) = rest.rsplit_once(':') {
-                    (h.to_owned(), p.parse::<u16>()?)
-                } else {
-                    (rest.to_owned(), default_port)
-                };
+                let (host, port, use_tls) = parse_cli_lan_host_port(&raw, 80)?;
                 let target = OctoPrintTarget {
                     host,
                     port,
@@ -1201,6 +1239,7 @@ pub fn parse(
                         api_key: String::new(),
                     },
                     filename,
+                    timeout_seconds: send_timeout_seconds,
                 });
             }
             Some("--ams-slot") => {
@@ -1233,11 +1272,178 @@ pub fn parse(
                     overhang_threshold_deg: Some(deg),
                 });
             }
+            Some("--wall-order") => {
+                let order = match text(
+                    &mut args,
+                    "--wall-order inner-first|outer-first|inner-outer-inner",
+                )?
+                .as_str()
+                {
+                    "inner-first" => WallOrderPolicy::InnerFirst,
+                    "outer-first" => WallOrderPolicy::OuterFirst,
+                    "inner-outer-inner" => WallOrderPolicy::InnerOuterInner,
+                    other => {
+                        return Err(format!(
+                            "--wall-order must be inner-first, outer-first, or inner-outer-inner, not {other:?}"
+                        )
+                        .into());
+                    }
+                };
+                operations.push(Operation::RecipePhysics(RecipePhysicsPatch {
+                    wall_order: Some(order),
+                    ..Default::default()
+                }));
+            }
+            Some("--scarf-seam") => {
+                let scarf = match text(&mut args, "--scarf-seam off|smooth")?.as_str() {
+                    "off" => ScarfSeamPolicy::Disabled,
+                    "smooth" => ScarfSeamPolicy::default(),
+                    other => {
+                        return Err(
+                            format!("--scarf-seam must be off or smooth, not {other:?}").into()
+                        );
+                    }
+                };
+                operations.push(Operation::RecipePhysics(RecipePhysicsPatch {
+                    scarf_seam: Some(scarf),
+                    ..Default::default()
+                }));
+            }
+            Some("--ironing") => {
+                let on = parse_on_off(&text(&mut args, "--ironing on|off")?, "--ironing")?;
+                operations.push(Operation::RecipePhysics(RecipePhysicsPatch {
+                    ironing: Some(on.then(IroningPolicy::default)),
+                    ..Default::default()
+                }));
+            }
+            Some("--monotonic-top") => {
+                let on = parse_on_off(
+                    &text(&mut args, "--monotonic-top on|off")?,
+                    "--monotonic-top",
+                )?;
+                operations.push(Operation::RecipePhysics(RecipePhysicsPatch {
+                    monotonic_top: Some(on),
+                    ..Default::default()
+                }));
+            }
+            Some("--one-wall-top") => {
+                let on =
+                    parse_on_off(&text(&mut args, "--one-wall-top on|off")?, "--one-wall-top")?;
+                operations.push(Operation::RecipePhysics(RecipePhysicsPatch {
+                    one_wall_top: Some(on),
+                    ..Default::default()
+                }));
+            }
+            Some("--uniform-sheen") => {
+                let on = parse_on_off(
+                    &text(&mut args, "--uniform-sheen on|off")?,
+                    "--uniform-sheen",
+                )?;
+                operations.push(Operation::RecipePhysics(RecipePhysicsPatch {
+                    uniform_outer_sheen: Some(on),
+                    ..Default::default()
+                }));
+            }
+            Some("--elephant-foot") => {
+                let mm: f64 = text(&mut args, "--elephant-foot <mm>")?.parse()?;
+                if !mm.is_finite() || !(0.0..=1.0).contains(&mm) {
+                    return Err("--elephant-foot must be finite in 0.0..=1.0 mm".into());
+                }
+                operations.push(Operation::RecipePhysics(RecipePhysicsPatch {
+                    elephant_foot_mm: Some(mm),
+                    ..Default::default()
+                }));
+            }
+            Some("--hole-comp") => {
+                let mm: f64 = text(&mut args, "--hole-comp <mm>")?.parse()?;
+                if !mm.is_finite() || !(-0.5..=0.5).contains(&mm) {
+                    return Err("--hole-comp must be finite in -0.5..=0.5 mm".into());
+                }
+                operations.push(Operation::RecipePhysics(RecipePhysicsPatch {
+                    hole_compensation_mm: Some(mm),
+                    ..Default::default()
+                }));
+            }
+            Some("--xy-scale") => {
+                let f: f64 = text(&mut args, "--xy-scale <0.95..=1.05>")?.parse()?;
+                if !f.is_finite() || !(0.95..=1.05).contains(&f) {
+                    return Err("--xy-scale must be finite in 0.95..=1.05".into());
+                }
+                operations.push(Operation::RecipePhysics(RecipePhysicsPatch {
+                    xy_scale_factor: Some(f),
+                    ..Default::default()
+                }));
+            }
+            Some("--z-scale") => {
+                let f: f64 = text(&mut args, "--z-scale <0.95..=1.05>")?.parse()?;
+                if !f.is_finite() || !(0.95..=1.05).contains(&f) {
+                    return Err("--z-scale must be finite in 0.95..=1.05".into());
+                }
+                operations.push(Operation::RecipePhysics(RecipePhysicsPatch {
+                    z_scale_factor: Some(f),
+                    ..Default::default()
+                }));
+            }
+            Some("--avoid-crossing-walls") => {
+                let on = parse_on_off(
+                    &text(&mut args, "--avoid-crossing-walls on|off")?,
+                    "--avoid-crossing-walls",
+                )?;
+                operations.push(Operation::RecipePhysics(RecipePhysicsPatch {
+                    avoid_crossing_walls: Some(on),
+                    ..Default::default()
+                }));
+            }
+            Some("--brim") => {
+                let brim = match text(&mut args, "--brim off|auto|narrow|always")?.as_str() {
+                    "off" => None,
+                    "auto" | "corners" => Some(BrimPolicy {
+                        width_mm: 5.0,
+                        separation_mm: 0.1,
+                        placement: BrimPlacement::AutoCorners,
+                    }),
+                    "narrow" => Some(BrimPolicy {
+                        width_mm: 5.0,
+                        separation_mm: 0.1,
+                        placement: BrimPlacement::NarrowTall,
+                    }),
+                    "always" | "all" => Some(BrimPolicy {
+                        width_mm: 5.0,
+                        separation_mm: 0.1,
+                        placement: BrimPlacement::Always,
+                    }),
+                    other => {
+                        return Err(format!(
+                            "--brim must be off, auto, narrow, or always, not {other:?}"
+                        )
+                        .into());
+                    }
+                };
+                operations.push(Operation::RecipePhysics(RecipePhysicsPatch {
+                    brim: Some(brim),
+                    ..Default::default()
+                }));
+            }
+            Some("--skirt") => {
+                let on = parse_on_off(&text(&mut args, "--skirt on|off")?, "--skirt")?;
+                operations.push(Operation::RecipePhysics(RecipePhysicsPatch {
+                    skirt: Some(on.then_some(SkirtPolicy {
+                        loops: 2,
+                        distance_mm: 3.0,
+                        minimum_length_mm: 20.0,
+                    })),
+                    ..Default::default()
+                }));
+            }
             Some("--send-bambu-lan") => {
                 let spec = text(&mut args, "--send-bambu-lan <host:serial>")?;
-                let (host, serial) = spec
-                    .split_once(':')
+                let (raw_host, serial) = spec
+                    .rsplit_once(':')
                     .ok_or("--send-bambu-lan expects <host:serial>")?;
+                let host = raw_host
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(raw_host);
                 let target = BambuLanTarget {
                     host: host.to_owned(),
                     serial: serial.to_owned(),
@@ -1260,6 +1466,7 @@ pub fn parse(
                         access_code: String::new(),
                     },
                     filename,
+                    timeout_seconds: send_timeout_seconds,
                 });
             }
             Some("--manufacturing-out") => {
@@ -1337,7 +1544,18 @@ pub fn parse(
                 let spec = text(&mut args, "--face-rule")?;
                 operations.push(Operation::AddFaceRule(parse_face_rule(&spec)?));
             }
-            Some("--clear-face-rules") => operations.push(Operation::ClearFaceRules),
+            Some("--clear-face-rules") => {
+                let occ =
+                    if args.peek().and_then(|next| next.to_str()).is_some_and(|s| {
+                        !s.starts_with('-') && s.chars().all(|c| c.is_ascii_digit())
+                    }) {
+                        let raw = text(&mut args, "--clear-face-rules [OCC]")?;
+                        Some(OccurrenceId::new(raw.parse()?)?)
+                    } else {
+                        None
+                    };
+                operations.push(Operation::ClearFaceRules(occ));
+            }
             Some("--add") => {
                 let id = DefinitionId::parse(text(&mut args, "--add")?)?;
                 let pose: RigidPoseMm = serde_json::from_str(&text(&mut args, "--add pose")?)?;
@@ -1389,7 +1607,13 @@ pub fn parse(
         {
             *axis = load_axis_local;
         }
-        if let Operation::SendToPrinter { target, filename } = operation {
+        if let Operation::SendToPrinter {
+            target,
+            filename,
+            timeout_seconds,
+        } = operation
+        {
+            *timeout_seconds = send_timeout_seconds;
             if let Some(name) = &send_filename {
                 *filename = name.clone();
             }
@@ -3335,7 +3559,90 @@ async fn execute(
                     _ => return Err("unexpected face-rule update response".into()),
                 }
             }
-            Operation::ClearFaceRules => {
+            Operation::RecipePhysics(patch) => {
+                label = "recipe_physics";
+                let (intent, base_revision) = match client
+                    .manufacturing(ManufacturingCommand::Get {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status {
+                        intent: Some(intent),
+                        info,
+                        ..
+                    } => (intent, info.revision),
+                    ManufacturingResponse::Status { intent: None, .. } => {
+                        return Err(
+                            "print physics flags require --material or --intent first".into()
+                        );
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected manufacturing status response".into()),
+                };
+                let mut intent = Arc::unwrap_or_clone(intent);
+                if let Some(order) = patch.wall_order {
+                    intent.recipe.wall_order = order;
+                }
+                if let Some(scarf) = patch.scarf_seam {
+                    intent.recipe.scarf_seam = scarf;
+                }
+                if let Some(ironing) = patch.ironing {
+                    intent.recipe.top_surface.ironing = ironing;
+                }
+                if let Some(monotonic) = patch.monotonic_top {
+                    intent.recipe.top_surface.monotonic = monotonic;
+                }
+                if let Some(one_wall) = patch.one_wall_top {
+                    intent.recipe.top_surface.one_wall_top = one_wall;
+                }
+                if let Some(sheen) = patch.uniform_outer_sheen {
+                    intent.recipe.top_surface.uniform_outer_sheen = sheen;
+                }
+                if let Some(ef) = patch.elephant_foot_mm {
+                    intent.recipe.compensation.elephant_foot_mm = ef;
+                }
+                if let Some(hc) = patch.hole_compensation_mm {
+                    intent.recipe.compensation.hole_compensation_mm = hc;
+                }
+                if let Some(xy) = patch.xy_scale_factor {
+                    intent.recipe.compensation.xy_scale_factor = xy;
+                }
+                if let Some(z) = patch.z_scale_factor {
+                    intent.recipe.compensation.z_scale_factor = z;
+                }
+                if let Some(avoid) = patch.avoid_crossing_walls {
+                    intent.recipe.process.avoid_crossing_walls = avoid;
+                }
+                if let Some(brim) = patch.brim {
+                    intent.recipe.brim = brim;
+                }
+                if let Some(skirt) = patch.skirt {
+                    intent.recipe.skirt = skirt;
+                }
+                intent.validate()?;
+                match client
+                    .manufacturing(ManufacturingCommand::SetIntent {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                        base_revision,
+                        intent: Arc::new(intent),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status { .. } => {
+                        history.push(serde_json::json!({ "step": "recipe_physics" }));
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected recipe-physics update response".into()),
+                }
+            }
+            Operation::ClearFaceRules(occ_filter) => {
                 label = "clear_face_rules";
                 let (intent, base_revision) = match client
                     .manufacturing(ManufacturingCommand::Get {
@@ -3360,7 +3667,11 @@ async fn execute(
                     _ => return Err("unexpected manufacturing status response".into()),
                 };
                 let mut intent = Arc::unwrap_or_clone(intent);
-                intent.recipe.face_rules.clear();
+                if let Some(occ) = occ_filter {
+                    intent.recipe.face_rules.retain(|r| r.occurrence_id != occ);
+                } else {
+                    intent.recipe.face_rules.clear();
+                }
                 intent.validate()?;
                 match client
                     .manufacturing(ManufacturingCommand::SetIntent {
@@ -3372,7 +3683,10 @@ async fn execute(
                     .await?
                 {
                     ManufacturingResponse::Status { .. } => {
-                        history.push(serde_json::json!({ "step": "clear_face_rules" }));
+                        history.push(serde_json::json!({
+                            "step": "clear_face_rules",
+                            "occurrence_id": occ_filter.map(|o| o.get()),
+                        }));
                     }
                     ManufacturingResponse::Error { error } => {
                         return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
@@ -3636,7 +3950,11 @@ async fn execute(
                     _ => return Err("unexpected manufacturing compile response".into()),
                 }
             }
-            Operation::SendToPrinter { target, filename } => {
+            Operation::SendToPrinter {
+                target,
+                filename,
+                timeout_seconds,
+            } => {
                 label = "send_to_printer";
                 let project_revision = info(client).await?.revision;
                 let receipt = client
@@ -3645,7 +3963,7 @@ async fn execute(
                         layout_id: current_layout.clone(),
                         base_revision: project_revision,
                         filename,
-                        timeout_seconds: 30,
+                        timeout_seconds,
                         target,
                     })
                     .await?;
@@ -5311,7 +5629,7 @@ mod tests {
             workflow
                 .operations
                 .iter()
-                .any(|op| matches!(op, Operation::ClearFaceRules))
+                .any(|op| matches!(op, Operation::ClearFaceRules(None)))
         );
         assert!(workflow.operations.iter().any(|op| matches!(
             op,
@@ -5359,6 +5677,7 @@ mod tests {
                     ..
                 },
                 filename,
+                ..
             } if t.host == "192.168.1.50" && t.port == 7125 && t.start_print && !t.use_tls && filename == "bracket.gcode"
         )));
 
@@ -5479,6 +5798,53 @@ mod tests {
                 && !target.use_tls
                 && target.start_print
                 && api_key == "octo-key-42"
+        )));
+
+        // Wave 5 CLI parity: scoped --clear-face-rules OCC, RFC 16 physics flags, IPv6 LAN & --send-timeout.
+        let wave5 = parse_args(&[
+            "open",
+            "part.spil",
+            "--clear-face-rules",
+            "2",
+            "--wall-order",
+            "outer-first",
+            "--scarf-seam",
+            "smooth",
+            "--ironing",
+            "on",
+            "--xy-scale",
+            "1.003",
+            "--z-scale",
+            "1.002",
+            "--send-moonraker",
+            "http://[::1]:7125",
+            "--send-timeout",
+            "120",
+        ])
+        .unwrap()
+        .unwrap();
+        let Command::Project { workflow, .. } = wave5.command else {
+            panic!("project expected");
+        };
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::ClearFaceRules(Some(occ)) if occ.get() == 2
+        )));
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::RecipePhysics(p) if p.wall_order == Some(WallOrderPolicy::OuterFirst)
+        )));
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::RecipePhysics(p) if p.z_scale_factor.is_some_and(|v| (v - 1.002).abs() < 1e-9)
+        )));
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::SendToPrinter {
+                target: spiling_contracts::native::PrinterDeliveryTarget::Moonraker { target, .. },
+                timeout_seconds: 120,
+                ..
+            } if target.host == "::1" && target.port == 7125
         )));
 
         // Reject malformed goals, load axes, face rules, missing Bambu serial, and non-LAN public IPs.

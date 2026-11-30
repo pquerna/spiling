@@ -5,19 +5,56 @@ use super::*;
 use quick_xml::{Reader, events::Event};
 use std::io::{Cursor, Read};
 
+fn percent_decode(input: &str) -> Result<String> {
+    if !input.contains('%') {
+        return Ok(input.to_owned());
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(invalid("truncated percent-encoding in 3MF URI"));
+            }
+            let hi = (bytes[i + 1] as char)
+                .to_digit(16)
+                .ok_or_else(|| invalid("invalid percent-encoding in 3MF URI"))?;
+            let lo = (bytes[i + 2] as char)
+                .to_digit(16)
+                .ok_or_else(|| invalid("invalid percent-encoding in 3MF URI"))?;
+            let decoded = ((hi << 4) | lo) as u8;
+            if decoded == 0 {
+                return Err(invalid("NUL byte in 3MF URI"));
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| invalid("non-UTF-8 percent-encoded 3MF URI"))
+}
+
 /// Canonical package URI, never a host filesystem path. Parent traversals may
 /// resolve relative package references, but cannot leave the package root.
 pub(super) fn resolve(base: &str, target: &str) -> Result<String> {
-    if target.contains(['\\', '?', '#', '\0']) || target.contains("://") || target.contains('%') {
+    if target.contains(['?', '#', '\0']) || target.contains("://") {
         return Err(invalid("unsupported 3MF package URI"));
     }
-    let joined = if target.starts_with('/') {
-        target.to_owned()
+    let decoded = percent_decode(target)?;
+    let normalized = decoded.replace('\\', "/");
+    if normalized.contains('\0') {
+        return Err(invalid("unsupported 3MF package URI"));
+    }
+    let joined = if normalized.starts_with('/') {
+        normalized
     } else {
         format!(
             "{}/{}",
             base.rsplit_once('/').map_or("", |(dir, _)| dir),
-            target
+            normalized
         )
     };
     let mut parts = Vec::new();
@@ -49,11 +86,14 @@ pub(super) fn decode(bytes: &[u8], live_bytes: usize, cancel: &AtomicBool) -> Re
         if file.is_dir() {
             continue;
         }
-        let canonical = resolve("/", file.name())?;
-        if canonical.trim_start_matches('/') != file.name()
-            || names
-                .insert(canonical.to_ascii_lowercase(), (canonical, index))
-                .is_some()
+        let raw_name = file.name();
+        if raw_name.split(['/', '\\']).any(|seg| seg == "..") {
+            return Err(invalid("3MF ZIP member contains parent traversal"));
+        }
+        let canonical = resolve("/", raw_name)?;
+        if names
+            .insert(canonical.to_ascii_lowercase(), (canonical, index))
+            .is_some()
         {
             return Err(invalid("ambiguous or duplicate 3MF ZIP member"));
         }

@@ -405,7 +405,10 @@ fn mechanics_transfer_blocks_mutation_and_failed_attempt_does_not_become_restore
 fn select_available_store_falls_back_to_window_slot_when_primary_locked() {
     let root = tempfile::tempdir().unwrap();
     let base = root.path().join("engine-operations");
-    assert_eq!(select_available_store(&base), base);
+    let (first, first_lock) = select_available_store(&base);
+    assert_eq!(first, base);
+    assert!(first_lock.is_some());
+    drop(first_lock);
 
     let lock = std::fs::OpenOptions::new()
         .read(true)
@@ -416,24 +419,21 @@ fn select_available_store_falls_back_to_window_slot_when_primary_locked() {
         .unwrap();
     lock.try_lock().unwrap();
 
-    let second = select_available_store(&base);
-    assert_eq!(second, base.join("window-2"));
+    let (second, second_slot_lock) = select_available_store(&base);
+    assert_eq!(second, root.path().join("engine-operations-window-2"));
+    assert!(second_slot_lock.is_some());
 
-    let lock2 = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(second.join("owner.lock"))
-        .unwrap();
-    lock2.try_lock().unwrap();
-
-    let third = select_available_store(&base);
-    assert_eq!(third, base.join("window-3"));
+    let (third, third_slot_lock) = select_available_store(&base);
+    assert_eq!(third, root.path().join("engine-operations-window-3"));
+    assert!(third_slot_lock.is_some());
 
     drop(lock);
-    assert_eq!(select_available_store(&base), base);
-    drop(lock2);
+    let (reclaimed, reclaimed_lock) = select_available_store(&base);
+    assert_eq!(reclaimed, base);
+    assert!(reclaimed_lock.is_some());
+    drop(second_slot_lock);
+    drop(third_slot_lock);
+    drop(reclaimed_lock);
 }
 
 #[test]

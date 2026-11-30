@@ -372,14 +372,17 @@ pub fn execute_moonraker_submission(
         Err(err) => return make_receipt(SubmissionOutcome::Refused, false, err.message),
     };
 
+    let host_header = if target.host.contains(':') {
+        format!("[{}]:{}", target.host, target.port)
+    } else {
+        format!("{}:{}", target.host, target.port)
+    };
     let mut headers = format!(
         "POST /server/files/upload HTTP/1.1\r\n\
-         Host: {}:{}\r\n\
+         Host: {host_header}\r\n\
          User-Agent: Spiling/0.1\r\n\
          Content-Type: {}\r\n\
          Content-Length: {}\r\n",
-        target.host,
-        target.port,
         sub.content_type,
         sub.body.len()
     );
@@ -513,9 +516,14 @@ pub fn execute_prusalink_submission(
         Err(err) => return make_receipt(SubmissionOutcome::Refused, false, err.message),
     };
 
+    let host_header = if target.host.contains(':') {
+        format!("[{}]:{}", target.host, target.port)
+    } else {
+        format!("{}:{}", target.host, target.port)
+    };
     let headers = format!(
         "PUT {} HTTP/1.1\r\n\
-         Host: {}:{}\r\n\
+         Host: {host_header}\r\n\
          User-Agent: Spiling/0.1\r\n\
          X-Api-Key: {}\r\n\
          Content-Type: text/plain\r\n\
@@ -524,8 +532,6 @@ pub fn execute_prusalink_submission(
          Overwrite: ?1\r\n\
          Connection: close\r\n\r\n",
         sub.request_path,
-        target.host,
-        target.port,
         api_key,
         gcode_bytes.len(),
         if target.start_print { "?1" } else { "?0" },

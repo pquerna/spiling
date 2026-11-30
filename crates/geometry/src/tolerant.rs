@@ -874,8 +874,25 @@ impl TolerantModel {
         additional_bytes: usize,
         cancel: &AtomicBool,
     ) -> Result<Self, GeometryError> {
+        self.placed_with_z_scale_and_budget(pose, 0.0, 1.0, additional_bytes, cancel)
+    }
+
+    /// Place the model at `pose` and optionally apply a uniform Z scale around
+    /// `z_origin_mm` (used for Z polymer shrinkage compensation).
+    pub fn placed_with_z_scale_and_budget(
+        &self,
+        pose: &spiling_contracts::geometry::RigidPoseMm,
+        z_origin_mm: f64,
+        z_scale: f64,
+        additional_bytes: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Self, GeometryError> {
         crate::check_cancel(cancel)?;
         pose.validate()?;
+        if !z_origin_mm.is_finite() || !z_scale.is_finite() || z_scale <= 0.0 {
+            return Err(unavailable("invalid Z scale parameters"));
+        }
+        let apply_z_scale = (z_scale - 1.0).abs() > 1e-12;
         let positions_bytes = self
             .positions
             .len()
@@ -893,9 +910,11 @@ impl TolerantModel {
         for point in &self.positions {
             crate::check_cancel(cancel)?;
             let rotated = rotate(pose, *point);
-            positions.push(std::array::from_fn(|axis| {
-                rotated[axis] + pose.translation_mm[axis]
-            }));
+            let mut placed = std::array::from_fn(|axis| rotated[axis] + pose.translation_mm[axis]);
+            if apply_z_scale {
+                placed[2] = z_origin_mm + (placed[2] - z_origin_mm) * z_scale;
+            }
+            positions.push(placed);
             if positions
                 .last()
                 .is_some_and(|point| point.iter().any(|value| !value.is_finite()))
@@ -916,7 +935,16 @@ impl TolerantModel {
             Arc::clone(&self.faces),
             self.surfaces
                 .iter()
-                .map(|surface| surface.map(|surface| surface.placed(pose)))
+                .map(|surface| {
+                    surface.and_then(|surface| {
+                        let placed = surface.placed(pose);
+                        if apply_z_scale {
+                            placed.scaled_z(z_origin_mm, z_scale)
+                        } else {
+                            Some(placed)
+                        }
+                    })
+                })
                 .collect(),
             self.policy,
             self.reach,

@@ -96,10 +96,19 @@ pub(super) fn resolve(
     occurrences: &[OccurrenceRecord],
     definitions: &BTreeMap<DefinitionId, Arc<SourceDefinition>>,
     rules: &[SemanticFaceRule],
+    bed_z_mm: f64,
+    z_scale_factor: f64,
 ) -> Result<ResolvedFaceRules, ManufacturingError> {
     if rules.is_empty() {
         return Ok(ResolvedFaceRules::default());
     }
+    let scale_z = |z: f64| {
+        if (z_scale_factor - 1.0).abs() > 1e-12 {
+            bed_z_mm + (z - bed_z_mm) * z_scale_factor
+        } else {
+            z
+        }
+    };
     let mut out = ResolvedFaceRules::default();
 
     for rule in rules {
@@ -145,7 +154,9 @@ pub(super) fn resolve(
                 ),
             )
         })?;
-        let world = world_aabb(occ.pose, local_bounds);
+        let mut world = world_aabb(occ.pose, local_bounds);
+        world.min[2] = scale_z(world.min[2]);
+        world.max[2] = scale_z(world.max[2]);
 
         match rule.kind {
             FaceRuleKind::BoreFit { class } => {
@@ -163,6 +174,15 @@ pub(super) fn resolve(
                         ),
                     ));
                 };
+                if face.orientation {
+                    return Err(error(
+                        ManufacturingErrorCode::UnsupportedGeometry,
+                        format!(
+                            "bore fit rule on '{}' requires an interior cylindrical bore, not an exterior boss",
+                            rule.face_id.as_str()
+                        ),
+                    ));
+                }
                 let world_axis = rotate(occ.pose.rotation_xyzw, *axis_direction);
                 if world_axis[2].abs() < 0.995 {
                     return Err(error(
@@ -197,7 +217,37 @@ pub(super) fn resolve(
                         }
                         [wn[0] / xy_len, wn[1] / xy_len]
                     }
-                    _ => [0.0, -1.0],
+                    other => {
+                        let face_cx = 0.5 * (world.min[0] + world.max[0]);
+                        let face_cy = 0.5 * (world.min[1] + world.max[1]);
+                        let from_cylinder_axis = match other {
+                            Some(AnalyticSurfaceDescription::Cylinder {
+                                axis_origin_mm, ..
+                            }) => {
+                                let wo = transform_point(occ.pose, *axis_origin_mm);
+                                let sign = if face.orientation { 1.0 } else { -1.0 };
+                                let dx = (face_cx - wo[0]) * sign;
+                                let dy = (face_cy - wo[1]) * sign;
+                                let len = dx.hypot(dy);
+                                (len >= 0.05).then_some([dx / len, dy / len])
+                            }
+                            _ => None,
+                        };
+                        from_cylinder_axis.unwrap_or_else(|| {
+                            let occ_world = world_aabb(occ.pose, def.bounds_mm());
+                            let occ_cx = 0.5 * (occ_world.min[0] + occ_world.max[0]);
+                            let occ_cy = 0.5 * (occ_world.min[1] + occ_world.max[1]);
+                            let dx = face_cx - occ_cx;
+                            let dy = face_cy - occ_cy;
+                            let len = dx.hypot(dy);
+                            if len >= 0.05 {
+                                [dx / len, dy / len]
+                            } else {
+                                // Symmetric curved face centered on the occurrence: avoid the front (-Y).
+                                [0.0, -1.0]
+                            }
+                        })
+                    }
                 };
                 out.seam_avoid_zones.push(SeamAvoidZone {
                     bounds_xy_mm: [[world.min[0], world.min[1]], [world.max[0], world.max[1]]],

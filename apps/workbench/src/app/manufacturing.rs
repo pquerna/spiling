@@ -48,9 +48,11 @@ struct BeadStatistics {
 struct LanDeliveryForm {
     initialized: bool,
     selected_route_id: Option<String>,
-    protocol: u8, // 0 = Moonraker HTTP(S), 1 = Bambu LAN FTPS + MQTT, 2 = PrusaLink HTTP(S)
+    protocol: u8, // 0 = Moonraker HTTP(S), 1 = Bambu LAN FTPS + MQTT, 2 = PrusaLink HTTP(S), 3 = OctoPrint HTTP(S)
     host: String,
     port: String,
+    mqtt_port: String,
+    timeout_s: String,
     use_tls: bool,
     api_key: String,
     storage: String,
@@ -72,7 +74,17 @@ fn parse_lan_endpoint(endpoint: &str, default_port: u16) -> (String, u16, bool) 
         (false, trimmed, default_port)
     };
     let authority = rest.split('/').next().unwrap_or(rest).trim();
-    if let Some((h, p)) = authority.rsplit_once(':')
+    if let Some(after_bracket) = authority.strip_prefix('[')
+        && let Some((ipv6, tail)) = after_bracket.split_once(']')
+    {
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(fallback_port);
+        return (ipv6.to_owned(), port, use_tls);
+    }
+    if authority.matches(':').count() == 1
+        && let Some((h, p)) = authority.rsplit_once(':')
         && let Ok(port) = p.parse::<u16>()
         && !h.is_empty()
     {
@@ -858,94 +870,125 @@ impl Workbench {
                                 }),
                         );
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("MQTT port");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut f.mqtt_port)
+                                .desired_width(64.0)
+                                .hint_text("8883"),
+                        );
+                    });
                 }
                 ui.horizontal(|ui| {
                     ui.label("Filename");
                     ui.text_edit_singleline(&mut f.filename);
                 });
+                ui.horizontal(|ui| {
+                    ui.label("Timeout (s)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut f.timeout_s)
+                            .desired_width(56.0)
+                            .hint_text("60"),
+                    );
+                });
                 ui.checkbox(&mut f.start_print, "Start print immediately after upload");
                 let sending = self.state.submission_in_flight;
-                if ui
-                    .add_enabled(!sending, egui::Button::new("Send verified program"))
-                    .clicked()
-                {
-                    let port: Result<u16, _> = f.port.trim().parse();
-                    match port {
-                        Err(_) => {
-                            self.local_problem =
-                                Some("Port must be a valid integer (1..=65535)".into());
-                        }
-                        Ok(port) => {
-                            let target = match f.protocol {
-                                0 => {
-                                    let api_key = (!f.api_key.trim().is_empty())
-                                        .then(|| f.api_key.clone());
-                                    PrinterDeliveryTarget::Moonraker {
-                                        target: MoonrakerTarget {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!sending, egui::Button::new("Send verified program"))
+                        .clicked()
+                    {
+                        let port: Result<u16, _> = f.port.trim().parse();
+                        let mqtt_port: u16 = if f.mqtt_port.trim().is_empty() {
+                            8883
+                        } else {
+                            f.mqtt_port.trim().parse().unwrap_or(8883)
+                        };
+                        let timeout_seconds: u32 = if f.timeout_s.trim().is_empty() {
+                            60
+                        } else {
+                            f.timeout_s.trim().parse().unwrap_or(60).clamp(5, 600)
+                        };
+                        match port {
+                            Err(_) => {
+                                self.local_problem =
+                                    Some("Port must be a valid integer (1..=65535)".into());
+                            }
+                            Ok(port) => {
+                                let target = match f.protocol {
+                                    0 => {
+                                        let api_key = (!f.api_key.trim().is_empty())
+                                            .then(|| f.api_key.clone());
+                                        PrinterDeliveryTarget::Moonraker {
+                                            target: MoonrakerTarget {
+                                                host: f.host.trim().to_owned(),
+                                                port,
+                                                start_print: f.start_print,
+                                                use_tls: f.use_tls,
+                                            },
+                                            api_key,
+                                        }
+                                    }
+                                    2 => PrinterDeliveryTarget::PrusaLink {
+                                        target: PrusaLinkTarget {
+                                            host: f.host.trim().to_owned(),
+                                            port,
+                                            storage: if f.storage == "local" {
+                                                "local".into()
+                                            } else {
+                                                "usb".into()
+                                            },
+                                            start_print: f.start_print,
+                                            use_tls: f.use_tls,
+                                        },
+                                        api_key: f.api_key.clone(),
+                                    },
+                                    3 => PrinterDeliveryTarget::OctoPrint {
+                                        target: OctoPrintTarget {
                                             host: f.host.trim().to_owned(),
                                             port,
                                             start_print: f.start_print,
                                             use_tls: f.use_tls,
                                         },
-                                        api_key,
-                                    }
-                                }
-                                2 => PrinterDeliveryTarget::PrusaLink {
-                                    target: PrusaLinkTarget {
-                                        host: f.host.trim().to_owned(),
-                                        port,
-                                        storage: if f.storage == "local" {
-                                            "local".into()
-                                        } else {
-                                            "usb".into()
+                                        api_key: f.api_key.clone(),
+                                    },
+                                    _ => PrinterDeliveryTarget::BambuLan {
+                                        target: BambuLanTarget {
+                                            host: f.host.trim().to_owned(),
+                                            serial: f.serial.trim().to_owned(),
+                                            ftps_port: port,
+                                            mqtt_port,
+                                            start_print: f.start_print,
+                                            bed_leveling: true,
+                                            flow_cali: false,
+                                            vibration_cali: false,
+                                            timelapse: false,
+                                            tls_cert_sha256: None,
                                         },
-                                        start_print: f.start_print,
-                                        use_tls: f.use_tls,
+                                        access_code: f.access_code.clone(),
                                     },
-                                    api_key: f.api_key.clone(),
-                                },
-                                3 => PrinterDeliveryTarget::OctoPrint {
-                                    target: OctoPrintTarget {
-                                        host: f.host.trim().to_owned(),
-                                        port,
-                                        start_print: f.start_print,
-                                        use_tls: f.use_tls,
+                                };
+                                let route_id = selected_has_credential
+                                    .then(|| f.selected_route_id.clone())
+                                    .flatten();
+                                self.queued_send = Some((
+                                    SendToPrinterCommand {
+                                        session_id: hello.session_id.clone(),
+                                        layout_id: project.layout_id.clone(),
+                                        base_revision: project.revision,
+                                        filename: f.filename.trim().to_owned(),
+                                        timeout_seconds,
+                                        target,
                                     },
-                                    api_key: f.api_key.clone(),
-                                },
-                                _ => PrinterDeliveryTarget::BambuLan {
-                                    target: BambuLanTarget {
-                                        host: f.host.trim().to_owned(),
-                                        serial: f.serial.trim().to_owned(),
-                                        ftps_port: port,
-                                        mqtt_port: 8883,
-                                        start_print: f.start_print,
-                                        bed_leveling: true,
-                                        flow_cali: false,
-                                        vibration_cali: false,
-                                        timelapse: false,
-                                        tls_cert_sha256: None,
-                                    },
-                                    access_code: f.access_code.clone(),
-                                },
-                            };
-                            let route_id = selected_has_credential
-                                .then(|| f.selected_route_id.clone())
-                                .flatten();
-                            self.queued_send = Some((
-                                SendToPrinterCommand {
-                                    session_id: hello.session_id.clone(),
-                                    layout_id: project.layout_id.clone(),
-                                    base_revision: project.revision,
-                                    filename: f.filename.trim().to_owned(),
-                                    timeout_seconds: 30,
-                                    target,
-                                },
-                                route_id,
-                            ));
+                                    route_id,
+                                ));
+                            }
                         }
                     }
-                }
+                    if sending && ui.button("Cancel send").clicked() {
+                        self.queued_host = Some(crate::host::Command::CancelSendToPrinter);
+                    }
+                });
                 if sending {
                     ui.spinner();
                 }
