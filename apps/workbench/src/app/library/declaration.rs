@@ -8,6 +8,7 @@ pub(super) struct DeclarationDraft {
     pub material: String,
     pub diameter: String,
     pub td: String,
+    pub cost_per_kg: String,
 }
 impl DeclarationDraft {
     pub fn from(d: &FilamentDeclaration) -> Self {
@@ -16,6 +17,7 @@ impl DeclarationDraft {
             material: d.material_label.clone().unwrap_or_default(),
             diameter: d.diameter_mm.map_or(String::new(), |v| v.to_string()),
             td: d.hueforge_td_mm.map_or(String::new(), |v| v.to_string()),
+            cost_per_kg: d.cost_per_kg_usd.map_or(String::new(), |v| v.to_string()),
         }
     }
     pub fn value(&self) -> Result<FilamentDeclaration, String> {
@@ -38,6 +40,7 @@ impl DeclarationDraft {
             material_label: text(&self.material),
             diameter_mm: number(&self.diameter, "diameter")?,
             hueforge_td_mm: number(&self.td, "HueForge TD")?,
+            cost_per_kg_usd: number(&self.cost_per_kg, "cost per kg (USD)")?,
         };
         v.validate()?;
         Ok(v)

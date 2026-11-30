@@ -148,7 +148,9 @@ impl<'a> AmsVerifier<'a> {
         cancel: &AtomicBool,
     ) -> Result<Self, ManufacturingError> {
         ams.validate(printer, job)?;
-        let series = job.bambu_series().unwrap_or(BambuSeries::A1);
+        let series = job.bambu_series().ok_or_else(|| {
+            failed("Bambu AMS verification requires a declared Bambu printer series")
+        })?;
         let mini = job.bambu_model_id() == Some("N1");
         // Independently verify prime tower clearance against exclusions, prime line and paths.
         if let Some(tower) = &ams.prime_tower

@@ -163,6 +163,7 @@ pub(super) fn recipe(fraction: f64) -> PlanarPrintRecipe {
         scarf_seam: ScarfSeamPolicy::Disabled,
         compensation: DimensionalCompensation::default(),
         face_rules: Vec::new(),
+        layer_pauses: Vec::new(),
         first_layer_height_mm: None,
         skirt: None,
         brim: None,

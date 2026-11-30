@@ -937,6 +937,28 @@ pub enum OutputDialect {
     /// `.gcode.3mf` delivery archive for SD card or LAN FTPS + MQTTS submission.
     BambuLabGcode3mfV1,
 }
+impl OutputDialect {
+    /// G-code command emitted for a declared layer pause or manual filament
+    /// swap in this dialect, or `None` when the dialect does not support
+    /// single-extruder pause semantics.
+    pub fn layer_pause_gcode(self, kind: LayerPauseKind) -> Option<&'static str> {
+        match (self, kind) {
+            (Self::Marlin2SingleExtruderGcodeV1, LayerPauseKind::Pause) => Some("M0"),
+            (Self::PrusaMarlinSingleExtruderGcodeV1, LayerPauseKind::Pause) => Some("M601"),
+            (Self::KlipperSingleExtruderGcodeV1, LayerPauseKind::Pause) => Some("PAUSE"),
+            (
+                Self::Marlin2SingleExtruderGcodeV1
+                | Self::PrusaMarlinSingleExtruderGcodeV1
+                | Self::KlipperSingleExtruderGcodeV1,
+                LayerPauseKind::FilamentChange,
+            ) => Some("M600"),
+            (Self::BambuLabGcode3mfV1, LayerPauseKind::Pause | LayerPauseKind::FilamentChange) => {
+                Some("M400 U1")
+            }
+            (Self::CartesianAbsoluteGcodeV1 | Self::Marlin2FixedDualGcodeV1, _) => None,
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PrinterCapabilities {
@@ -1493,6 +1515,84 @@ pub struct PlanarPrintRecipe {
     /// Typed semantic manufacturing rules bound directly to BREP faces.
     #[serde(deserialize_with = "face_rules::deserialize_face_rules")]
     pub face_rules: Vec<SemanticFaceRule>,
+    /// Scheduled mid-print pauses or manual filament swaps inserted at the start
+    /// of specific layers (`layer_index >= 1`), strictly ascending and unique.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layer_pauses: Vec<LayerPause>,
+}
+
+/// Maximum number of scheduled layer pauses or filament changes in one recipe.
+pub const MAX_LAYER_PAUSES: usize = 64;
+
+/// Maximum byte length of an optional ASCII display message attached to a layer pause.
+pub const MAX_LAYER_PAUSE_MESSAGE_BYTES: usize = 64;
+
+/// Kind of scheduled pause inserted before a layer's first motion.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerPauseKind {
+    /// Pause print for hardware insertion (magnets, nuts, bearings) or inspection.
+    Pause,
+    /// Pause print and invoke firmware filament-change routine (`M600` on
+    /// Marlin/Prusa/Klipper; `M400 U1` on Bambu Lab).
+    FilamentChange,
+}
+
+/// One scheduled pause or manual filament swap inserted right before `layer_index`'s
+/// first motion (after layer `layer_index - 1` completes).
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LayerPause {
+    /// 0-based layer index at which to pause (`>= 1`).
+    pub layer_index: u32,
+    pub kind: LayerPauseKind,
+    /// Optional short printable ASCII display message emitted via `M117`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub message: Option<String>,
+}
+
+impl LayerPause {
+    pub fn validate(&self) -> Result<(), ManufacturingError> {
+        if self.layer_index == 0 {
+            return Err(invalid(
+                "layer pause layer_index must be >= 1 (cannot pause before layer 0)",
+            ));
+        }
+        if let Some(msg) = &self.message
+            && (msg.is_empty()
+                || msg.len() > MAX_LAYER_PAUSE_MESSAGE_BYTES
+                || msg.trim() != msg
+                || !msg.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+                || msg.contains(';'))
+        {
+            return Err(invalid(
+                "layer pause message must be 1..=64 trimmed printable ASCII characters without ';'",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub fn validate_layer_pauses(pauses: &[LayerPause]) -> Result<(), ManufacturingError> {
+    if pauses.len() > MAX_LAYER_PAUSES {
+        return Err(invalid(
+            "at most 64 layer pauses may be declared per recipe",
+        ));
+    }
+    let mut prev: Option<u32> = None;
+    for pause in pauses {
+        pause.validate()?;
+        if let Some(p) = prev
+            && pause.layer_index <= p
+        {
+            return Err(invalid(
+                "layer pauses must have strictly ascending unique layer_index values",
+            ));
+        }
+        prev = Some(pause.layer_index);
+    }
+    Ok(())
 }
 
 /// Dimensional fit & thermal shrinkage compensation applied to sliced material
@@ -2157,6 +2257,7 @@ impl PlanarPrintRecipe {
         self.scarf_seam.validate()?;
         self.compensation.validate()?;
         validate_face_rules(&self.face_rules)?;
+        validate_layer_pauses(&self.layer_pauses)?;
         if matches!(self.sparse_infill, SparseInfillPolicy::WebRoof { .. })
             && (self.web_roof_spacing_mm() < self.bead_width_mm
                 || self.web_roof_spacing_mm() > self.automatic_web_roof_spacing_mm())
@@ -2318,6 +2419,19 @@ impl ManufacturingIntent {
             ));
         }
         let routed = matches!(p.workflow, JobWorkflow::FixedDualMarlin { .. });
+        if !r.layer_pauses.is_empty()
+            && (!matches!(p.workflow, JobWorkflow::CompleteMarlin { .. })
+                || r.layer_pauses.iter().any(|lp| {
+                    p.capabilities
+                        .output_dialect
+                        .layer_pause_gcode(lp.kind)
+                        .is_none()
+                }))
+        {
+            return Err(invalid(
+                "layer pauses and manual filament changes require a single-extruder complete workflow dialect",
+            ));
+        }
         if routed
             && (r.role_speeds.is_some()
                 || r.role_accelerations.is_some()
@@ -4478,6 +4592,15 @@ impl NormalizedPrintPlan {
         let intent = execution.as_ref();
         if self.schema_version != MANUFACTURING_SCHEMA_VERSION {
             return Err(invalid("unsupported plan schema"));
+        }
+        for pause in &intent.recipe.layer_pauses {
+            if pause.layer_index as usize >= self.layers.len() {
+                return Err(invalid(&format!(
+                    "layer pause at layer {} exceeds planned layer count ({})",
+                    pause.layer_index,
+                    self.layers.len()
+                )));
+            }
         }
         let mut web_domain_bytes = 0usize;
         for layer in &self.layers {

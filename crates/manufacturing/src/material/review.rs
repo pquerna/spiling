@@ -29,6 +29,7 @@ pub fn review_materials(
                     first_layer_bed_temperature_c: None,
                 },
                 display_srgb: None,
+                cost_per_kg_usd: None,
             })
             .collect::<Vec<_>>()
     } else {

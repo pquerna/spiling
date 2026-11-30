@@ -477,6 +477,7 @@ pub fn create_default_intent_with_priority(
             },
             compensation: default_compensation(priority, &material.polymer_family),
             face_rules: Vec::new(),
+            layer_pauses: Vec::new(),
         },
         printer,
     };
@@ -598,13 +599,19 @@ pub fn filament_selection(
             )));
         }
     };
-    tool_selection(setup, profile, filament.declared_display_srgb())
+    tool_selection(
+        setup,
+        profile,
+        filament.declared_display_srgb(),
+        filament.declaration.cost_per_kg_usd,
+    )
 }
 
 fn tool_selection(
     setup: &spiling_contracts::hardware::HardwareSetupDefinition,
     profile: MaterialProcessProfile,
     display_srgb: Option<[u8; 3]>,
+    cost_per_kg_usd: Option<f64>,
 ) -> Result<MaterialProfileSelection, ManufacturingError> {
     let selection = MaterialProfileSelection {
         setup: MaterialToolSetup {
@@ -629,6 +636,7 @@ fn tool_selection(
             first_layer_bed_temperature_c: None,
         },
         display_srgb,
+        cost_per_kg_usd,
     };
     selection.validate()?;
     Ok(selection)
@@ -713,7 +721,7 @@ pub fn generic_selection(
                 "no generic {family} profile for a {nozzle} mm nozzle"
             ))
         })?;
-    tool_selection(setup, profile, None)
+    tool_selection(setup, profile, None, None)
 }
 
 /// Derive a single-nozzle Bambu AMS filament slot from a material selection,
@@ -739,6 +747,7 @@ pub fn ams_slot_from_selection(
         first_layer_nozzle_temperature_c: first,
         flush_temperature_c: flush_temp,
         flush_volumetric_speed_mm3_s: flush_flow,
+        cost_per_kg_usd: selection.cost_per_kg_usd,
     };
     slot.validate_declaration()?;
     Ok(slot)
@@ -781,6 +790,10 @@ pub fn configure_bambu_ams_support_interface(
         .material_profile
         .as_ref()
         .and_then(|p| p.selection.display_srgb);
+    let primary_cost_per_kg = resolved
+        .material_profile
+        .as_ref()
+        .and_then(|p| p.selection.cost_per_kg_usd);
     let primary_flush_flow = resolved
         .effective_max_volumetric_flow_mm3_s()
         .clamp(0.5, 12.0);
@@ -794,6 +807,7 @@ pub fn configure_bambu_ams_support_interface(
             .nozzle_temperature_c
             .max(job.first_layer_nozzle_temperature_c),
         flush_volumetric_speed_mm3_s: primary_flush_flow,
+        cost_per_kg_usd: primary_cost_per_kg,
     };
     let slot1 = ams_slot_from_selection(interface_selection, &resolved.printer)?;
     let slots = vec![slot0, slot1];
@@ -871,6 +885,10 @@ fn primary_ams_slot(resolved: &ManufacturingIntent, job: &SingleExtruderJob) -> 
         .material_profile
         .as_ref()
         .and_then(|p| p.selection.display_srgb);
+    let primary_cost_per_kg = resolved
+        .material_profile
+        .as_ref()
+        .and_then(|p| p.selection.cost_per_kg_usd);
     let primary_flush_flow = resolved
         .effective_max_volumetric_flow_mm3_s()
         .clamp(0.5, 12.0);
@@ -884,6 +902,7 @@ fn primary_ams_slot(resolved: &ManufacturingIntent, job: &SingleExtruderJob) -> 
             .nozzle_temperature_c
             .max(job.first_layer_nozzle_temperature_c),
         flush_volumetric_speed_mm3_s: primary_flush_flow,
+        cost_per_kg_usd: primary_cost_per_kg,
     }
 }
 
@@ -1368,6 +1387,7 @@ mod creation_tests {
                 material_label: Some("PETG".into()),
                 diameter_mm: Some(1.75),
                 hueforge_td_mm: None,
+                cost_per_kg_usd: None,
             },
             catalog_origin: None,
             name: "Example PETG".into(),

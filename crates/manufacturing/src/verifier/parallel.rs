@@ -134,9 +134,10 @@ pub(super) fn eligible(
     has_bambu: bool,
     force_parallel: bool,
 ) -> bool {
-    if routed || has_ams || has_bambu {
+    if routed || has_ams {
         return false;
     }
+    let _ = has_bambu;
     if !force_parallel && plan.layers.len() < MIN_PARALLEL_LAYERS {
         return false;
     }
@@ -181,18 +182,23 @@ pub(super) fn read_bounded(
     }
 }
 
+type ScannedBodyLines = (Vec<LineSpan>, Vec<(usize, LineSpan)>);
+
 /// Scan `&raw[body_start..]` across newline-aligned chunks in parallel to build
-/// the exact sequence of non-blank, non-comment-only [`LineSpan`]s.
+/// the exact sequence of non-blank, non-comment-only [`LineSpan`]s, separating
+/// Bambu display markers (`M73`/`M991`) with their exact command-stream index
+/// when `has_bambu` is true.
 fn scan_body_lines(
     raw: &[u8],
     body_start: usize,
     body_line_start: usize,
     max_line: Option<usize>,
+    has_bambu: bool,
     cancel: &AtomicBool,
-) -> Result<Vec<LineSpan>, ManufacturingError> {
+) -> Result<ScannedBodyLines, ManufacturingError> {
     let tail = &raw[body_start..];
     if tail.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let chunks = rayon::current_num_threads().clamp(1, 16);
     let chunk_size = (tail.len() / chunks).max(64 * 1024);
@@ -211,11 +217,13 @@ fn scan_body_lines(
     }
 
     let working_set = crate::working_set::current();
-    let per_chunk: Vec<Result<(Vec<LineSpan>, usize), ManufacturingError>> = bounds
+    type ChunkScan = (Vec<LineSpan>, Vec<(usize, LineSpan)>, usize);
+    let per_chunk: Vec<Result<ChunkScan, ManufacturingError>> = bounds
         .into_par_iter()
         .map(|(chunk_start, chunk_end)| {
             crate::working_set::scope(working_set, || {
                 let mut spans = Vec::with_capacity((chunk_end - chunk_start) / 36 + 16);
+                let mut markers = Vec::new();
                 let mut cursor = ByteLines::new(&raw[..chunk_end], chunk_start, 0);
                 let mut lines_seen = 0usize;
                 while let Some((rel_idx, start, end, line)) = cursor.next_line(max_line)? {
@@ -225,38 +233,57 @@ fn scan_body_lines(
                     lines_seen = rel_idx + 1;
                     let code = line.split_once(';').map_or(line, |(c, _)| c).trim();
                     if !code.is_empty() {
-                        spans.push(LineSpan {
+                        let span = LineSpan {
                             start: start as u32,
                             end: end as u32,
                             next_byte: cursor.pos as u32,
                             line_index: rel_idx as u32,
-                        });
+                        };
+                        if has_bambu
+                            && code
+                                .split_ascii_whitespace()
+                                .next()
+                                .is_some_and(|w| w.starts_with("M73") || w.starts_with("M991"))
+                        {
+                            markers.push((spans.len(), span));
+                        } else {
+                            spans.push(span);
+                        }
                     }
                 }
-                Ok((spans, lines_seen))
+                Ok((spans, markers, lines_seen))
             })
         })
         .collect();
 
     let mut total_cmds = 0usize;
+    let mut total_markers = 0usize;
     let mut results = Vec::with_capacity(per_chunk.len());
     for item in per_chunk {
-        let (spans, count) = item?;
+        let (spans, markers, count) = item?;
         total_cmds += spans.len();
-        results.push((spans, count));
+        total_markers += markers.len();
+        results.push((spans, markers, count));
     }
 
     let mut all = Vec::with_capacity(total_cmds);
+    let mut all_markers = Vec::with_capacity(total_markers);
     let mut line_base = body_line_start;
-    for (mut spans, count) in results {
+    for (mut spans, mut markers, count) in results {
         let base = line_base as u32;
+        let cmd_base = all.len();
         for span in &mut spans {
             span.line_index += base;
         }
+        for (cmd_idx, span) in &mut markers {
+            *cmd_idx += cmd_base;
+            span.line_index += base;
+        }
         all.extend(spans);
+        all_markers.extend(markers);
         line_base += count;
     }
-    Ok(all)
+    Ok((all, all_markers))
 }
 
 /// Extract the `E` decimal value from a `G1`, `G2`, or `G3` line without full
@@ -582,6 +609,20 @@ fn verify_group(
                     if decoded.command != Command::BedOff || decoded.fields[5] != Some(target) {
                         return Err(failed("missing or mutated later-layer bed target"));
                     }
+                    continue 'lines;
+                }
+                expected::Action::DisplayMessage { pause_index } => {
+                    let pause = &recipe.layer_pauses[pause_index];
+                    verify_display_message_line(&decoded, line, pause)?;
+                    continue 'lines;
+                }
+                expected::Action::LayerPause { pause_index } => {
+                    let pause = &recipe.layer_pauses[pause_index];
+                    verify_layer_pause_command(
+                        &decoded,
+                        printer.capabilities.output_dialect,
+                        pause,
+                    )?;
                     continue 'lines;
                 }
                 expected::Action::Recovery {
@@ -1274,6 +1315,7 @@ pub(super) fn verify_raw_parallel(
     filament_area: f64,
     initial_position: Option<[f64; 3]>,
     lifecycle: &mut Option<lifecycle::Lifecycle>,
+    bambu: &mut Option<bambu::Markers>,
     support_grid: &mut Option<grid::Clearance>,
     replay: &mut Option<&mut ReplaySink>,
     cancel: &AtomicBool,
@@ -1321,6 +1363,11 @@ pub(super) fn verify_raw_parallel(
             return Err(failed("program is missing setup or normalized motions"));
         };
         cancelled(cancel)?;
+        if let Some(markers) = bambu.as_mut()
+            && markers.accept(line, line_index + 1)?
+        {
+            continue;
+        }
         if let Some(lc) = lifecycle.as_mut()
             && setup_index == setup.len()
             && lc.in_start()
@@ -1490,6 +1537,7 @@ pub(super) fn verify_raw_parallel(
                                         action,
                                         expected::Action::Recovery { .. }
                                             | expected::Action::Acceleration(_)
+                                            | expected::Action::LayerPause { .. }
                                     )
                                 {
                                     starts_with_stop = true;
@@ -1609,12 +1657,19 @@ pub(super) fn verify_raw_parallel(
         },
         || {
             crate::working_set::scope(working_set, || {
-                scan_body_lines(raw, body_byte_start, body_line_start, max_line, cancel)
+                scan_body_lines(
+                    raw,
+                    body_byte_start,
+                    body_line_start,
+                    max_line,
+                    bambu.is_some(),
+                    cancel,
+                )
             })
         },
     );
     let (coolings, entries, mut metas) = meta_res?;
-    let cmd_lines = lines_res?;
+    let (cmd_lines, bambu_markers) = lines_res?;
     pclock.mark("meta_and_scan");
 
     // Compute exact per-layer command slices.
@@ -1628,6 +1683,43 @@ pub(super) fn verify_raw_parallel(
     let total_body_cmds = cmd_pos;
     if cmd_lines.len() < total_body_cmds {
         return Err(failed("program is missing setup or normalized motions"));
+    }
+
+    if let Some(markers) = bambu.as_mut() {
+        let mut m_idx = 0usize;
+        for (l, &(l_start, l_end)) in layer_ranges.iter().enumerate() {
+            while m_idx < bambu_markers.len()
+                && bambu_markers[m_idx].0 == l_start
+                && bambu_markers[m_idx].0 < total_body_cmds
+            {
+                let span = bambu_markers[m_idx].1;
+                let line = std::str::from_utf8(&raw[span.start as usize..span.end as usize])
+                    .expect("validated UTF-8");
+                if !markers.accept(line, span.line_index as usize + 1)? {
+                    return Err(failed(format!(
+                        "program line {}: unsupported Bambu marker form",
+                        span.line_index + 1
+                    )));
+                }
+                m_idx += 1;
+            }
+            if l_start < l_end {
+                markers.before_layer_motion(l as u32)?;
+            }
+            while m_idx < bambu_markers.len() && bambu_markers[m_idx].0 < l_end {
+                let span = bambu_markers[m_idx].1;
+                let line = std::str::from_utf8(&raw[span.start as usize..span.end as usize])
+                    .expect("validated UTF-8");
+                if !markers.accept(line, span.line_index as usize + 1)? {
+                    return Err(failed(format!(
+                        "program line {}: unsupported Bambu marker form",
+                        span.line_index + 1
+                    )));
+                }
+                markers.before_layer_motion(l as u32)?;
+                m_idx += 1;
+            }
+        }
     }
 
     let start_extrusions = compute_layer_start_extrusion(
@@ -1899,6 +1991,11 @@ pub(super) fn verify_raw_parallel(
     let mut tail_cursor = ByteLines::new(raw, tail_byte_start, tail_line_start);
     while let Some((line_index, _s, _e, line)) = tail_cursor.next_line(max_line)? {
         cancelled(cancel)?;
+        if let Some(markers) = bambu.as_mut()
+            && markers.accept(line, line_index + 1)?
+        {
+            continue;
+        }
         if let Some(lc) = lifecycle.as_mut()
             && let Some(lifecycle::Item::Text(text)) = lc.next_end()
         {
@@ -2015,6 +2112,9 @@ pub(super) fn verify_raw_parallel(
     }
     if let Some(lc) = &lifecycle {
         lc.check_shutdown()?;
+    }
+    if let Some(markers) = &bambu {
+        markers.finish(plan.layers.len())?;
     }
 
     Ok(ParallelDecodeOutcome {

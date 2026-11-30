@@ -1279,6 +1279,7 @@ fn ams_slot_from_rpc(value: rpc::AmsSlot) -> Result<AmsSlot, String> {
         first_layer_nozzle_temperature_c: value.first_layer_nozzle_temperature_c,
         flush_temperature_c: value.flush_temperature_c,
         flush_volumetric_speed_mm3_s: value.flush_volumetric_speed_mm3_s,
+        cost_per_kg_usd: value.cost_per_kg_usd,
     })
 }
 fn ams_slot_to_rpc(value: AmsSlot) -> rpc::AmsSlot {
@@ -1292,6 +1293,7 @@ fn ams_slot_to_rpc(value: AmsSlot) -> rpc::AmsSlot {
         first_layer_nozzle_temperature_c: value.first_layer_nozzle_temperature_c,
         flush_temperature_c: value.flush_temperature_c,
         flush_volumetric_speed_mm3_s: value.flush_volumetric_speed_mm3_s,
+        cost_per_kg_usd: value.cost_per_kg_usd,
     }
 }
 fn ams_tower_from_rpc(value: rpc::AmsPrimeTower) -> Result<AmsPrimeTower, String> {
@@ -1897,6 +1899,26 @@ impl TryFrom<rpc::PlanarPrintRecipe> for PlanarPrintRecipe {
                         })
                     })
                     .collect::<Result<Vec<_>, _>>()?,
+                layer_pauses: value
+                    .layer_pauses
+                    .into_iter()
+                    .map(|lp| -> Result<LayerPause, String> {
+                        let kind = match rpc::LayerPauseKind::try_from(lp.kind)
+                            .map_err(|_| "unknown layer pause kind".to_string())?
+                        {
+                            rpc::LayerPauseKind::Pause => LayerPauseKind::Pause,
+                            rpc::LayerPauseKind::FilamentChange => LayerPauseKind::FilamentChange,
+                            rpc::LayerPauseKind::Unspecified => {
+                                return Err("layer pause kind must be specified".to_string());
+                            }
+                        };
+                        Ok(LayerPause {
+                            layer_index: lp.layer_index,
+                            kind,
+                            message: lp.message,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
             },
             Self::validate,
         )
@@ -2044,6 +2066,20 @@ impl TryFrom<PlanarPrintRecipe> for rpc::PlanarPrintRecipe {
                             })
                         }
                     }),
+                })
+                .collect(),
+            layer_pauses: value
+                .layer_pauses
+                .into_iter()
+                .map(|lp| rpc::LayerPause {
+                    layer_index: lp.layer_index,
+                    kind: match lp.kind {
+                        LayerPauseKind::Pause => rpc::LayerPauseKind::Pause as i32,
+                        LayerPauseKind::FilamentChange => {
+                            rpc::LayerPauseKind::FilamentChange as i32
+                        }
+                    },
+                    message: lp.message,
                 })
                 .collect(),
         })
@@ -5027,6 +5063,7 @@ impl TryFrom<rpc::MaterialProfileSelection> for MaterialProfileSelection {
                 setup: required(value.setup, "setup")?.try_into()?,
                 overrides: required(value.overrides, "overrides")?.try_into()?,
                 display_srgb,
+                cost_per_kg_usd: value.cost_per_kg_usd,
             },
             Self::validate,
         )
@@ -5043,6 +5080,7 @@ impl TryFrom<MaterialProfileSelection> for rpc::MaterialProfileSelection {
             display_srgb: value
                 .display_srgb
                 .map(|[r, g, b]| (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)),
+            cost_per_kg_usd: value.cost_per_kg_usd,
         })
     }
 }
@@ -5327,6 +5365,7 @@ impl TryFrom<rpc::MaterialCandidateReview> for MaterialCandidateReview {
                 setup: required(value.setup, "candidate setup")?.try_into()?,
                 overrides: required(value.overrides, "candidate overrides")?.try_into()?,
                 display_srgb: None,
+                cost_per_kg_usd: None,
             },
             issues: value
                 .issues

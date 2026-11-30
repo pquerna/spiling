@@ -55,6 +55,17 @@ message PlanarPrintRecipe {
   ScarfSeamPolicy scarf_seam = 33;
   DimensionalCompensation compensation = 34;
   repeated SemanticFaceRule face_rules = 35;
+  repeated LayerPause layer_pauses = 36;
+}
+enum LayerPauseKind {
+  LAYER_PAUSE_KIND_UNSPECIFIED = 0;
+  LAYER_PAUSE_KIND_PAUSE = 1;
+  LAYER_PAUSE_KIND_FILAMENT_CHANGE = 2;
+}
+message LayerPause {
+  uint32 layer_index = 1;
+  LayerPauseKind kind = 2;
+  optional string message = 3;
 }
 message BoreFitExactOffset {
   double radial_mm = 1;
@@ -370,6 +381,7 @@ message AmsSlot {
   double first_layer_nozzle_temperature_c = 5;
   double flush_temperature_c = 6;
   double flush_volumetric_speed_mm3_s = 7;
+  optional double cost_per_kg_usd = 8;
 }
 message AmsPrimeTower {
   repeated double origin_xy_mm = 1;

@@ -221,6 +221,9 @@ enum Operation {
     RecipePhysics(RecipePhysicsPatch),
     AddFaceRule(SemanticFaceRule),
     ClearFaceRules(Option<OccurrenceId>),
+    AddLayerPause(LayerPause),
+    ClearLayerPauses,
+    SetFilamentCostPerKg(Option<f64>),
     AmsOccurrenceSlot(OccurrenceId, u8),
     SupportTuning {
         build_plate_only: Option<bool>,
@@ -303,6 +306,28 @@ fn intent(args: &mut impl Iterator<Item = OsString>) -> Result<ManufacturingInte
     }
     // The service owns specification validation; this is only bounded inert decoding.
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn parse_layer_pause(spec: &str, kind: LayerPauseKind) -> Result<LayerPause, Error> {
+    let (layer_raw, message) = match spec.split_once(':') {
+        Some((layer, msg)) => {
+            let trimmed = msg.trim();
+            (layer, (!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+        None => (spec, None),
+    };
+    let layer_index: u32 = layer_raw.parse().map_err(|_| {
+        format!(
+            "invalid layer pause {spec:?}: expected <layer_index>[:<ascii message>] with layer_index >= 1"
+        )
+    })?;
+    let pause = LayerPause {
+        layer_index,
+        kind,
+        message,
+    };
+    pause.validate()?;
+    Ok(pause)
 }
 
 fn parse_face_rule(spec: &str) -> Result<SemanticFaceRule, Error> {
@@ -1556,6 +1581,40 @@ pub fn parse(
                     };
                 operations.push(Operation::ClearFaceRules(occ));
             }
+            Some("--pause-at-layer") => {
+                let spec = text(&mut args, "--pause-at-layer LAYER[:MESSAGE]")?;
+                operations.push(Operation::AddLayerPause(parse_layer_pause(
+                    &spec,
+                    LayerPauseKind::Pause,
+                )?));
+            }
+            Some("--filament-change-at-layer") => {
+                let spec = text(&mut args, "--filament-change-at-layer LAYER[:MESSAGE]")?;
+                operations.push(Operation::AddLayerPause(parse_layer_pause(
+                    &spec,
+                    LayerPauseKind::FilamentChange,
+                )?));
+            }
+            Some("--clear-layer-pauses") => operations.push(Operation::ClearLayerPauses),
+            Some("--filament-cost-per-kg") => {
+                let raw = text(&mut args, "--filament-cost-per-kg USD|none")?;
+                let cost = if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") {
+                    None
+                } else {
+                    let parsed: f64 = raw.parse().map_err(|_| {
+                        format!(
+                            "invalid --filament-cost-per-kg value {raw:?}: expected non-negative USD/kg or 'none'"
+                        )
+                    })?;
+                    if !parsed.is_finite() || !(0.0..=100_000.0).contains(&parsed) {
+                        return Err(
+                            "--filament-cost-per-kg must be finite and in 0..=100000 USD".into(),
+                        );
+                    }
+                    Some(parsed)
+                };
+                operations.push(Operation::SetFilamentCostPerKg(cost));
+            }
             Some("--add") => {
                 let id = DefinitionId::parse(text(&mut args, "--add")?)?;
                 let pose: RigidPoseMm = serde_json::from_str(&text(&mut args, "--add pose")?)?;
@@ -2748,6 +2807,7 @@ async fn execute(
                     return Err("expected project filament".into());
                 };
                 let display_srgb = revision.definition.declared_display_srgb();
+                let cost_per_kg_usd = revision.definition.declaration.cost_per_kg_usd;
                 let profile = revision
                     .definition
                     .profiles
@@ -2767,6 +2827,7 @@ async fn execute(
                         first_layer_bed_temperature_c: None,
                     },
                     display_srgb,
+                    cost_per_kg_usd,
                 };
                 match client
                     .manufacturing(ManufacturingCommand::ApplyMaterialProfile {
@@ -3694,6 +3755,164 @@ async fn execute(
                     _ => return Err("unexpected clear-face-rules response".into()),
                 }
             }
+            Operation::AddLayerPause(pause) => {
+                label = "add_layer_pause";
+                let (intent, base_revision) = match client
+                    .manufacturing(ManufacturingCommand::Get {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status {
+                        intent: Some(intent),
+                        info,
+                        ..
+                    } => (intent, info.revision),
+                    ManufacturingResponse::Status { intent: None, .. } => {
+                        return Err(
+                            "--pause-at-layer / --filament-change-at-layer requires --material or --intent first"
+                                .into(),
+                        );
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected manufacturing status response".into()),
+                };
+                let mut intent = Arc::unwrap_or_clone(intent);
+                let layer_index = pause.layer_index;
+                intent
+                    .recipe
+                    .layer_pauses
+                    .retain(|lp| lp.layer_index != layer_index);
+                intent.recipe.layer_pauses.push(pause);
+                intent.recipe.layer_pauses.sort_by_key(|lp| lp.layer_index);
+                intent.validate()?;
+                match client
+                    .manufacturing(ManufacturingCommand::SetIntent {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                        base_revision,
+                        intent: Arc::new(intent),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status { .. } => {
+                        history.push(serde_json::json!({
+                            "step": "add_layer_pause",
+                            "layer_index": layer_index,
+                        }));
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected add-layer-pause response".into()),
+                }
+            }
+            Operation::ClearLayerPauses => {
+                label = "clear_layer_pauses";
+                let (intent, base_revision) = match client
+                    .manufacturing(ManufacturingCommand::Get {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status {
+                        intent: Some(intent),
+                        info,
+                        ..
+                    } => (intent, info.revision),
+                    ManufacturingResponse::Status { intent: None, .. } => {
+                        return Err(
+                            "--clear-layer-pauses requires --material or --intent first".into()
+                        );
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected manufacturing status response".into()),
+                };
+                let mut intent = Arc::unwrap_or_clone(intent);
+                intent.recipe.layer_pauses.clear();
+                intent.validate()?;
+                match client
+                    .manufacturing(ManufacturingCommand::SetIntent {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                        base_revision,
+                        intent: Arc::new(intent),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status { .. } => {
+                        history.push(serde_json::json!({ "step": "clear_layer_pauses" }));
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected clear-layer-pauses response".into()),
+                }
+            }
+            Operation::SetFilamentCostPerKg(cost) => {
+                label = "filament_cost_per_kg";
+                let (intent, base_revision) = match client
+                    .manufacturing(ManufacturingCommand::Get {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status {
+                        intent: Some(intent),
+                        info,
+                        ..
+                    } => (intent, info.revision),
+                    ManufacturingResponse::Status { intent: None, .. } => {
+                        return Err(
+                            "--filament-cost-per-kg requires --material or --intent first".into(),
+                        );
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected manufacturing status response".into()),
+                };
+                let mut intent = Arc::unwrap_or_clone(intent);
+                let Some(profile) = intent.material_profile.as_mut() else {
+                    return Err("--filament-cost-per-kg requires an active material profile".into());
+                };
+                profile.selection.cost_per_kg_usd = cost;
+                if let JobWorkflow::CompleteMarlin { job } = &mut intent.printer.workflow
+                    && let Some(DeliveryPackage::BambuGcode3mf { ams: Some(ams), .. }) =
+                        &mut job.delivery
+                    && let Some(slot0) = ams.slots.first_mut()
+                {
+                    slot0.cost_per_kg_usd = cost;
+                }
+                intent.validate()?;
+                match client
+                    .manufacturing(ManufacturingCommand::SetIntent {
+                        layout_id: current_layout.clone(),
+                        session_id: session.clone(),
+                        base_revision,
+                        intent: Arc::new(intent),
+                    })
+                    .await?
+                {
+                    ManufacturingResponse::Status { .. } => {
+                        history.push(serde_json::json!({
+                            "step": "filament_cost_per_kg",
+                            "cost_per_kg_usd": cost,
+                        }));
+                    }
+                    ManufacturingResponse::Error { error } => {
+                        return Err(spiling_engine_client::ClientError::Manufacturing(error).into());
+                    }
+                    _ => return Err("unexpected filament-cost-per-kg response".into()),
+                }
+            }
             Operation::AmsOccurrenceSlot(occ, slot) => {
                 label = "ams_slot";
                 let (intent, base_revision) = match client
@@ -4503,6 +4722,15 @@ async fn execute(
         report["manufacturing"]["preflight"] = serde_json::to_value(preflight)?;
     }
     if let Some(inspection) = verification {
+        if let Ok(intent) =
+            serde_json::from_value::<ManufacturingIntent>(report["manufacturing"]["intent"].clone())
+        {
+            let filament_estimate = spiling_contracts::manufacturing::estimate_filament_mass(
+                &intent,
+                &inspection.report,
+            );
+            report["manufacturing"]["filament_estimate"] = serde_json::to_value(filament_estimate)?;
+        }
         report["manufacturing"]["verified_artifact_hash"] =
             serde_json::json!(inspection.record.hash);
         report["manufacturing"]["verification"] = serde_json::to_value(inspection.report)?;
@@ -5847,11 +6075,56 @@ mod tests {
             } if target.host == "::1" && target.port == 7125
         )));
 
-        // Reject malformed goals, load axes, face rules, missing Bambu serial, and non-LAN public IPs.
+        // Wave 6 CLI parity: layer pauses, manual filament swaps, and spool cost.
+        let wave6 = parse_args(&[
+            "open",
+            "part.spil",
+            "--pause-at-layer",
+            "4:Insert M3 nut",
+            "--filament-change-at-layer",
+            "12:Swap to white PLA",
+            "--clear-layer-pauses",
+            "--filament-cost-per-kg",
+            "24.50",
+        ])
+        .unwrap()
+        .unwrap();
+        let Command::Project { workflow, .. } = wave6.command else {
+            panic!("project expected");
+        };
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::AddLayerPause(lp)
+                if lp.layer_index == 4
+                    && lp.kind == LayerPauseKind::Pause
+                    && lp.message.as_deref() == Some("Insert M3 nut")
+        )));
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::AddLayerPause(lp)
+                if lp.layer_index == 12
+                    && lp.kind == LayerPauseKind::FilamentChange
+                    && lp.message.as_deref() == Some("Swap to white PLA")
+        )));
+        assert!(
+            workflow
+                .operations
+                .iter()
+                .any(|op| matches!(op, Operation::ClearLayerPauses))
+        );
+        assert!(workflow.operations.iter().any(|op| matches!(
+            op,
+            Operation::SetFilamentCostPerKg(Some(v)) if (*v - 24.50).abs() < 1e-9
+        )));
+
+        // Reject malformed goals, load axes, face rules, layer pauses, missing Bambu serial, and non-LAN public IPs.
         for bad in [
             &["edit", "p.spil", "--orient-goal", "1:invalid"][..],
             &["edit", "p.spil", "--load-axis", "1,2"][..],
             &["edit", "p.spil", "--face-rule", "bad-spec"][..],
+            &["open", "p.spil", "--pause-at-layer", "0"][..],
+            &["open", "p.spil", "--pause-at-layer", "3:bad;comment"][..],
+            &["open", "p.spil", "--filament-cost-per-kg", "-5"][..],
             &["open", "p.spil", "--send-bambu-lan", "192.168.1.60"][..],
             &["open", "p.spil", "--send-moonraker", "8.8.8.8:7125"][..],
         ] {

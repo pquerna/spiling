@@ -977,6 +977,9 @@ impl Workbench {
                         format!("HueForge TD: {v} mm")
                     }),
             );
+            if let Some(cost) = declaration.cost_per_kg_usd {
+                ui.label(format!("Spool price: ${cost:.2}/kg"));
+            }
             if let Some(origin) = &selected.definition.catalog_origin {
                 ui.label(format!("{} · {}", origin.origin.provider, origin.origin.id));
                 ui.label(&origin.origin.url);
@@ -1348,6 +1351,11 @@ impl Workbench {
             }
             ui::text(ui, "Supplier color name", &mut self.library.color_name);
             ui::text(ui, "Hex (optional)", &mut self.library.hex);
+            ui::text(
+                ui,
+                "Spool price ($/kg)",
+                &mut self.library.declaration.cost_per_kg,
+            );
         });
         ui.collapsing("Optical declaration", |ui| {
             ui::text(ui, "HueForge TD (mm)", &mut self.library.declaration.td);

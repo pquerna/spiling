@@ -222,6 +222,7 @@ pub(super) fn fixture() -> (ManufacturingIntent, NormalizedPrintPlan) {
             scarf_seam: ScarfSeamPolicy::Disabled,
             compensation: DimensionalCompensation::default(),
             face_rules: Vec::new(),
+            layer_pauses: Vec::new(),
             first_layer_height_mm: None,
             skirt: None,
             brim: None,
@@ -3416,7 +3417,6 @@ fn emitted_top_skin_touching_fractional_separator_boundary_is_not_longitudinal_o
     }];
     refresh_volumes(&intent, &mut plan);
     let cancel = AtomicBool::new(false);
-    crate::realization::canonicalize(&mut plan, &intent, &cancel).unwrap();
     let program = emit_text(&plan, &intent, &cancel).unwrap();
     assert!(verify(&program, &plan, &intent, &cancel).unwrap().verified);
     let actual_touch = project_xyz6_coordinate_mm(start_y).unwrap();
@@ -4539,7 +4539,6 @@ fn per_tool_profiles_drive_actual_feed_flow_cooling_and_reject_swapped_feed() {
     }
     refresh_volumes(&intent, &mut plan);
     let cancel = AtomicBool::new(false);
-    crate::realization::canonicalize(&mut plan, &intent, &cancel).unwrap();
     let program = emit_text(&plan, &intent, &cancel).unwrap();
     let report = verify(&program, &plan, &intent, &cancel).unwrap();
     assert!(report.verified);
@@ -5918,4 +5917,274 @@ fn monotonic_top_skin_and_ironing_are_scheduled_and_verified_independently() {
     let mut bad_plan = plan.clone();
     bad_plan.layers[0].paths.swap(0, 3);
     assert!(verify(&program, &bad_plan, &intent, &cancel).is_err());
+}
+
+fn verify_with_mode(
+    program: &str,
+    plan: &NormalizedPrintPlan,
+    intent: &ManufacturingIntent,
+    cancel: &AtomicBool,
+    mode: super::VerifyMode,
+) -> Result<VerificationReport, ManufacturingError> {
+    super::verify_reader_with_mode(
+        std::io::Cursor::new(program.as_bytes()),
+        plan,
+        intent,
+        cancel,
+        None,
+        mode,
+    )
+}
+
+#[test]
+fn layer_pauses_and_filament_changes_emit_verify_and_reject_tampering_across_all_dialects() {
+    let catalog = spiling_contracts::hardware::builtin_catalog().unwrap();
+    let (_, base_plan) = complete_fixture();
+    let cancel = AtomicBool::new(false);
+    // Extend the 2-layer complete fixture to 3 layers (0, 1, 2) so we can pause
+    // at layer 1 and swap filament at layer 2.
+    let mut plan = base_plan.clone();
+    let h = plan.layers[0].z_mm - plan.layers[0].lower_z_mm;
+    while plan.layers.len() < 3 {
+        let idx = plan.layers.len() as u32;
+        let mut layer = plan.layers[(idx as usize) % 2].clone();
+        layer.index = idx;
+        layer.hatch_course = idx;
+        layer.lower_z_mm = f64::from(idx) * h;
+        layer.z_mm = f64::from(idx + 1) * h;
+        layer.section_z_mm = layer.lower_z_mm + 0.5 * h;
+        for path in &mut layer.paths {
+            path.physical_z_mm = [layer.lower_z_mm, layer.z_mm];
+            for p in &mut path.points_mm {
+                p[2] = layer.z_mm;
+            }
+        }
+        plan.layers.push(layer);
+    }
+    plan.native_geometry.certified_layer_count = plan.layers.len() as u32;
+    plan.native_geometry
+        .source_feature_coverage
+        .disjoint_source_layer_count = plan.layers.len() as u32;
+
+    let cases = [
+        (OutputDialect::Marlin2SingleExtruderGcodeV1, "M0", "M600"),
+        (
+            OutputDialect::PrusaMarlinSingleExtruderGcodeV1,
+            "M601",
+            "M600",
+        ),
+        (OutputDialect::KlipperSingleExtruderGcodeV1, "PAUSE", "M600"),
+        (OutputDialect::BambuLabGcode3mfV1, "M400 U1", "M400 U1"),
+    ];
+    for (dialect, expected_pause, expected_swap) in cases {
+        let setup = catalog
+            .setups
+            .iter()
+            .find(|s| s.machine.is_some() && s.printer.capabilities.output_dialect == dialect)
+            .unwrap_or_else(|| panic!("missing setup for {dialect:?}"));
+        let setup_id = setup.id.as_str();
+        let mut intent = shipped_dialect(setup);
+        intent.recipe.layer_pauses = vec![
+            LayerPause {
+                layer_index: 1,
+                kind: LayerPauseKind::Pause,
+                message: Some("Insert M3 nut".into()),
+            },
+            LayerPause {
+                layer_index: 2,
+                kind: LayerPauseKind::FilamentChange,
+                message: None,
+            },
+        ];
+        refresh_volumes(&intent, &mut plan);
+        crate::realization::canonicalize(&mut plan, &intent, &cancel).unwrap();
+        let program = emit_text(&plan, &intent, &cancel).unwrap();
+        assert!(
+            program.contains(&format!("M117 Insert M3 nut\n{expected_pause}\n")),
+            "{setup_id}: expected pause sequence in:\n{program}"
+        );
+        assert!(
+            program.contains(&format!("\n{expected_swap}\n")),
+            "{setup_id}: expected swap command {expected_swap} in:\n{program}"
+        );
+        let serial = verify_with_mode(
+            &program,
+            &plan,
+            &intent,
+            &cancel,
+            super::VerifyMode::ForceSerial,
+        )
+        .unwrap_or_else(|e| panic!("{setup_id} serial failed: {e}"));
+        let parallel = verify_with_mode(
+            &program,
+            &plan,
+            &intent,
+            &cancel,
+            super::VerifyMode::ForceParallel,
+        )
+        .unwrap_or_else(|e| panic!("{setup_id} parallel failed: {e}"));
+        assert_eq!(serial, parallel, "{setup_id} serial/parallel mismatch");
+
+        // Tamper 1: removing the pause command must fail both serial and parallel verification.
+        let removed = program.replacen(&format!("\n{expected_pause}\n"), "\n", 1);
+        assert!(
+            verify_with_mode(
+                &removed,
+                &plan,
+                &intent,
+                &cancel,
+                super::VerifyMode::ForceSerial,
+            )
+            .is_err(),
+            "{setup_id}: deleted pause should fail serial verification"
+        );
+        assert!(
+            verify_with_mode(
+                &removed,
+                &plan,
+                &intent,
+                &cancel,
+                super::VerifyMode::ForceParallel,
+            )
+            .is_err(),
+            "{setup_id}: deleted pause should fail parallel verification"
+        );
+
+        // Tamper 2: mutating the M117 message must fail verification.
+        let bad_msg = program.replacen("M117 Insert M3 nut", "M117 Wrong note", 1);
+        assert!(verify(&bad_msg, &plan, &intent, &cancel).is_err());
+
+        // Tamper 3: wrong dialect command must fail verification.
+        let wrong_cmd = if expected_pause == "M0" {
+            "PAUSE"
+        } else {
+            "M0"
+        };
+        let swapped = program.replacen(
+            &format!("\n{expected_pause}\n"),
+            &format!("\n{wrong_cmd}\n"),
+            1,
+        );
+        assert!(verify(&swapped, &plan, &intent, &cancel).is_err());
+
+        // Tamper 4: undeclared extra pause must fail verification.
+        let extra = program.replacen(
+            &format!("\n{expected_swap}\n"),
+            &format!("\n{expected_swap}\n{expected_swap}\n"),
+            1,
+        );
+        assert!(verify(&extra, &plan, &intent, &cancel).is_err());
+
+        // Out-of-range layer index must be explicitly refused.
+        let mut oob = intent.clone();
+        oob.recipe.layer_pauses = vec![LayerPause {
+            layer_index: 99,
+            kind: LayerPauseKind::Pause,
+            message: None,
+        }];
+        assert!(plan.validate(&oob).is_err());
+    }
+
+    // DiagnosticBodyOnly workflow must explicitly refuse layer pauses.
+    let (mut diag_intent, _) = fixture();
+    diag_intent.recipe.layer_pauses = vec![LayerPause {
+        layer_index: 1,
+        kind: LayerPauseKind::Pause,
+        message: None,
+    }];
+    assert!(diag_intent.validate().is_err());
+}
+
+#[test]
+fn bambu_non_ams_parallel_verifier_matches_serial_and_rejects_marker_tampering() {
+    let catalog = spiling_contracts::hardware::builtin_catalog().unwrap();
+    let setup = catalog
+        .setups
+        .iter()
+        .find(|s| s.id == "bambulab.x1c.04")
+        .unwrap();
+    let intent = shipped_dialect(setup);
+    let (_, base_plan) = complete_fixture();
+    let mut plan = base_plan.clone();
+    let h = plan.layers[0].z_mm - plan.layers[0].lower_z_mm;
+    while plan.layers.len() < 4 {
+        let idx = plan.layers.len() as u32;
+        let mut layer = plan.layers[(idx as usize) % 2].clone();
+        layer.index = idx;
+        layer.hatch_course = idx;
+        layer.lower_z_mm = f64::from(idx) * h;
+        layer.z_mm = f64::from(idx + 1) * h;
+        layer.section_z_mm = layer.lower_z_mm + 0.5 * h;
+        for path in &mut layer.paths {
+            path.physical_z_mm = [layer.lower_z_mm, layer.z_mm];
+            for p in &mut path.points_mm {
+                p[2] = layer.z_mm;
+            }
+        }
+        plan.layers.push(layer);
+    }
+    plan.native_geometry.certified_layer_count = plan.layers.len() as u32;
+    plan.native_geometry
+        .source_feature_coverage
+        .disjoint_source_layer_count = plan.layers.len() as u32;
+    refresh_volumes(&intent, &mut plan);
+    let cancel = AtomicBool::new(false);
+    crate::realization::canonicalize(&mut plan, &intent, &cancel).unwrap();
+    let program = emit_text(&plan, &intent, &cancel).unwrap();
+
+    let serial = verify_with_mode(
+        &program,
+        &plan,
+        &intent,
+        &cancel,
+        super::VerifyMode::ForceSerial,
+    )
+    .unwrap();
+    let parallel = verify_with_mode(
+        &program,
+        &plan,
+        &intent,
+        &cancel,
+        super::VerifyMode::ForceParallel,
+    )
+    .unwrap();
+    assert_eq!(serial, parallel);
+
+    // Tamper checks under ForceParallel:
+    // 1. Missing layer marker M73 L2
+    let no_l2 = program.replacen("M73 L2\n", "", 1);
+    assert!(
+        verify_with_mode(
+            &no_l2,
+            &plan,
+            &intent,
+            &cancel,
+            super::VerifyMode::ForceParallel,
+        )
+        .is_err()
+    );
+    // 2. Missing layer notification M991 S0 P1
+    let no_notify = program.replacen("M991 S0 P1\n", "", 1);
+    assert!(
+        verify_with_mode(
+            &no_notify,
+            &plan,
+            &intent,
+            &cancel,
+            super::VerifyMode::ForceParallel,
+        )
+        .is_err()
+    );
+    // 3. Missing final 100% progress marker M73 P100 R0
+    let no_end_progress = program.replacen("M73 P100 R0\n", "", 1);
+    assert!(
+        verify_with_mode(
+            &no_end_progress,
+            &plan,
+            &intent,
+            &cancel,
+            super::VerifyMode::ForceParallel,
+        )
+        .is_err()
+    );
 }

@@ -68,7 +68,11 @@ flush_temperature_c: number,
 /**
  * Declared volumetric flow rate during chute flushing (mm³/s).
  */
-flush_volumetric_speed_mm3_s: number, };
+flush_volumetric_speed_mm3_s: number,
+/**
+ * Optional declared filament spool cost in USD per kilogram (metadata only).
+ */
+cost_per_kg_usd?: number, };
 
 export type AmsSlotAccounting = { slot: number, model_filament_length_mm: number, support_filament_length_mm: number, adhesion_filament_length_mm: number, priming_filament_length_mm: number, flush_filament_length_mm: number, tower_filament_length_mm: number, used_for_object: boolean, used_for_support: boolean, };
 
@@ -535,7 +539,12 @@ export type FactSource = { "kind": "published", reference: string, } | { "kind":
 
 export type FastenerAttachment = { "kind": "clamp", end: HoleEnd, washer_diameter_mm: number, } | { "kind": "pin", allow_axial_slide: boolean, allow_spin: boolean, } | { "kind": "bonded_engagement", end: HoleEnd, engagement_mm: number, };
 
-export type FilamentDeclaration = { brand: string | null, material_label: string | null, diameter_mm: number | null, hueforge_td_mm: number | null, };
+export type FilamentDeclaration = { brand: string | null, material_label: string | null, diameter_mm: number | null, hueforge_td_mm: number | null,
+/**
+ * Optional declared filament spool cost in USD per kilogram (metadata only;
+ * never influences manufacturing geometry or process settings).
+ */
+cost_per_kg_usd?: number, };
 
 export type FilamentDefinition = { declaration: FilamentDeclaration, catalog_origin: CatalogRecord | null, name: string, material: MaterialDefinition | null, color_name: string | null, appearance: DeclaredAppearance | null, profiles: Array<MaterialProcessProfile>, source: DefinitionSource, };
 
@@ -543,9 +552,13 @@ export type FilamentEntry = { current: FilamentRef, archived: boolean, origin: L
 
 export type FilamentId = string;
 
+export type FilamentMassEstimate = { total_length_mm: number, part_length_mm: number, support_length_mm: number, adhesion_length_mm: number, priming_length_mm: number, ams_extra_length_mm: number, density_g_cm3?: number, total_weight_g?: number, part_weight_g?: number, support_weight_g?: number, adhesion_weight_g?: number, priming_weight_g?: number, ams_extra_weight_g?: number, cost_per_kg_usd?: number, estimated_cost_usd?: number, slots?: Array<FilamentSlotMassEstimate>, };
+
 export type FilamentRef = { id: FilamentId, revision: SourceHash, };
 
 export type FilamentRevision = { reference: FilamentRef, definition: FilamentDefinition, };
+
+export type FilamentSlotMassEstimate = { slot: number, polymer_family: string, length_mm: number, density_g_cm3?: number, weight_g?: number, cost_per_kg_usd?: number, cost_usd?: number, };
 
 export type FirmwareFamily = "marlin2" | "prusa_buddy" | "klipper" | "bambu_lab";
 
@@ -739,6 +752,18 @@ export type LayerHeightPolicy = "preferred" | "protected_maximum";
 export type LayerHeightReason = "requested" | "process_minimum" | "process_maximum";
 
 export type LayerHeightSelection = { height_mm: number, reason: LayerHeightReason, };
+
+export type LayerPause = {
+/**
+ * 0-based layer index at which to pause (`>= 1`).
+ */
+layer_index: number, kind: LayerPauseKind,
+/**
+ * Optional short printable ASCII display message emitted via `M117`.
+ */
+message?: string, };
+
+export type LayerPauseKind = "pause" | "filament_change";
 
 export type LayoutLimit = "requested_quantity" | "build_area" | "manufacturing_budget" | "plate_budget" | "occurrence_budget";
 
@@ -1045,7 +1070,12 @@ export type MaterialProfileSelection = { profile: MaterialProcessProfile, setup:
  * filament's explicit sRGB appearance for delivery metadata; never
  * influences manufacturing geometry or optical calibration).
  */
-display_srgb: [number, number, number] | null, };
+display_srgb: [number, number, number] | null,
+/**
+ * Optional declared filament spool cost in USD per kilogram (metadata only;
+ * never influences manufacturing geometry or process settings).
+ */
+cost_per_kg_usd?: number, };
 
 export type MaterialProfileSource = { kind: MaterialProfileSourceKind, source_id: string, source_revision: string, };
 
@@ -1314,7 +1344,12 @@ compensation: DimensionalCompensation,
 /**
  * Typed semantic manufacturing rules bound directly to BREP faces.
  */
-face_rules: Array<SemanticFaceRule>, };
+face_rules: Array<SemanticFaceRule>,
+/**
+ * Scheduled mid-print pauses or manual filament swaps inserted at the start
+ * of specific layers (`layer_index >= 1`), strictly ascending and unique.
+ */
+layer_pauses?: Array<LayerPause>, };
 
 export type PlanarRegionCoverage = { section_area_mm2: number, source_section_area_mm2: number, surface_added_area_mm2: number, wall_area_mm2: number, bottom_skin_area_mm2: number, top_skin_area_mm2: number, solid_interior_area_mm2: number, sparse_interior_area_mm2: number, intentional_void_area_mm2: number, protected_hole_area_mm2: number, nominal_deposition_volume_mm3: number,
 /**

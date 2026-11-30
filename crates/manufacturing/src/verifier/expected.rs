@@ -264,6 +264,16 @@ pub(super) enum Action {
     /// Single-extruder later-layer nozzle/bed targets (no wait).
     NozzleTarget(f64),
     BedTarget(f64),
+    /// Declared `M117` display message preceding a layer pause (`index` into
+    /// `recipe.layer_pauses`).
+    DisplayMessage {
+        pause_index: usize,
+    },
+    /// Declared mid-print pause or manual filament swap (`index` into
+    /// `recipe.layer_pauses`).
+    LayerPause {
+        pause_index: usize,
+    },
     /// Single-nozzle Bambu AMS support frame on a non-switch layer <= last change.
     AmsTowerFrame {
         layer: u32,
@@ -325,6 +335,8 @@ pub(super) struct Expected<'a> {
     last_ams_change: Option<u32>,
     ams_active_slot: u8,
     ams_frame_checked_layer: Option<usize>,
+    layer_pause_checked_layer: Option<usize>,
+    pending_layer_pause: Option<usize>,
     layer: usize,
     end_layer: usize,
     path: usize,
@@ -368,6 +380,8 @@ impl<'a> Expected<'a> {
             last_ams_change,
             ams_active_slot: 0,
             ams_frame_checked_layer: None,
+            layer_pause_checked_layer: None,
+            pending_layer_pause: None,
             layer: 0,
             end_layer: plan.layers.len(),
             path: 0,
@@ -410,6 +424,8 @@ impl<'a> Expected<'a> {
             last_ams_change: None,
             ams_active_slot: 0,
             ams_frame_checked_layer: None,
+            layer_pause_checked_layer: None,
+            pending_layer_pause: None,
             layer: range.start,
             end_layer: range.end.min(plan.layers.len()),
             path: 0,
@@ -766,8 +782,27 @@ impl Iterator for Expected<'_> {
             if let Some(pending) = self.pending_move.take() {
                 return Some(Ok(pending));
             }
+            if let Some(pause_index) = self.pending_layer_pause.take() {
+                return Some(Ok(Action::LayerPause { pause_index }));
+            }
             if self.layer == self.end_layer {
                 return None;
+            }
+            if self.layer_pause_checked_layer != Some(self.layer) {
+                self.layer_pause_checked_layer = Some(self.layer);
+                let layer_index = self.plan.layers[self.layer].index;
+                if let Some(pause_index) = self
+                    .recipe
+                    .layer_pauses
+                    .iter()
+                    .position(|lp| lp.layer_index == layer_index)
+                {
+                    if self.recipe.layer_pauses[pause_index].message.is_some() {
+                        self.pending_layer_pause = Some(pause_index);
+                        return Some(Ok(Action::DisplayMessage { pause_index }));
+                    }
+                    return Some(Ok(Action::LayerPause { pause_index }));
+                }
             }
             if let Some(ams) = self.bambu_ams
                 && self.ams_frame_checked_layer != Some(self.layer)

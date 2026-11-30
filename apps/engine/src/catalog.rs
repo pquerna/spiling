@@ -118,6 +118,7 @@ impl CatalogIndex {
                         material_label: Some(r.material),
                         diameter_mm: None,
                         hueforge_td_mm: r.td,
+                        cost_per_kg_usd: None,
                     },
                     srgb: rgb,
                 };

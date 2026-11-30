@@ -637,10 +637,11 @@ impl Workbench {
             });
     }
 
-    /// The few numbers a person decides on: time, filament, layers and size.
+    /// The few numbers a person decides on: time, filament, weight, cost, layers and size.
     pub(super) fn job_headline(
         &mut self,
         ui: &mut egui::Ui,
+        intent: &ManufacturingIntent,
         report: &VerificationReport,
         plan: &NormalizedPrintPlan,
         artifact: &spiling_contracts::geometry::SourceHash,
@@ -660,14 +661,7 @@ impl Workbench {
             .map_or_else(|| "Unavailable".into(), duration);
         ui.weak("Estimated time");
         ui.label(egui::RichText::new(time).size(24.0).strong());
-        let ams_extra = report.ams.as_ref().map_or(0.0, |ams| {
-            ams.total_flush_filament_length_mm + ams.total_tower_filament_length_mm
-        });
-        let filament = report.filament_length_mm
-            + report.support_filament_length_mm
-            + report.priming_filament_length_mm
-            + report.adhesion_filament_length_mm
-            + ams_extra;
+        let mass = estimate_filament_mass(intent, report);
         let goal = &report.layer_height;
         let layers = if goal.realized_max_mm - goal.realized_min_mm > 0.0005 {
             format!(
@@ -688,23 +682,38 @@ impl Workbench {
                     ui.label(v);
                     ui.end_row();
                 };
-                row(ui, "Filament", format!("{:.2} m", filament / 1000.0));
+                let filament_line = match (mass.total_weight_g, mass.estimated_cost_usd) {
+                    (Some(g), Some(cost)) => {
+                        format!(
+                            "{g:.1} g · {:.2} m · ${cost:.2}",
+                            mass.total_length_mm / 1000.0
+                        )
+                    }
+                    (Some(g), None) => format!("{g:.1} g · {:.2} m", mass.total_length_mm / 1000.0),
+                    (None, _) => format!("{:.2} m", mass.total_length_mm / 1000.0),
+                };
+                row(ui, "Filament", filament_line);
                 if report.support_filament_length_mm > 0.0 {
-                    row(
-                        ui,
-                        "Support",
-                        format!("{:.2} m", report.support_filament_length_mm / 1000.0),
-                    );
+                    let support_line = match mass.support_weight_g {
+                        Some(g) => format!(
+                            "{g:.1} g · {:.2} m",
+                            report.support_filament_length_mm / 1000.0
+                        ),
+                        None => format!("{:.2} m", report.support_filament_length_mm / 1000.0),
+                    };
+                    row(ui, "Support", support_line);
                 }
                 if let Some(ams) = &report.ams {
+                    let extra_str = match mass.ams_extra_weight_g {
+                        Some(g) => {
+                            format!("{g:.1} g ({:.2} m)", mass.ams_extra_length_mm / 1000.0)
+                        }
+                        None => format!("{:.2} m", mass.ams_extra_length_mm / 1000.0),
+                    };
                     row(
                         ui,
                         "AMS",
-                        format!(
-                            "{} changes · {:.2} m flush/tower",
-                            ams.change_count,
-                            ams_extra / 1000.0
-                        ),
+                        format!("{} changes · {extra_str} flush/tower", ams.change_count),
                     );
                 }
                 row(ui, "Layers", layers);
@@ -720,7 +729,12 @@ impl Workbench {
 
     /// The ordinary-job summary of a verified program: estimate, filament and
     /// the reported slowdowns and limitations.
-    pub(super) fn job_summary(&self, ui: &mut egui::Ui, report: &VerificationReport) {
+    pub(super) fn job_summary(
+        &self,
+        ui: &mut egui::Ui,
+        intent: &ManufacturingIntent,
+        report: &VerificationReport,
+    ) {
         ui::group(ui, "Print job");
         let tokens = ui::Tokens::for_ui(ui);
         if let Some(seconds) = report.estimated_seconds {
@@ -728,39 +742,45 @@ impl Workbench {
         } else if report.job_time.is_none() {
             ui::property(ui, "Estimated time", "Not estimated", tokens);
         }
-        let ams_extra = report.ams.as_ref().map_or(0.0, |ams| {
-            ams.total_flush_filament_length_mm + ams.total_tower_filament_length_mm
-        });
-        let total = report.filament_length_mm
-            + report.support_filament_length_mm
-            + report.adhesion_filament_length_mm
-            + report.priming_filament_length_mm
-            + ams_extra;
+        let mass = estimate_filament_mass(intent, report);
+        let fmt_qty = |mm: f64, g: Option<f64>| match g {
+            Some(w) => format!("{w:.1} g ({:.2} m)", mm / 1000.0),
+            None => format!("{:.2} m", mm / 1000.0),
+        };
         ui::property(
             ui,
             "Filament",
             format!(
-                "{:.2} m ({:.2} m part, {:.2} m support{}, {:.2} m priming{})",
-                total / 1000.0,
-                report.filament_length_mm / 1000.0,
-                report.support_filament_length_mm / 1000.0,
-                if report.adhesion_filament_length_mm > 0.0 {
+                "{} ({} part, {} support{}, {} priming{})",
+                fmt_qty(mass.total_length_mm, mass.total_weight_g),
+                fmt_qty(mass.part_length_mm, mass.part_weight_g),
+                fmt_qty(mass.support_length_mm, mass.support_weight_g),
+                if mass.adhesion_length_mm > 0.0 {
                     format!(
-                        ", {:.2} m adhesion",
-                        report.adhesion_filament_length_mm / 1000.0
+                        ", {} adhesion",
+                        fmt_qty(mass.adhesion_length_mm, mass.adhesion_weight_g)
                     )
                 } else {
                     String::new()
                 },
-                report.priming_filament_length_mm / 1000.0,
-                if ams_extra > 0.0 {
-                    format!(", {:.2} m AMS flush/tower", ams_extra / 1000.0)
+                fmt_qty(mass.priming_length_mm, mass.priming_weight_g),
+                if mass.ams_extra_length_mm > 0.0 {
+                    format!(
+                        ", {} AMS flush/tower",
+                        fmt_qty(mass.ams_extra_length_mm, mass.ams_extra_weight_g)
+                    )
                 } else {
                     String::new()
                 }
             ),
             tokens,
         );
+        if let Some(cost) = mass.estimated_cost_usd {
+            let rate = mass
+                .cost_per_kg_usd
+                .map_or_else(String::new, |r| format!(" (at ${r:.2}/kg)"));
+            ui::property(ui, "Estimated cost", format!("${cost:.2}{rate}"), tokens);
+        }
         if let Some(ams) = &report.ams {
             ui::property(
                 ui,
@@ -771,6 +791,22 @@ impl Workbench {
                 ),
                 tokens,
             );
+            for slot in &mass.slots {
+                let mut detail = fmt_qty(slot.length_mm, slot.weight_g);
+                if let Some(c) = slot.cost_usd {
+                    detail.push_str(&format!(" · ${c:.2}"));
+                }
+                ui::property(
+                    ui,
+                    &format!(
+                        "AMS slot {} ({})",
+                        usize::from(slot.slot) + 1,
+                        slot.polymer_family
+                    ),
+                    detail,
+                    tokens,
+                );
+            }
         }
         if report.flow_limited_segments > 0 {
             ui.label(format!(
@@ -909,6 +945,7 @@ mod tests {
                     first_layer_nozzle_temperature_c: job.first_layer_nozzle_temperature_c,
                     flush_temperature_c: job.nozzle_temperature_c,
                     flush_volumetric_speed_mm3_s: 12.0,
+                    cost_per_kg_usd: None,
                 },
                 AmsSlot {
                     polymer_family: "PETG".into(),
@@ -918,6 +955,7 @@ mod tests {
                     first_layer_nozzle_temperature_c: 245.0,
                     flush_temperature_c: 245.0,
                     flush_volumetric_speed_mm3_s: 10.0,
+                    cost_per_kg_usd: None,
                 },
             ];
             let flush = BambuAms::default_flush_matrix(&slots);

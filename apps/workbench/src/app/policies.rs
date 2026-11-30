@@ -60,6 +60,134 @@ pub(super) fn fields(ui: &mut egui::Ui, intent: &mut ManufacturingIntent) {
         });
         ui.weak("Declared software limits; native admission and actual-program verification remain mandatory.");
     });
+    if let Some(profile) = intent.material_profile.as_mut() {
+        let price_label = profile
+            .selection
+            .cost_per_kg_usd
+            .map_or_else(|| "Unset".into(), |c| format!("${c:.2}/kg"));
+        egui::CollapsingHeader::new(format!("Filament cost · {price_label}"))
+            .id_salt("filament-cost-policy")
+            .show(ui, |ui| {
+                let mut enabled = profile.selection.cost_per_kg_usd.is_some();
+                if ui.checkbox(&mut enabled, "Estimate spool cost ($/kg)").changed() {
+                    profile.selection.cost_per_kg_usd = if enabled { Some(20.0) } else { None };
+                    if let JobWorkflow::CompleteMarlin { job } = &mut intent.printer.workflow
+                        && let Some(DeliveryPackage::BambuGcode3mf {
+                            ams: Some(ams), ..
+                        }) = &mut job.delivery
+                        && let Some(slot0) = ams.slots.first_mut()
+                    {
+                        slot0.cost_per_kg_usd = profile.selection.cost_per_kg_usd;
+                    }
+                }
+                if let Some(cost) = profile.selection.cost_per_kg_usd.as_mut() {
+                    ui::number(ui, "Spool price ($/kg)", cost, 0.5);
+                    *cost = cost.clamp(0.0, 100_000.0);
+                    if let JobWorkflow::CompleteMarlin { job } = &mut intent.printer.workflow
+                        && let Some(DeliveryPackage::BambuGcode3mf {
+                            ams: Some(ams), ..
+                        }) = &mut job.delivery
+                        && let Some(slot0) = ams.slots.first_mut()
+                    {
+                        slot0.cost_per_kg_usd = Some(*cost);
+                    }
+                }
+                ui.weak("Used with polymer density for weight and cost estimates; never alters slicing.");
+            });
+    }
+    if matches!(intent.printer.workflow, JobWorkflow::CompleteMarlin { .. }) {
+        let dialect = intent.printer.capabilities.output_dialect;
+        let pause_summary = if intent.recipe.layer_pauses.is_empty() {
+            "None".into()
+        } else {
+            format!("{} scheduled", intent.recipe.layer_pauses.len())
+        };
+        egui::CollapsingHeader::new(format!("Layer pauses · {pause_summary}"))
+            .id_salt("layer-pauses-policy")
+            .show(ui, |ui| {
+                let mut remove_idx = None;
+                for (i, pause) in intent.recipe.layer_pauses.iter().enumerate() {
+                    let kind_label = match pause.kind {
+                        LayerPauseKind::Pause => "Pause",
+                        LayerPauseKind::FilamentChange => "Swap",
+                    };
+                    let cmd = dialect.layer_pause_gcode(pause.kind).unwrap_or("—");
+                    ui.horizontal_wrapped(|ui| {
+                        let msg_suffix = pause
+                            .message
+                            .as_deref()
+                            .map_or_else(String::new, |m| format!(" · \"{m}\""));
+                        ui.label(format!(
+                            "Layer {} · {kind_label} ({cmd}){msg_suffix}",
+                            pause.layer_index + 1
+                        ));
+                        if ui.small_button("Remove").clicked() {
+                            remove_idx = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove_idx {
+                    intent.recipe.layer_pauses.remove(i);
+                }
+                let layer_id = ui.make_persistent_id("new-layer-pause-layer");
+                let kind_id = ui.make_persistent_id("new-layer-pause-kind");
+                let msg_id = ui.make_persistent_id("new-layer-pause-msg");
+                let mut new_layer_1based: u32 = ui
+                    .data_mut(|d| d.get_temp::<u32>(layer_id))
+                    .unwrap_or(2)
+                    .max(2);
+                let mut is_swap: bool = ui
+                    .data_mut(|d| d.get_temp::<bool>(kind_id))
+                    .unwrap_or(false);
+                let mut new_msg: String = ui
+                    .data_mut(|d| d.get_temp::<String>(msg_id))
+                    .unwrap_or_default();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Layer");
+                    ui.add(egui::DragValue::new(&mut new_layer_1based).range(2..=100_000));
+                    ui.selectable_value(&mut is_swap, false, "Pause");
+                    ui.selectable_value(&mut is_swap, true, "Swap");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Note");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut new_msg)
+                            .hint_text("Optional M117")
+                            .desired_width(96.0),
+                    );
+                    if ui.button("Add").clicked() {
+                        let trimmed = new_msg.trim();
+                        let pause = LayerPause {
+                            layer_index: new_layer_1based.saturating_sub(1),
+                            kind: if is_swap {
+                                LayerPauseKind::FilamentChange
+                            } else {
+                                LayerPauseKind::Pause
+                            },
+                            message: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                        };
+                        if pause.validate().is_ok() {
+                            intent
+                                .recipe
+                                .layer_pauses
+                                .retain(|lp| lp.layer_index != pause.layer_index);
+                            intent.recipe.layer_pauses.push(pause);
+                            intent
+                                .recipe
+                                .layer_pauses
+                                .sort_by_key(|lp| lp.layer_index);
+                            new_msg.clear();
+                        }
+                    }
+                });
+                ui.data_mut(|d| {
+                    d.insert_temp(layer_id, new_layer_1based);
+                    d.insert_temp(kind_id, is_swap);
+                    d.insert_temp(msg_id, new_msg);
+                });
+                ui.weak("Inserted right before the chosen layer starts (layer numbers are 1-based; layer 1 cannot be paused).");
+            });
+    }
     let infill_label = match intent.recipe.sparse_infill {
         SparseInfillPolicy::Fine => "Rectilinear",
         SparseInfillPolicy::Grid => "Grid",

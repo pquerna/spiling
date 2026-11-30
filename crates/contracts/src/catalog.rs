@@ -149,6 +149,11 @@ impl CatalogRecord {
             &original.declaration.hueforge_td_mm,
             source.declaration.hueforge_td_mm,
         );
+        update(
+            &mut proposed.declaration.cost_per_kg_usd,
+            &original.declaration.cost_per_kg_usd,
+            source.declaration.cost_per_kg_usd,
+        );
         proposed.catalog_origin = Some(Box::new(self.clone()));
         proposed.validate()?;
         Ok(proposed)
@@ -342,6 +347,7 @@ mod tests {
                 material_label: Some("PLA".into()),
                 diameter_mm: None,
                 hueforge_td_mm: Some(2.0),
+                cost_per_kg_usd: None,
             },
             srgb: [0, 128, 180],
         };

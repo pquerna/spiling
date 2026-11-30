@@ -1164,7 +1164,13 @@ impl Workbench {
                 if !report.verified {
                     ui.colored_label(ui.visuals().error_fg_color, "Verification failed");
                 }
-                self.job_headline(ui, report, &review.bundle.plan, &review.capture.record.hash);
+                self.job_headline(
+                    ui,
+                    &review.bundle.provenance.intent,
+                    report,
+                    &review.bundle.plan,
+                    &review.capture.record.hash,
+                );
                 super::review::support_inspection(
                     ui,
                     &review.bundle.plan.layers,
@@ -1272,6 +1278,76 @@ impl Workbench {
                         layer.z_mm - layer.lower_z_mm,
                         layer.paths.len()
                     ));
+                    if index >= 1
+                        && let (Some(current_intent), Some(hello)) =
+                            (m.intent.as_ref(), self.state.hello.as_ref())
+                        && matches!(
+                            current_intent.printer.workflow,
+                            JobWorkflow::CompleteMarlin { .. }
+                        )
+                    {
+                        let existing = current_intent
+                            .recipe
+                            .layer_pauses
+                            .iter()
+                            .find(|lp| lp.layer_index == index);
+                        let mut updated_pauses: Option<Vec<LayerPause>> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(lp) = existing {
+                                let label = match lp.kind {
+                                    LayerPauseKind::Pause => "Pause scheduled",
+                                    LayerPauseKind::FilamentChange => "Filament swap scheduled",
+                                };
+                                ui.weak(format!("{label} before layer {}", index + 1));
+                                if ui.small_button("Remove pause").clicked() {
+                                    let mut next = current_intent.recipe.layer_pauses.clone();
+                                    next.retain(|p| p.layer_index != index);
+                                    updated_pauses = Some(next);
+                                }
+                            } else {
+                                if ui
+                                    .small_button(format!("Pause at layer {}", index + 1))
+                                    .on_hover_text("Insert a verified pause right before this layer starts")
+                                    .clicked()
+                                {
+                                    let mut next = current_intent.recipe.layer_pauses.clone();
+                                    next.push(LayerPause {
+                                        layer_index: index,
+                                        kind: LayerPauseKind::Pause,
+                                        message: None,
+                                    });
+                                    next.sort_by_key(|p| p.layer_index);
+                                    updated_pauses = Some(next);
+                                }
+                                if ui
+                                    .small_button(format!("Swap filament at layer {}", index + 1))
+                                    .on_hover_text("Insert a verified manual filament change right before this layer starts")
+                                    .clicked()
+                                {
+                                    let mut next = current_intent.recipe.layer_pauses.clone();
+                                    next.push(LayerPause {
+                                        layer_index: index,
+                                        kind: LayerPauseKind::FilamentChange,
+                                        message: None,
+                                    });
+                                    next.sort_by_key(|p| p.layer_index);
+                                    updated_pauses = Some(next);
+                                }
+                            }
+                        });
+                        if let Some(pauses) = updated_pauses {
+                            let mut next_intent = (**current_intent).clone();
+                            next_intent.recipe.layer_pauses = pauses;
+                            if next_intent.validate().is_ok() {
+                                self.queued_manufacturing = Some(ManufacturingCommand::SetIntent {
+                                    layout_id: project.layout_id.clone(),
+                                    session_id: hello.session_id.clone(),
+                                    base_revision: project.revision,
+                                    intent: Arc::new(next_intent),
+                                });
+                            }
+                        }
+                    }
                 }
                 ui.add_space(6.0);
                 egui::CollapsingHeader::new("Details")
@@ -1281,7 +1357,7 @@ impl Workbench {
                             "Software verification: {}",
                             if report.verified { "Passed" } else { "Failed" }
                         ));
-                        self.job_summary(ui, report);
+                        self.job_summary(ui, &review.bundle.provenance.intent, report);
                         ui.label(format!(
                             "{} deposition · {} travel segments",
                             report.deposition_segments, report.travel_segments

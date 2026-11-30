@@ -256,6 +256,19 @@ fn emit_body(
                         survey.layer(index, &mut program).map_err(limit)?;
                     }
                 }
+                Event::LayerPause(pause_index) => {
+                    let pause = &intent.recipe.layer_pauses[pause_index];
+                    if let Some(msg) = &pause.message {
+                        writeln!(program, "M117 {msg}").map_err(limit)?;
+                    }
+                    let gcode = dialect.layer_pause_gcode(pause.kind).ok_or_else(|| {
+                        error(
+                            ManufacturingErrorCode::UnsupportedCapability,
+                            "output dialect does not support declared layer pauses",
+                        )
+                    })?;
+                    writeln!(program, "{gcode}").map_err(limit)?;
+                }
                 Event::Barrier => program.write_str("M400\n").map_err(limit)?,
                 Event::HotendTarget(tool, temperature) => {
                     writeln!(program, "M104 T{tool} S{temperature:.1}").map_err(limit)?

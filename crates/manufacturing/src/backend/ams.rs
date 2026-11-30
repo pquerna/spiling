@@ -402,7 +402,12 @@ pub(crate) fn emit_switch(
             "program write failed",
         )
     };
-    let series = job.bambu_series().unwrap_or(BambuSeries::A1);
+    let series = job.bambu_series().ok_or_else(|| {
+        error(
+            ManufacturingErrorCode::InvalidSpecification,
+            "Bambu AMS switch requires a declared Bambu printer series",
+        )
+    })?;
     let mini = job.bambu_model_id() == Some("N1");
     let incoming = &ams.slots[usize::from(to)];
     let flush_temp = ams.flush_temperature_c(from, to);

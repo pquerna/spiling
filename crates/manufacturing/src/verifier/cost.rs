@@ -243,6 +243,14 @@ impl PrintTimeEstimate {
                 self.acceleration = accel;
                 Ok(())
             }
+            Command::PauseMarlin
+            | Command::PausePrusa
+            | Command::PauseKlipper
+            | Command::FilamentChange
+            | Command::PauseBambu => {
+                self.stop();
+                Ok(())
+            }
             _ => Ok(()),
         }
     }

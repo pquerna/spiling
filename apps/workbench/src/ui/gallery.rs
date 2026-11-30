@@ -443,6 +443,7 @@ fn acquisition(ui: &mut Ui) {
                     material_label: Some("PLA".into()),
                     diameter_mm: None,
                     hueforge_td_mm: Some(2.1),
+                    cost_per_kg_usd: None,
                 },
                 srgb: [0, 128, 180],
             };

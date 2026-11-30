@@ -164,13 +164,29 @@ pub fn prepare_bambu_lan_submission(
             "cannot deliver an empty .gcode.3mf package",
         ));
     }
-    let ams = match &intent.printer.workflow {
-        JobWorkflow::CompleteMarlin { job } => job.bambu_ams(),
-        _ => None,
+    let (bed_type, ams) = match &intent.printer.workflow {
+        JobWorkflow::CompleteMarlin { job } => {
+            let bed_type = match &job.delivery {
+                Some(DeliveryPackage::BambuGcode3mf { plate, .. }) => plate.identifier(),
+                None => "auto",
+            };
+            (bed_type, job.bambu_ams())
+        }
+        _ => ("auto", None),
     };
     let use_ams = ams.is_some();
-    let ams_mapping: Vec<u8> = match ams {
-        Some(a) => (0..a.slots.len() as u8).collect(),
+    let ams_mapping: Vec<i32> = match ams {
+        Some(a) => (0..a.slots.len())
+            .map(|slot_idx| {
+                let active = slot_idx == 0
+                    || verification
+                        .ams
+                        .as_ref()
+                        .and_then(|rep| rep.slots.get(slot_idx))
+                        .is_none_or(|acct| acct.total_filament_length_mm() > 0.0);
+                if active { slot_idx as i32 } else { -1 }
+            })
+            .collect(),
         None => vec![0],
     };
     let payload_md5 = md5_hex(package_bytes);
@@ -189,7 +205,7 @@ pub fn prepare_bambu_lan_submission(
             "url": format!("ftp://{filename}"),
             "md5": payload_md5,
             "timelapse": target.timelapse,
-            "bed_type": "auto",
+            "bed_type": bed_type,
             "bed_leveling": target.bed_leveling,
             "flow_cali": target.flow_cali,
             "vibration_cali": target.vibration_cali,
@@ -1901,5 +1917,134 @@ mod tests {
         let _ = server.join();
         assert_eq!(receipt.outcome, SubmissionOutcome::Refused);
         assert!(!receipt.print_started);
+    }
+
+    #[test]
+    fn bambu_lan_submission_derives_bed_type_and_active_ams_mapping() {
+        let mut intent = bambu_intent();
+        if let JobWorkflow::CompleteMarlin { job } = &mut intent.printer.workflow {
+            let slots = vec![
+                AmsSlot {
+                    polymer_family: "PLA".into(),
+                    display_srgb: Some([0x1F, 0x4E, 0x79]),
+                    filament_diameter_mm: 1.75,
+                    nozzle_temperature_c: job.nozzle_temperature_c,
+                    first_layer_nozzle_temperature_c: job.first_layer_nozzle_temperature_c,
+                    flush_temperature_c: job
+                        .nozzle_temperature_c
+                        .max(job.first_layer_nozzle_temperature_c),
+                    flush_volumetric_speed_mm3_s: 12.0,
+                    cost_per_kg_usd: Some(20.0),
+                },
+                AmsSlot {
+                    polymer_family: "PLA".into(),
+                    display_srgb: Some([0xFF, 0x00, 0x00]),
+                    filament_diameter_mm: 1.75,
+                    nozzle_temperature_c: job.nozzle_temperature_c,
+                    first_layer_nozzle_temperature_c: job.first_layer_nozzle_temperature_c,
+                    flush_temperature_c: job
+                        .nozzle_temperature_c
+                        .max(job.first_layer_nozzle_temperature_c),
+                    flush_volumetric_speed_mm3_s: 12.0,
+                    cost_per_kg_usd: Some(22.0),
+                },
+                AmsSlot {
+                    polymer_family: "PETG".into(),
+                    display_srgb: Some([0x00, 0xAA, 0x55]),
+                    filament_diameter_mm: 1.75,
+                    nozzle_temperature_c: 245.0,
+                    first_layer_nozzle_temperature_c: 245.0,
+                    flush_temperature_c: 245.0,
+                    flush_volumetric_speed_mm3_s: 10.0,
+                    cost_per_kg_usd: Some(25.0),
+                },
+            ];
+            let flush = BambuAms::default_flush_matrix(&slots);
+            job.enable_bambu_ams(BambuAms {
+                slots,
+                support_slot: None,
+                support_interface_slot: Some(2),
+                occurrence_slots: Vec::new(),
+                flush_volumes_mm3: flush,
+                prime_tower: None,
+                flush_into_infill: false,
+                flush_into_support: false,
+            })
+            .unwrap();
+        }
+        let mut report = verified_report();
+        report.ams = Some(AmsVerification {
+            change_count: 1,
+            sequence: vec![0, 2],
+            slots: vec![
+                AmsSlotAccounting {
+                    slot: 0,
+                    model_filament_length_mm: 500.0,
+                    support_filament_length_mm: 0.0,
+                    adhesion_filament_length_mm: 0.0,
+                    priming_filament_length_mm: 10.0,
+                    flush_filament_length_mm: 0.0,
+                    tower_filament_length_mm: 0.0,
+                    used_for_object: true,
+                    used_for_support: false,
+                },
+                AmsSlotAccounting {
+                    slot: 1,
+                    model_filament_length_mm: 0.0,
+                    support_filament_length_mm: 0.0,
+                    adhesion_filament_length_mm: 0.0,
+                    priming_filament_length_mm: 0.0,
+                    flush_filament_length_mm: 0.0,
+                    tower_filament_length_mm: 0.0,
+                    used_for_object: false,
+                    used_for_support: false,
+                },
+                AmsSlotAccounting {
+                    slot: 2,
+                    model_filament_length_mm: 0.0,
+                    support_filament_length_mm: 120.0,
+                    adhesion_filament_length_mm: 0.0,
+                    priming_filament_length_mm: 0.0,
+                    flush_filament_length_mm: 30.0,
+                    tower_filament_length_mm: 0.0,
+                    used_for_object: false,
+                    used_for_support: true,
+                },
+            ],
+            total_flush_filament_length_mm: 30.0,
+            total_tower_filament_length_mm: 0.0,
+            tower_layers: 0,
+            tower_deposition_segments: 0,
+            tower_travel_segments: 0,
+        });
+        let target = BambuLanTarget {
+            host: "192.168.1.42".into(),
+            serial: "01P00A123456789".into(),
+            ftps_port: 990,
+            mqtt_port: 8883,
+            start_print: true,
+            bed_leveling: true,
+            flow_cali: true,
+            vibration_cali: false,
+            timelapse: false,
+            tls_cert_sha256: None,
+        };
+        let sub = prepare_bambu_lan_submission(
+            &target,
+            &intent,
+            &report,
+            "ams_part.gcode.3mf",
+            b"PK\x03\x04fake",
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&sub.mqtt_payload_json).unwrap();
+        // X1C stock plate is Textured PEI -> "textured_plate" (not hardcoded "auto").
+        assert_eq!(parsed["print"]["bed_type"], "textured_plate");
+        assert_eq!(parsed["print"]["use_ams"], true);
+        // Slot 1 had zero filament, so its mapping is -1 while active slots 0 & 2 map to 0 & 2.
+        assert_eq!(
+            parsed["print"]["ams_mapping"],
+            serde_json::json!([0, -1, 2])
+        );
     }
 }

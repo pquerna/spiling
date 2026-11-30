@@ -42,6 +42,10 @@ pub struct AmsSlot {
     pub flush_temperature_c: f64,
     /// Declared volumetric flow rate during chute flushing (mm³/s).
     pub flush_volumetric_speed_mm3_s: f64,
+    /// Optional declared filament spool cost in USD per kilogram (metadata only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cost_per_kg_usd: Option<f64>,
 }
 
 impl AmsSlot {
@@ -99,6 +103,14 @@ impl AmsSlot {
         {
             return Err(invalid(
                 "AMS slot flush volumetric speed must lie in 0.5..=100.0 mm^3/s",
+            ));
+        }
+        if self
+            .cost_per_kg_usd
+            .is_some_and(|v| !v.is_finite() || !(0.0..=100_000.0).contains(&v))
+        {
+            return Err(invalid(
+                "AMS slot cost per kg must be finite and in 0..=100000 USD",
             ));
         }
         Ok(())
@@ -719,6 +731,10 @@ impl ManufacturingIntent {
             .material_profile
             .as_ref()
             .and_then(|p| p.selection.display_srgb);
+        let primary_cost_per_kg = resolved
+            .material_profile
+            .as_ref()
+            .and_then(|p| p.selection.cost_per_kg_usd);
         let primary_flush_flow = resolved
             .effective_max_volumetric_flow_mm3_s()
             .clamp(0.5, 12.0);
@@ -732,6 +748,7 @@ impl ManufacturingIntent {
                 .nozzle_temperature_c
                 .max(job.first_layer_nozzle_temperature_c),
             flush_volumetric_speed_mm3_s: primary_flush_flow,
+            cost_per_kg_usd: primary_cost_per_kg,
         };
         let mut slots = Vec::with_capacity(slot_count);
         slots.push(slot0.clone());
@@ -926,6 +943,7 @@ mod tests {
                 first_layer_nozzle_temperature_c: first_c,
                 flush_temperature_c: primary_c.max(first_c),
                 flush_volumetric_speed_mm3_s: 12.0,
+                cost_per_kg_usd: None,
             },
             AmsSlot {
                 polymer_family: "PETG".into(),
@@ -935,6 +953,7 @@ mod tests {
                 first_layer_nozzle_temperature_c: 245.0,
                 flush_temperature_c: 245.0,
                 flush_volumetric_speed_mm3_s: 10.0,
+                cost_per_kg_usd: None,
             },
         ]
     }
@@ -1056,6 +1075,7 @@ mod tests {
                 scarf_seam: ScarfSeamPolicy::Disabled,
                 compensation: DimensionalCompensation::default(),
                 face_rules: Vec::new(),
+                layer_pauses: Vec::new(),
                 first_layer_height_mm: None,
                 skirt: None,
                 brim: None,

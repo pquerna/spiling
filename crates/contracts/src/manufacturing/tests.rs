@@ -1224,6 +1224,7 @@ fn intent() -> ManufacturingIntent {
             scarf_seam: ScarfSeamPolicy::Disabled,
             compensation: DimensionalCompensation::default(),
             face_rules: Vec::new(),
+            layer_pauses: Vec::new(),
             first_layer_height_mm: None,
             skirt: None,
             brim: None,
@@ -5345,4 +5346,103 @@ fn stored_bundles_pack_plan_arena_v2_and_refuse_v1_or_damaged_sections() {
         decode_bundle(&smuggled).unwrap_err().code,
         ManufacturingErrorCode::CorruptArtifact
     );
+}
+
+#[test]
+fn filament_weight_and_cost_estimates_match_polymer_densities_and_handle_unknowns() {
+    assert_eq!(polymer_density_g_cm3("PLA"), Some(1.24));
+    assert_eq!(polymer_density_g_cm3("petg"), Some(1.27));
+    assert_eq!(polymer_density_g_cm3("PA-CF"), Some(1.20));
+    assert_eq!(polymer_density_g_cm3("unobtanium"), None);
+
+    let mut intent = intent();
+    intent.recipe.filament_diameter_mm = 1.75;
+    intent.recipe.material_id = "generic.pla".into();
+    let report = VerificationReport {
+        job_time: None,
+        layer_height: LayerHeightAssessment {
+            policy: LayerHeightPolicy::Preferred,
+            requested_mm: 0.2,
+            selected_mm: 0.2,
+            reason: LayerHeightReason::Requested,
+            realized_min_mm: 0.2,
+            realized_max_mm: 0.2,
+            layer_count: 1,
+            differing_layer_count: 0,
+            first_differing_layer: None,
+        },
+        verified: true,
+        coverage: Vec::new(),
+        limitations: Vec::new(),
+        deposition_segments: 10,
+        travel_segments: 2,
+        deposited_volume_mm3: 2405.28,
+        filament_length_mm: 1000.0,
+        max_position_error_mm: 0.0,
+        max_extrusion_error_mm: 0.0,
+        lifecycle_motion_count: 2,
+        priming_filament_length_mm: 100.0,
+        support_deposition_segments: 0,
+        support_deposited_volume_mm3: 0.0,
+        support_filament_length_mm: 0.0,
+        adhesion_deposition_segments: 0,
+        adhesion_filament_length_mm: 0.0,
+        retraction_count: 0,
+        retracted_filament_mm: 0.0,
+        routing: None,
+        flow_limited_segments: 0,
+        cooling_slowed_layers: 0,
+        minimum_cooling_scale: 1.0,
+        estimated_seconds: Some(60.0),
+        ams: None,
+    };
+
+    let est = estimate_filament_mass(&intent, &report);
+    let expected_g = filament_mass_g(1100.0, 1.75, 1.24);
+    assert_eq!(est.density_g_cm3, Some(1.24));
+    assert!((est.total_weight_g.unwrap() - expected_g).abs() < 1e-9);
+    assert_eq!(est.estimated_cost_usd, None);
+
+    // Unrecognized polymer never invents a density or mass.
+    let mut unknown = intent.clone();
+    unknown.recipe.material_id = "mystery-resin-x".into();
+    let est_unknown = estimate_filament_mass(&unknown, &report);
+    assert_eq!(est_unknown.density_g_cm3, None);
+    assert_eq!(est_unknown.total_weight_g, None);
+    assert_eq!(est_unknown.estimated_cost_usd, None);
+
+    // MaterialProfileSelection with cost_per_kg_usd computes exact USD cost.
+    let mut priced = intent.clone();
+    let profile = generic_material_profiles()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.material.polymer_family == "PLA" && (p.nozzle_diameter_mm - 0.4).abs() < 1e-6)
+        .unwrap();
+    priced.material_profile = Some(ResolvedMaterialProfile {
+        resolver_version: MATERIAL_RESOLVER_VERSION,
+        selection: MaterialProfileSelection {
+            setup: MaterialToolSetup {
+                hotend_id: profile.hotend_id.clone(),
+                nozzle_material: profile.nozzle_material.clone(),
+                abrasion_resistant_nozzle: false,
+                cooling_configuration_id: profile.cooling_configuration_id.clone(),
+                extruder_drive: ExtruderDrive::DirectDrive,
+            },
+            profile,
+            overrides: MaterialProfileOverrides {
+                nozzle_temperature_c: None,
+                bed_temperature_c: None,
+                print_speed_mm_s: None,
+                flow_multiplier: None,
+                process: None,
+                first_layer_nozzle_temperature_c: None,
+                first_layer_bed_temperature_c: None,
+            },
+            display_srgb: None,
+            cost_per_kg_usd: Some(25.0),
+        },
+    });
+    let est_priced = estimate_filament_mass(&priced, &report);
+    let expected_cost = expected_g * 25.0 / 1000.0;
+    assert!((est_priced.estimated_cost_usd.unwrap() - expected_cost).abs() < 1e-9);
 }

@@ -120,6 +120,11 @@ pub struct MaterialProfileSelection {
     /// filament's explicit sRGB appearance for delivery metadata; never
     /// influences manufacturing geometry or optical calibration).
     pub display_srgb: Option<[u8; 3]>,
+    /// Optional declared filament spool cost in USD per kilogram (metadata only;
+    /// never influences manufacturing geometry or process settings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cost_per_kg_usd: Option<f64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -132,6 +137,14 @@ impl MaterialProfileSelection {
         self.profile.validate()?;
         self.setup.validate()?;
         self.overrides.validate()?;
+        if self
+            .cost_per_kg_usd
+            .is_some_and(|v| !v.is_finite() || !(0.0..=100_000.0).contains(&v))
+        {
+            return Err(invalid(
+                "filament cost per kg must be finite and in 0..=100000 USD",
+            ));
+        }
         let p = &self.profile;
         let m = &p.material;
         if m.requires_abrasion_resistant_nozzle && !self.setup.abrasion_resistant_nozzle {
@@ -418,6 +431,275 @@ pub fn generic_material_profiles() -> Result<Vec<MaterialProcessProfile>, String
         profile.validate().map_err(|e| e.to_string())?;
     }
     Ok(profiles)
+}
+
+/// Generic polymer filament density in g/cm³ for recognized polymer families.
+/// Single source of truth shared by delivery packaging, CLI reporting, and
+/// workbench cost/weight estimates. Returns `None` for unrecognized polymers
+/// rather than inventing a density.
+pub fn polymer_density_g_cm3(family: &str) -> Option<f64> {
+    let normalized = family.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "pla" => Some(1.24),
+        "pla-cf" | "pla-gf" => Some(1.29),
+        "petg" => Some(1.27),
+        "petg-cf" => Some(1.29),
+        "abs" => Some(1.04),
+        "asa" => Some(1.04),
+        "tpu" => Some(1.24),
+        "pa" => Some(1.14),
+        "pa-cf" => Some(1.20),
+        "pc" => Some(1.20),
+        "pva" => Some(1.23),
+        "hips" => Some(1.04),
+        _ => generic_polymer_family(&normalized).and_then(|canonical| match canonical {
+            "PLA" => Some(1.24),
+            "PETG" => Some(1.27),
+            "PETG-CF" => Some(1.29),
+            "ABS" => Some(1.04),
+            "ASA" => Some(1.04),
+            "TPU" => Some(1.24),
+            "PA" => Some(1.14),
+            "PA-CF" => Some(1.20),
+            "PC" => Some(1.20),
+            "PVA" => Some(1.23),
+            "HIPS" => Some(1.04),
+            _ => None,
+        }),
+    }
+}
+
+/// Convert linear filament length (mm) to mass (grams) for a cylindrical
+/// filament of `diameter_mm` and `density_g_cm3`.
+pub fn filament_mass_g(length_mm: f64, diameter_mm: f64, density_g_cm3: f64) -> f64 {
+    let area_mm2 = std::f64::consts::PI * (diameter_mm * 0.5).powi(2);
+    length_mm * area_mm2 * density_g_cm3 / 1000.0
+}
+
+impl MaterialDefinition {
+    /// Generic density (g/cm³) for this material's polymer family and filler,
+    /// or `None` if unrecognized.
+    pub fn density_g_cm3(&self) -> Option<f64> {
+        if let Some(filler) = &self.filler {
+            let fam = self.polymer_family.trim().to_ascii_lowercase();
+            match (fam.as_str(), filler.kind) {
+                ("petg", MaterialFillerKind::CarbonFiber) => return Some(1.29),
+                ("pa", MaterialFillerKind::CarbonFiber) => return Some(1.20),
+                ("pla", MaterialFillerKind::CarbonFiber | MaterialFillerKind::GlassFiber) => {
+                    return Some(1.29);
+                }
+                _ => {}
+            }
+        }
+        polymer_density_g_cm3(&self.polymer_family)
+    }
+}
+
+/// Per-slot or per-tool filament mass and optional cost estimate.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FilamentSlotMassEstimate {
+    pub slot: u8,
+    pub polymer_family: String,
+    pub length_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub density_g_cm3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub weight_g: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cost_per_kg_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cost_usd: Option<f64>,
+}
+
+/// Authoritative filament length, mass (g), and optional cost ($) summary
+/// derived from a verified [`VerificationReport`] and its [`ManufacturingIntent`].
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FilamentMassEstimate {
+    pub total_length_mm: f64,
+    pub part_length_mm: f64,
+    pub support_length_mm: f64,
+    pub adhesion_length_mm: f64,
+    pub priming_length_mm: f64,
+    pub ams_extra_length_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub density_g_cm3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub total_weight_g: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub part_weight_g: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub support_weight_g: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub adhesion_weight_g: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub priming_weight_g: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ams_extra_weight_g: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cost_per_kg_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub estimated_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<FilamentSlotMassEstimate>,
+}
+
+/// Compute filament weight (g) and optional cost ($) from a verified report
+/// and its intent using the shared polymer density table.
+pub fn estimate_filament_mass(
+    intent: &ManufacturingIntent,
+    report: &VerificationReport,
+) -> FilamentMassEstimate {
+    let ams_extra_length_mm = report.ams.as_ref().map_or(0.0, |ams| {
+        ams.total_flush_filament_length_mm + ams.total_tower_filament_length_mm
+    });
+    let total_length_mm = report.filament_length_mm
+        + report.support_filament_length_mm
+        + report.adhesion_filament_length_mm
+        + report.priming_filament_length_mm
+        + ams_extra_length_mm;
+
+    let primary_density = intent
+        .material_profile
+        .as_ref()
+        .and_then(|p| p.selection.profile.material.density_g_cm3())
+        .or_else(|| polymer_density_g_cm3(&intent.recipe.material_id));
+    let primary_cost_per_kg = intent
+        .material_profile
+        .as_ref()
+        .and_then(|p| p.selection.cost_per_kg_usd);
+
+    // Bambu AMS multi-slot exact accounting (per-slot diameter, density & price).
+    if let (JobWorkflow::CompleteMarlin { job }, Some(ams_report)) =
+        (&intent.printer.workflow, &report.ams)
+        && let Some(ams) = job.bambu_ams()
+    {
+        let mut slots = Vec::new();
+        let mut all_weights_known = true;
+        let mut any_cost_known = false;
+        let mut all_costs_known = true;
+        let mut total_weight = 0.0;
+        let mut part_weight = 0.0;
+        let mut support_weight = 0.0;
+        let mut adhesion_weight = 0.0;
+        let mut priming_weight = 0.0;
+        let mut ams_extra_weight = 0.0;
+        let mut total_cost = 0.0;
+
+        for (idx, slot) in ams.slots.iter().enumerate() {
+            let Some(acct) = ams_report.slots.get(idx) else {
+                continue;
+            };
+            let length_mm = acct.total_filament_length_mm();
+            if idx != 0 && length_mm <= 0.0 {
+                continue;
+            }
+            let density = polymer_density_g_cm3(&slot.polymer_family);
+            let slot_cost_per_kg = slot
+                .cost_per_kg_usd
+                .or_else(|| (idx == 0).then_some(primary_cost_per_kg).flatten());
+            let weight_g =
+                density.map(|d| filament_mass_g(length_mm, slot.filament_diameter_mm, d));
+            if let Some(d) = density {
+                let d_mm = slot.filament_diameter_mm;
+                total_weight += filament_mass_g(length_mm, d_mm, d);
+                part_weight += filament_mass_g(acct.model_filament_length_mm, d_mm, d);
+                support_weight += filament_mass_g(acct.support_filament_length_mm, d_mm, d);
+                adhesion_weight += filament_mass_g(acct.adhesion_filament_length_mm, d_mm, d);
+                priming_weight += filament_mass_g(acct.priming_filament_length_mm, d_mm, d);
+                ams_extra_weight += filament_mass_g(
+                    acct.flush_filament_length_mm + acct.tower_filament_length_mm,
+                    d_mm,
+                    d,
+                );
+            } else {
+                all_weights_known = false;
+            }
+            let cost_usd = match (weight_g, slot_cost_per_kg) {
+                (Some(g), Some(rate)) => {
+                    any_cost_known = true;
+                    let c = g * rate / 1000.0;
+                    total_cost += c;
+                    Some(c)
+                }
+                _ => {
+                    all_costs_known = false;
+                    None
+                }
+            };
+            slots.push(FilamentSlotMassEstimate {
+                slot: idx as u8,
+                polymer_family: slot.polymer_family.clone(),
+                length_mm,
+                density_g_cm3: density,
+                weight_g,
+                cost_per_kg_usd: slot_cost_per_kg,
+                cost_usd,
+            });
+        }
+        return FilamentMassEstimate {
+            total_length_mm,
+            part_length_mm: report.filament_length_mm,
+            support_length_mm: report.support_filament_length_mm,
+            adhesion_length_mm: report.adhesion_filament_length_mm,
+            priming_length_mm: report.priming_filament_length_mm,
+            ams_extra_length_mm,
+            density_g_cm3: primary_density,
+            total_weight_g: all_weights_known.then_some(total_weight),
+            part_weight_g: all_weights_known.then_some(part_weight),
+            support_weight_g: all_weights_known.then_some(support_weight),
+            adhesion_weight_g: all_weights_known.then_some(adhesion_weight),
+            priming_weight_g: all_weights_known.then_some(priming_weight),
+            ams_extra_weight_g: all_weights_known.then_some(ams_extra_weight),
+            cost_per_kg_usd: primary_cost_per_kg,
+            estimated_cost_usd: (all_weights_known && any_cost_known && all_costs_known)
+                .then_some(total_cost),
+            slots,
+        };
+    }
+
+    // Single-extruder / diagnostic / fixed-dual fallback using recipe diameter & primary polymer.
+    let d_mm = intent.recipe.filament_diameter_mm;
+    let total_weight_g = primary_density.map(|d| filament_mass_g(total_length_mm, d_mm, d));
+    let estimated_cost_usd = match (total_weight_g, primary_cost_per_kg) {
+        (Some(g), Some(rate)) => Some(g * rate / 1000.0),
+        _ => None,
+    };
+    FilamentMassEstimate {
+        total_length_mm,
+        part_length_mm: report.filament_length_mm,
+        support_length_mm: report.support_filament_length_mm,
+        adhesion_length_mm: report.adhesion_filament_length_mm,
+        priming_length_mm: report.priming_filament_length_mm,
+        ams_extra_length_mm,
+        density_g_cm3: primary_density,
+        total_weight_g,
+        part_weight_g: primary_density.map(|d| filament_mass_g(report.filament_length_mm, d_mm, d)),
+        support_weight_g: primary_density
+            .map(|d| filament_mass_g(report.support_filament_length_mm, d_mm, d)),
+        adhesion_weight_g: primary_density
+            .map(|d| filament_mass_g(report.adhesion_filament_length_mm, d_mm, d)),
+        priming_weight_g: primary_density
+            .map(|d| filament_mass_g(report.priming_filament_length_mm, d_mm, d)),
+        ams_extra_weight_g: primary_density.map(|d| filament_mass_g(ams_extra_length_mm, d_mm, d)),
+        cost_per_kg_usd: primary_cost_per_kg,
+        estimated_cost_usd,
+        slots: Vec::new(),
+    }
 }
 
 /// The polymer family a free-text material label names, when a generic

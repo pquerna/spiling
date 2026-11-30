@@ -356,6 +356,7 @@ mod tests {
                         first_layer_nozzle_temperature_c: 220.0,
                         flush_temperature_c: 220.0,
                         flush_volumetric_speed_mm3_s: 12.0,
+                        cost_per_kg_usd: None,
                     },
                     AmsSlot {
                         polymer_family: "PETG".into(),
@@ -365,6 +366,7 @@ mod tests {
                         first_layer_nozzle_temperature_c: 245.0,
                         flush_temperature_c: 245.0,
                         flush_volumetric_speed_mm3_s: 10.0,
+                        cost_per_kg_usd: None,
                     },
                 ],
                 support_slot: None,

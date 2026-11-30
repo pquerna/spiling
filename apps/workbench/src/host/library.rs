@@ -485,6 +485,10 @@ impl Actor {
                     .selected
                     .as_ref()
                     .and_then(|(_, selected)| selected.definition.declared_display_srgb());
+                let cost_per_kg_usd = selection
+                    .selected
+                    .as_ref()
+                    .and_then(|(_, selected)| selected.definition.declaration.cost_per_kg_usd);
                 let setup = self
                     .state
                     .manufacturing
@@ -526,6 +530,7 @@ impl Actor {
                                 first_layer_bed_temperature_c: None,
                             },
                             display_srgb,
+                            cost_per_kg_usd,
                         },
                     }));
                 self.state.message =

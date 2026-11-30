@@ -14,6 +14,7 @@ impl TryFrom<rpc::FilamentDeclaration> for FilamentDeclaration {
             material_label: v.material_label,
             diameter_mm: v.diameter_mm,
             hueforge_td_mm: v.hueforge_td_mm,
+            cost_per_kg_usd: v.cost_per_kg_usd,
         };
         d.validate()?;
         Ok(d)
@@ -28,6 +29,7 @@ impl TryFrom<FilamentDeclaration> for rpc::FilamentDeclaration {
             material_label: v.material_label,
             diameter_mm: v.diameter_mm,
             hueforge_td_mm: v.hueforge_td_mm,
+            cost_per_kg_usd: v.cost_per_kg_usd,
         })
     }
 }

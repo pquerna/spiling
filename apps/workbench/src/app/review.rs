@@ -335,6 +335,19 @@ pub(super) fn details(ui: &mut egui::Ui, review: &crate::manufacture::Review) {
         }
     });
     ui.collapsing("Actual accounting",|ui|{
+        let mass = estimate_filament_mass(&review.bundle.provenance.intent, report);
+        if let Some(total_g) = mass.total_weight_g {
+            let cost_str = mass
+                .estimated_cost_usd
+                .map_or_else(String::new, |c| format!(" · ${c:.2}"));
+            let density_str = mass
+                .density_g_cm3
+                .map_or_else(String::new, |d| format!(" ({d:.2} g/cm³)"));
+            ui.label(format!(
+                "Total filament: {total_g:.2} g · {:.2} m{cost_str}{density_str}",
+                mass.total_length_mm / 1000.0
+            ));
+        }
         ui.label(format!("Object: {} strokes · {:.4} mm³ · {:.4} mm filament",report.deposition_segments,report.deposited_volume_mm3,report.filament_length_mm));
         ui.label(format!("Support: {} strokes · {:.4} mm³ · {:.4} mm filament",report.support_deposition_segments,report.support_deposited_volume_mm3,report.support_filament_length_mm));
         if report.adhesion_deposition_segments>0 {ui.label(format!("Skirt/brim: {} strokes · {:.4} mm filament",report.adhesion_deposition_segments,report.adhesion_filament_length_mm));}
@@ -360,8 +373,17 @@ pub(super) fn details(ui: &mut egui::Ui, review: &crate::manufacture::Review) {
                 let family = ams_cfg
                     .and_then(|c| c.slots.get(usize::from(slot.slot)))
                     .map_or("filament", |s| s.polymer_family.as_str());
+                let mass_suffix = mass
+                    .slots
+                    .iter()
+                    .find(|s| s.slot == slot.slot)
+                    .and_then(|s| s.weight_g.map(|g| (g, s.cost_usd)))
+                    .map_or_else(String::new, |(g, cost)| match cost {
+                        Some(c) => format!(" ({g:.2} g · ${c:.2})"),
+                        None => format!(" ({g:.2} g)"),
+                    });
                 ui.label(format!(
-                    "AMS slot {} ({family}): {:.2} mm total (object {:.2}, support {:.2}, flush {:.2}, tower {:.2})",
+                    "AMS slot {} ({family}): {:.2} mm{mass_suffix} total (object {:.2}, support {:.2}, flush {:.2}, tower {:.2})",
                     usize::from(slot.slot) + 1,
                     slot.total_filament_length_mm(),
                     slot.model_filament_length_mm,

@@ -136,7 +136,7 @@ message LibraryHardware {LibraryIdentity identity=1;HardwareLibrary hardware=2;}
 message HardwareCatalog {repeated HardwareModelDefinition models=1;repeated HardwareSetupDefinition setups=2;repeated PlateDefinition plates=3;}
 
 enum CatalogKind { CATALOG_KIND_UNSPECIFIED=0; CATALOG_FILAMENT=1; CATALOG_PRINTER=2; }
-message FilamentDeclaration { optional string brand=1; optional string material_label=2; optional double diameter_mm=3; optional double hueforge_td_mm=4; }
+message FilamentDeclaration { optional string brand=1; optional string material_label=2; optional double diameter_mm=3; optional double hueforge_td_mm=4; optional double cost_per_kg_usd=5; }
 message CatalogOrigin { string provider=1; string id=2; string revision=3; string snapshot=4; string content=5; string url=6; }
 message CatalogFilament { string name=1; FilamentDeclaration declaration=2; bytes srgb=3; }
 message CatalogPrinter { string manufacturer=1; string model=2; repeated string aliases=3; Vec3 volume_mm=4; string source_url=5; }

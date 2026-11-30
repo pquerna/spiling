@@ -243,6 +243,87 @@ enum Command {
     HotendOffset,
     /// G2 (clockwise) or G3: a horizontal circular deposition.
     Arc(bool),
+    /// `M117 <text>`: operator display message before a layer pause.
+    DisplayMessage,
+    /// `M0`: Marlin single-extruder pause.
+    PauseMarlin,
+    /// `M601`: Prusa Buddy firmware pause.
+    PausePrusa,
+    /// `PAUSE`: Klipper pause macro.
+    PauseKlipper,
+    /// `M600`: Marlin/Prusa/Klipper manual filament change.
+    FilamentChange,
+    /// `M400 U1`: Bambu Lab firmware pause / manual filament swap.
+    PauseBambu,
+}
+
+fn verify_display_message_line(
+    decoded: &Decoded,
+    line: &str,
+    pause: &LayerPause,
+) -> Result<(), ManufacturingError> {
+    let Some(expected_msg) = &pause.message else {
+        return Err(failed(
+            "unexpected M117 display message without declared pause message",
+        ));
+    };
+    if decoded.command != Command::DisplayMessage {
+        return Err(failed(format!(
+            "expected M117 display message before layer {} pause",
+            pause.layer_index
+        )));
+    }
+    let code = line.split_once(';').map_or(line, |(c, _)| c).trim();
+    let Some(actual_msg) = code.strip_prefix("M117").map(str::trim_start) else {
+        return Err(failed("malformed M117 display message"));
+    };
+    if actual_msg != expected_msg {
+        return Err(failed(format!(
+            "M117 display message at layer {} differs from declared pause message",
+            pause.layer_index
+        )));
+    }
+    Ok(())
+}
+
+fn verify_layer_pause_command(
+    decoded: &Decoded,
+    dialect: OutputDialect,
+    pause: &LayerPause,
+) -> Result<(), ManufacturingError> {
+    let expected_cmd = match (dialect, pause.kind) {
+        (OutputDialect::Marlin2SingleExtruderGcodeV1, LayerPauseKind::Pause) => {
+            Command::PauseMarlin
+        }
+        (OutputDialect::PrusaMarlinSingleExtruderGcodeV1, LayerPauseKind::Pause) => {
+            Command::PausePrusa
+        }
+        (OutputDialect::KlipperSingleExtruderGcodeV1, LayerPauseKind::Pause) => {
+            Command::PauseKlipper
+        }
+        (
+            OutputDialect::Marlin2SingleExtruderGcodeV1
+            | OutputDialect::PrusaMarlinSingleExtruderGcodeV1
+            | OutputDialect::KlipperSingleExtruderGcodeV1,
+            LayerPauseKind::FilamentChange,
+        ) => Command::FilamentChange,
+        (
+            OutputDialect::BambuLabGcode3mfV1,
+            LayerPauseKind::Pause | LayerPauseKind::FilamentChange,
+        ) => Command::PauseBambu,
+        _ => {
+            return Err(failed(
+                "declared layer pause is unsupported for this output dialect",
+            ));
+        }
+    };
+    if decoded.command != expected_cmd {
+        return Err(failed(format!(
+            "missing or wrong pause command at layer {}",
+            pause.layer_index
+        )));
+    }
+    Ok(())
 }
 
 /// One decoded G2/G3, replayed against the planned run it must match.
@@ -492,8 +573,31 @@ fn decode_with_xyz6(
         Some("T0") if routed => Command::SelectTool(0),
         Some("T1") if routed => Command::SelectTool(1),
         Some("M218") if routed => Command::HotendOffset,
+        Some("M117") if !routed => {
+            let msg = code.strip_prefix("M117").map_or("", str::trim_start);
+            if msg.is_empty() || msg.len() > MAX_LAYER_PAUSE_MESSAGE_BYTES {
+                return Err("M117 display message must be 1..=64 ASCII characters");
+            }
+            return Ok(Some(Decoded {
+                command: Command::DisplayMessage,
+                fields: [None; 11],
+            }));
+        }
+        Some("M0") if !routed => Command::PauseMarlin,
+        Some("M601") if !routed => Command::PausePrusa,
+        Some("PAUSE") if !routed => Command::PauseKlipper,
+        Some("M600") if !routed => Command::FilamentChange,
         _ => return Err("unsupported or malformed command"),
     };
+    if command == Command::Barrier && !routed {
+        let mut look = words.clone();
+        if look.next() == Some("U1") && look.next().is_none() {
+            return Ok(Some(Decoded {
+                command: Command::PauseBambu,
+                fields: [None; 11],
+            }));
+        }
+    }
     if command == Command::Celsius {
         if words.next() != Some("C") || words.next().is_some() {
             return Err("temperature units must be exactly M149 C");
@@ -551,7 +655,13 @@ fn decode_with_xyz6(
         | Command::Home
         | Command::Barrier
         | Command::MotorsOff
-        | Command::Celsius => [false; 8],
+        | Command::Celsius
+        | Command::DisplayMessage
+        | Command::PauseMarlin
+        | Command::PausePrusa
+        | Command::PauseKlipper
+        | Command::FilamentChange
+        | Command::PauseBambu => [false; 8],
         Command::ResetExtrusion => [false, false, false, true, false, false, false, false],
         Command::Travel => [true, true, true, false, true, false, false, false],
         Command::Deposit | Command::Arc(_) => [true, true, true, true, true, false, false, false],
@@ -1159,6 +1269,7 @@ fn verify_reader_with_mode(
                     filament_area,
                     initial_position,
                     &mut lifecycle,
+                    &mut bambu,
                     &mut support_grid,
                     &mut replay,
                     cancel,
@@ -1572,6 +1683,26 @@ fn verify_reader_with_mode(
                             {
                                 return Err(failed("missing or mutated later-layer bed target"));
                             }
+                            continue 'lines;
+                        }
+                        expected::Action::DisplayMessage { pause_index } => {
+                            let pause = &recipe.layer_pauses[pause_index];
+                            if let Some(markers) = &bambu {
+                                markers.before_layer_motion(pause.layer_index)?;
+                            }
+                            verify_display_message_line(&decoded, line, pause)?;
+                            continue 'lines;
+                        }
+                        expected::Action::LayerPause { pause_index } => {
+                            let pause = &recipe.layer_pauses[pause_index];
+                            if let Some(markers) = &bambu {
+                                markers.before_layer_motion(pause.layer_index)?;
+                            }
+                            verify_layer_pause_command(
+                                &decoded,
+                                printer.capabilities.output_dialect,
+                                pause,
+                            )?;
                             continue 'lines;
                         }
                         expected::Action::Recovery {

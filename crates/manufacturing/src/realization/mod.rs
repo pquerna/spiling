@@ -19,6 +19,9 @@ pub(crate) enum Event {
     /// A scheduled layer begins (its index); dialects with layer markers
     /// write them here, others ignore it.
     Layer(u32),
+    /// A declared mid-print pause or manual filament swap (index into
+    /// `intent.recipe.layer_pauses`) right before this layer's first motion.
+    LayerPause(usize),
     Fan(u8),
     /// Per-role or travel acceleration in integer mm/s² (`M204 S<val>`).
     Acceleration(u32),
@@ -495,6 +498,14 @@ pub(crate) fn stream(
     for layer in &plan.layers {
         check_cancel(cancel)?;
         emit(Event::Layer(layer.index))?;
+        if let Some(pause_index) = intent
+            .recipe
+            .layer_pauses
+            .iter()
+            .position(|lp| lp.layer_index == layer.index)
+        {
+            emit(Event::LayerPause(pause_index))?;
+        }
         if let Some(ams) = bambu_ams
             && ams.prime_tower.is_some()
             && last_ams_change.is_some_and(|lc| layer.index <= lc)

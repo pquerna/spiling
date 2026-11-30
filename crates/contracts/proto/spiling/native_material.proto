@@ -138,6 +138,7 @@ message MaterialProfileSelection {
   MaterialToolSetup setup = 2;
   MaterialProfileOverrides overrides = 3;
   optional uint32 display_srgb = 4;
+  optional double cost_per_kg_usd = 5;
 }
 
 message ResolvedMaterialProfile {

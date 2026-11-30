@@ -35,22 +35,27 @@ pub struct EncodedDeliveryPackage {
 
 /// Bambu's generic filament identity and density for a polymer family, as
 /// Bambu Studio 02.09.01.70's `Generic <family>` filament profiles declare
-/// them (`filament_id`, `filament_density`, `filament_type`).
+/// them (`filament_id`, `filament_density`, `filament_type`). Density comes
+/// from the shared `spiling_contracts::manufacturing::polymer_density_g_cm3`
+/// table so delivery packages, CLI reports, and workbench summaries agree.
 pub(crate) fn bambu_filament(family: &str) -> Option<(&'static str, &'static str, f64)> {
-    Some(match family.to_ascii_lowercase().as_str() {
-        "pla" => ("GFL99", "PLA", 1.24),
-        "petg" => ("GFG99", "PETG", 1.27),
-        "petg-cf" => ("GFG50", "PETG-CF", 1.29),
-        "abs" => ("GFB99", "ABS", 1.04),
-        "asa" => ("GFB98", "ASA", 1.04),
-        "tpu" => ("GFU99", "TPU", 1.24),
-        "pa" => ("GFN99", "PA", 1.14),
-        "pa-cf" => ("GFN98", "PA-CF", 1.20),
-        "pc" => ("GFC99", "PC", 1.20),
-        "pva" => ("GFS99", "PVA", 1.23),
-        "hips" => ("GFS98", "HIPS", 1.04),
+    let normalized = family.to_ascii_lowercase();
+    let (id, label) = match normalized.as_str() {
+        "pla" => ("GFL99", "PLA"),
+        "petg" => ("GFG99", "PETG"),
+        "petg-cf" => ("GFG50", "PETG-CF"),
+        "abs" => ("GFB99", "ABS"),
+        "asa" => ("GFB98", "ASA"),
+        "tpu" => ("GFU99", "TPU"),
+        "pa" => ("GFN99", "PA"),
+        "pa-cf" => ("GFN98", "PA-CF"),
+        "pc" => ("GFC99", "PC"),
+        "pva" => ("GFS99", "PVA"),
+        "hips" => ("GFS98", "HIPS"),
         _ => return None,
-    })
+    };
+    let density = polymer_density_g_cm3(&normalized)?;
+    Some((id, label, density))
 }
 /// Fallback filament colour shown by the printer when the material declares none.
 pub(crate) const BAMBU_UNDECLARED_COLOUR: &str = "#FFFFFF";
@@ -84,9 +89,9 @@ pub(crate) struct PlateFilamentFact {
 
 impl PlateFilamentFact {
     pub(crate) fn weight_g(&self) -> f64 {
-        let area = std::f64::consts::PI * (self.filament_diameter_mm * 0.5).powi(2);
-        self.density
-            .map_or(0.0, |d| self.filament_mm * area * d / 1000.0)
+        self.density.map_or(0.0, |d| {
+            filament_mass_g(self.filament_mm, self.filament_diameter_mm, d)
+        })
     }
 }
 

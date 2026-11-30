@@ -106,6 +106,7 @@ fn filament(n: u8, color: Option<[f64; 3]>) -> FilamentRevision {
             material_label: Some("PLA".into()),
             diameter_mm: Some(1.75),
             hueforge_td_mm: None,
+            cost_per_kg_usd: None,
         },
         catalog_origin: None,
         material: None,

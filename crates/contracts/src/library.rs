@@ -99,6 +99,11 @@ pub struct FilamentDeclaration {
     pub diameter_mm: Option<f64>,
     #[serde(deserialize_with = "required_option")]
     pub hueforge_td_mm: Option<f64>,
+    /// Optional declared filament spool cost in USD per kilogram (metadata only;
+    /// never influences manufacturing geometry or process settings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cost_per_kg_usd: Option<f64>,
 }
 impl FilamentDeclaration {
     pub fn validate(&self) -> Result<(), String> {
@@ -112,6 +117,12 @@ impl FilamentDeclaration {
                 .is_some_and(|v| !v.is_finite() || v <= 0.0)
         {
             return Err("invalid declared diameter or HueForge TD".into());
+        }
+        if self
+            .cost_per_kg_usd
+            .is_some_and(|v| !v.is_finite() || !(0.0..=100_000.0).contains(&v))
+        {
+            return Err("filament cost per kg must be finite and in 0..=100000 USD".into());
         }
         Ok(())
     }
@@ -977,6 +988,7 @@ mod filament_profile_derivation_tests {
                 material_label: Some("PLA".into()),
                 diameter_mm: None,
                 hueforge_td_mm: Some(2.5),
+                cost_per_kg_usd: None,
             },
             catalog_origin: None,
             name: "Prusament Galaxy Black".into(),
